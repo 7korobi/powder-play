@@ -497,6 +497,105 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		).toThrow('wallBoundaryCells must be at least one grid cell');
 	});
 
+	it('keeps liquid viscosity in the shear slot and separate materials per viscosity', () => {
+		const thin = { lambda: 8, mu: 0 as const, model: 'water' as const, density: 1 };
+		const thick = { ...thin, viscosity: 0.125 };
+		const state = validateMpmMlsGpuInput(
+			[
+				makeParticle({ material: thin }),
+				makeParticle({ position: { x: 9, y: 4 }, material: thick }),
+				makeParticle({ position: { x: 10, y: 4 }, material: { ...thick } })
+			],
+			makeConfig()
+		);
+
+		expect(Array.from(state.packedMaterialTable)).toEqual([
+			20, 10, 0, 0,
+			8, 0, 1, 0,
+			8, 0.125, 1, 0
+		]);
+		expect(state.materialTable[1].material).toEqual(thin);
+		expect(state.materialTable[2].material).toEqual(thick);
+		expect(() =>
+			validateMpmMlsGpuInput([makeParticle({ material: { ...thin, viscosity: -1 } })], makeConfig())
+		).toThrow('viscosity must be non-negative');
+		expect(() =>
+			validateMpmMlsGpuInput(
+				[makeParticle({ material: { lambda: 20, mu: 10, viscosity: 1 } as never })],
+				makeConfig()
+			)
+		).toThrow('viscosity is only valid for liquids');
+	});
+
+	it('packs the mixed-liquid corrections after the batch duration', () => {
+		const material = { lambda: 8, mu: 0 as const, model: 'water' as const, density: 1 };
+		const state = validateMpmMlsGpuInput([makeParticle({ material })], makeConfig({ material }));
+		const layout = calculateMpmMlsGpuBufferLayout(state, LIMITS);
+		const pack = (correction: Parameters<typeof packMpmMlsGpuStepParameters>[8]) =>
+			packMpmMlsGpuStepParameters(
+				state,
+				layout,
+				0.001,
+				{ x: 0, y: 9.81 },
+				undefined,
+				undefined,
+				null,
+				undefined,
+				correction
+			);
+		const base = { fillRelaxationRate: 0, separationDistance: 0, separationStrength: 0 };
+
+		expect(
+			Array.from(
+				new Float32Array(
+					pack({
+						...base,
+						batchSeconds: 0.0078125,
+						referenceVolumeTransfer: true,
+						driftSeconds: 0.005,
+						contactFill: 0.95
+					}),
+					160,
+					4
+				)
+			)
+		).toEqual([0.0078125, 1, Math.fround(0.005), Math.fround(0.95)]);
+		expect(Array.from(new Float32Array(pack(base), 160, 4))).toEqual([0, 0, 0, 0]);
+		expect(() => pack({ ...base, driftSeconds: 0.2 })).toThrow('driftSeconds in [0, 0.1]');
+		expect(() => pack({ ...base, contactFill: 0.2 })).toThrow('contactFill of 0 or in [0.5, 1.5]');
+	});
+
+	it('resolves a liquid palette to material keys and rejects unusable entries', () => {
+		const water = { lambda: 8, mu: 0 as const, model: 'water' as const, density: 1 };
+		const oil = { lambda: 6, mu: 0 as const, model: 'oil' as const, density: 0.8 };
+		const particles = [
+			makeParticle({ material: water }),
+			makeParticle({ position: { x: 9, y: 4 }, material: oil })
+		];
+		const fluidPalette = [
+			{ material: oil, color: [1, 0.5, 0] as const },
+			{ material: water, color: [0, 0.25, 1] as const }
+		];
+		const state = validateMpmMlsGpuInput(particles, makeConfig({ fluidPalette }));
+
+		expect(state.fluidPalette).toEqual([
+			{ key: state.materialTable[2].key, color: [1, 0.5, 0] },
+			{ key: state.materialTable[1].key, color: [0, 0.25, 1] }
+		]);
+		expect(state.config.fluidPalette).toBe(fluidPalette);
+		expect(validateMpmMlsGpuInput(particles, makeConfig()).fluidPalette).toEqual([]);
+		const invalid = (palette: unknown) => () =>
+			validateMpmMlsGpuInput(particles, makeConfig({ fluidPalette: palette as never }));
+		expect(invalid([...fluidPalette, ...fluidPalette])).toThrow('at most 3 entries');
+		expect(invalid([fluidPalette[0], fluidPalette[0]])).toThrow('repeats an earlier entry');
+		expect(invalid([{ material: { lambda: 20, mu: 10 }, color: [1, 1, 1] }])).toThrow(
+			'must be a liquid'
+		);
+		expect(invalid([{ material: water, color: [1, 2, 0] }])).toThrow(
+			'three numbers between zero and one'
+		);
+	});
+
 	it('packs bonded triangle vertices and exposes the active body count', () => {
 		const particles: readonly MpmParticle[] = [
 			makeParticle({

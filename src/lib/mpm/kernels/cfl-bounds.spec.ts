@@ -81,6 +81,44 @@ describe('GPU MPM CFL bound derivation', () => {
 		expect(compressed?.waveSpeedBound).toBeGreaterThan(reference!.waveSpeedBound);
 	});
 
+	it('raises the wave-speed bound to keep explicit liquid viscosity stable', () => {
+		const material = {
+			lambda: ((1400 * 20 * 20) / 7.15) * 0.02,
+			mu: 0 as const,
+			model: 'water' as const,
+			density: 1400 * 0.02,
+			equationOfState: { model: 'tait' as const, exponent: 7.15 }
+		};
+		const particle = {
+			position: { x: 0.1, y: 0.1 },
+			velocity: { x: 0, y: 0 },
+			C: { m00: 0, m01: 0, m10: 0, m11: 0 },
+			F: { m00: 1, m01: 0, m10: 0, m11: 1 }
+		};
+		const config = {
+			grid: { cellsX: 40, cellsY: 40, cellSize: 0.005 },
+			particleMass: 1,
+			particleVolume: 1,
+			material
+		};
+		const bound = (viscosityPaS: number) =>
+			deriveMpmMlsGpuCflBounds(
+				[{ ...particle, material: { ...material, viscosity: viscosityPaS * 0.02 } }],
+				config
+			)?.waveSpeedBound;
+
+		// 8 mu / (rho0 h): 6 Pa·s at 1,400 kg/m³ needs 6.9 m/s, below the 20 m/s acoustic speed.
+		expect(bound(6)).toBeCloseTo(20, 3);
+		// 50 Pa·s needs 57 m/s, so the plan takes smaller steps than sound alone would.
+		expect(bound(50)).toBeCloseTo((8 * 50) / (1400 * 0.005), 3);
+		expect(() =>
+			deriveMpmMlsGpuCflBounds(
+				[{ ...particle, material: { ...material, viscosity: 1 } }],
+				{ particleMass: 1, particleVolume: 1, material }
+			)
+		).toThrow('require a positive grid.cellSize');
+	});
+
 	it('returns null rather than guessing a bound for unsupported constitutive models', () => {
 		const unsupported = {
 			...gate4Config,

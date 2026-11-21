@@ -41,6 +41,18 @@ export const MPM_LIQUID_CONTACT_SEPARATION_FRACTION = 0.25;
 export const MPM_LIQUID_CONTACT_APPROACH_SPEED_MULTIPLIER = 1;
 export const MPM_LIQUID_CONTACT_RELAXATION_SECONDS = 0.05;
 export const MPM_LIQUID_STABLE_ORDER_EPSILON = 1e-3;
+/**
+ * Filled-node contact only: a node is on a resolved interface when the opposing phase-volume
+ * gradients reach this fraction of its liquid volume (about 1–2 across a sharp interface,
+ * below 0.3 inside a fine mixture or around a stray particle).
+ */
+export const MPM_LIQUID_CONTACT_RESOLVED_GRADIENT = 0.5;
+/**
+ * Filled-node contact only: dispersed phases separate along gravity at this many cells per
+ * relaxation time for a unit density contrast (2.5 × 0.2 × 5 mm / 0.05 s = 50 mm/s for the
+ * SI tank's oil in water).
+ */
+export const MPM_LIQUID_DEMIX_CELLS_PER_RELAXATION = 2.5;
 export const MPM_TRIANGLE_FLUID_TANGENTIAL_DRAG_RATE = 4;
 export const MPM_PARTICLE_MARKER_REFERENCE_AREA = 25;
 

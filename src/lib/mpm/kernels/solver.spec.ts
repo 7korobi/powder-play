@@ -17,7 +17,12 @@ import {
 	PARTICLE_VOLUME_WORD,
 	packMpmMlsGpuParticleTag
 } from './layout.js';
-import { MLS_MPM_COMPUTE_WGSL, MLS_MPM_RENDER_WGSL } from './shaders.js';
+import {
+	MLS_MPM_COMPUTE_WGSL,
+	MLS_MPM_FLUID_PALETTE_RENDER_WGSL,
+	MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL,
+	MLS_MPM_RENDER_WGSL
+} from './shaders.js';
 import { MPM_PARTICLE_MARKER_REFERENCE_AREA } from '../materials.js';
 
 vi.mock('../platform/webgpu.js', () => ({
@@ -150,6 +155,14 @@ function setupDevice(maxComputeWorkgroupsPerDimension = 65_535) {
 			mappedBytes = bytes;
 		}
 	};
+}
+
+/** WGSL sources the fake device compiled, in order: the compute module, then the renderer. */
+function compiledShaders(gpu: ReturnType<typeof setupDevice>): string[] {
+	const calls = gpu.device.createShaderModule.mock.calls as unknown as [
+		GPUShaderModuleDescriptor
+	][];
+	return calls.map(([descriptor]) => descriptor.code);
 }
 
 const CONFIG = {
@@ -523,6 +536,153 @@ describe('GPU MLS-MPM batch encoding', () => {
 		expect(separation.indexOf('atomicLoad(&stateError[0]) != 0u')).toBeLessThan(
 			separation.indexOf('particlesOut[particleIndex] = updated;')
 		);
+	});
+
+	it('packs the mixed-liquid options and keeps their shader paths opt-in', async () => {
+		const gpu = setupDevice();
+		const cflBounds = { waveSpeedBound: 25, velocityBound: 1 };
+		const solver = await createExperimentalMpmMlsAtomicGpuSolver(
+			CANVAS,
+			[PARTICLE],
+			CONFIG,
+			cflBounds,
+			{ liquidMixedDensityPhases: true, liquidDriftSeconds: 0.005, liquidContactFill: 0.95 }
+		);
+		const plan = calculateMpmCflMicrosteps({
+			macroDt: 0.025,
+			cellSize: CONFIG.grid.cellSize,
+			...cflBounds,
+			maxMicrosteps: 6
+		});
+		solver.stepCflBatch(1, 0.025, plan, 1, 6, { x: 0, y: 0 });
+		const simulationParameters = gpu.queue.writeBuffer.mock.calls.findLast(
+			([buffer, offset, data]) =>
+				buffer.label === 'MLS-MPM simulation parameters' &&
+				offset === 0 &&
+				data instanceof ArrayBuffer
+		)?.[2] as ArrayBuffer;
+		expect(Array.from(new Float32Array(simulationParameters, 160, 4))).toEqual([
+			0.025, 1, 0.005, 0.95
+		].map(Math.fround));
+		// These options compile the multi-liquid kernels, whose accumulators hold two more
+		// int32 words per node for the reference volumes of the two phase fields.
+		expect(compiledShaders(gpu)).toEqual([MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL, MLS_MPM_RENDER_WGSL]);
+		expect(gpu.buffers.find(({ label }) => label.includes('fixed-point grid'))?.size).toBe(
+			209 * 13 * 4
+		);
+		// No pair separation was requested, so the batch ends without the separation passes.
+		expect(
+			gpu.dispatches.some(({ pipeline }) => pipeline.includes('separateLiquidParticles'))
+		).toBe(false);
+		solver.dispose();
+		for (const options of [
+			{ liquidDriftSeconds: 0.5 },
+			{ liquidContactFill: 0.2 },
+			{ liquidMixedDensityPhases: 1 as never }
+		]) {
+			await expect(
+				createExperimentalMpmMlsAtomicGpuSolver(CANVAS, [PARTICLE], CONFIG, cflBounds, options)
+			).rejects.toThrow('liquidContactFill 0 or within [0.5, 1.5]');
+		}
+
+		const shader = MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL;
+		// The reference-volume scatter and its J target are both gated on the same flag.
+		const scatter = shader.slice(
+			shader.indexOf('fn scatterParticleState('),
+			shader.indexOf('fn gatherAtomicGrid(')
+		);
+		expect(scatter).toContain('if (params.liquidSeparation.y > 0.5) {');
+		expect(scatter).toContain('select(11u, 12u, model == MODEL_OIL)');
+		const smoothing = shader.slice(
+			shader.indexOf('fn liquidJSmoothing('),
+			shader.indexOf('fn projectLiquidDeformation(')
+		);
+		expect(smoothing).toContain('var gridDeterminant = restDensity * phaseVolume / phaseMass;');
+		expect(smoothing).toContain('gridDeterminant = phaseVolume / phaseReferenceVolume;');
+		// J smoothing reads the particle's own phase field, not the water and oil sum.
+		expect(shader).toContain('ownPhaseReferenceVolume,\n\t\t\t\ttrialDeterminant,');
+		// The drift moves positions only; the stored velocity keeps the grid velocity.
+		expect(shader).toContain('updatedPosition = updatedPosition + dt * driftVelocity;');
+		expect(shader).not.toContain('velocity = velocity + driftVelocity');
+		// Filled-node contact replaces the overlap-driven target and never demands a rebound.
+		const contact = shader.slice(
+			shader.indexOf('let contactFill = params.liquidSeparation.w;'),
+			shader.indexOf('if (relativeNormalVelocity < minimumSeparationVelocity) {')
+		);
+		expect(contact).toContain('minimumSeparationVelocity = relativeNormalVelocity;');
+		expect(contact).toContain('} else if (resolvedInterface && nodeFill >= contactFill) {');
+		expect(contact).toContain('max(nodeFill - 1.0, 0.0)');
+		// A resolved interface keeps its normal; only dispersed phases pass through each other,
+		// along gravity and at a speed that grows with their density contrast.
+		expect(contact).toContain(
+			'if (\n\t\t\t\t!resolvedInterface &&\n\t\t\t\tdensityContrast * gravityAlignment < -LIQUID_STABLE_ORDER_EPSILON\n\t\t\t) {'
+		);
+		expect(contact).toContain('normal = sign(densityContrast) * gravity / gravityMagnitude;');
+		expect(contact).toContain('LIQUID_DEMIX_CELLS_PER_RELAXATION *\n\t\t\t\t\t\tabs(densityContrast) *');
+		expect(shader).toContain('const LIQUID_CONTACT_RESOLVED_GRADIENT: f32 = 0.5;');
+		// Inviscid liquids skip the viscous stress.
+		expect(shader).toContain('if (material.y > 0.0) {\n\t\t\t\tlet viscous = determinant * material.y;');
+		expect(shader).toContain('const ATOMIC_GRID_WORDS: u32 = 13u;');
+	});
+
+	it('compiles the multi-liquid kernels only for scenes that ask for them', async () => {
+		const compiled = async (create: () => Promise<{ dispose(): void }>) => {
+			const gpu = setupDevice();
+			(await create()).dispose();
+			return compiledShaders(gpu)[0];
+		};
+		const viscous: MpmParticle = {
+			...WATER_PARTICLE,
+			material: { lambda: 8, mu: 0, model: 'water', density: 0.02, viscosity: 0.5 }
+		};
+
+		// Everything that existed before the multi-liquid options keeps its kernels, including
+		// the single-liquid corrections of the SI water lab.
+		expect(MLS_MPM_COMPUTE_WGSL).toContain('const ATOMIC_GRID_WORDS: u32 = 11u;');
+		for (const text of [
+			'liquidSeparation.y',
+			'liquidSeparation.z',
+			'liquidSeparation.w',
+			'waterReferenceVolume',
+			'viscous',
+			'//#'
+		]) {
+			expect(MLS_MPM_COMPUTE_WGSL).not.toContain(text);
+		}
+		expect(MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL).not.toContain('//#');
+		expect(await compiled(() => createMpmMlsGpuSolver(CANVAS, [WATER_PARTICLE, OIL_PARTICLE], CONFIG))).toBe(
+			MLS_MPM_COMPUTE_WGSL
+		);
+		expect(
+			await compiled(() =>
+				createExperimentalMpmMlsAtomicGpuSolver(CANVAS, [WATER_PARTICLE], CONFIG, undefined, {
+					liquidFillRelaxationSeconds: 0.05,
+					liquidJSmoothingSeconds: 0.05,
+					liquidSeparationDistance: 0.9
+				})
+			)
+		).toBe(MLS_MPM_COMPUTE_WGSL);
+		// A viscous liquid or any one mixed-liquid option selects the other variant.
+		expect(await compiled(() => createMpmMlsGpuSolver(CANVAS, [viscous], CONFIG))).toBe(
+			MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL
+		);
+		for (const options of [
+			{ liquidMixedDensityPhases: true },
+			{ liquidDriftSeconds: 0.005 },
+			{ liquidContactFill: 0.95 }
+		]) {
+			expect(
+				await compiled(() =>
+					createExperimentalMpmMlsAtomicGpuSolver(CANVAS, [WATER_PARTICLE], CONFIG, undefined, options)
+				)
+			).toBe(MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL);
+		}
+
+		// The kernels are chosen once, so a viscous liquid cannot join an inviscid solver later.
+		setupDevice();
+		const solver = await createMpmMlsGpuSolver(CANVAS, [WATER_PARTICLE], CONFIG);
+		expect(() => solver.appendParticles([viscous])).toThrow('needs the multi-liquid kernels');
+		solver.dispose();
 	});
 
 	it('uses one pass with ordered prepare and physics dispatches and correct ping-pong inputs', async () => {
@@ -1631,6 +1791,14 @@ describe('GPU MLS-MPM batch encoding', () => {
 				2 * Math.sqrt(MPM_PARTICLE_MARKER_REFERENCE_AREA),
 				5
 			);
+			// Without a palette the renderer, its parameters and its bindings are the two-colour ones.
+			expect(renderParameters.byteLength).toBe(32);
+			expect(gpu.buffers.find(({ label }) => label === 'MLS-MPM render parameters')?.size).toBe(32);
+			expect(compiledShaders(gpu)[1]).toBe(MLS_MPM_RENDER_WGSL);
+			const compositeGroup = gpu.renderPass.setBindGroup.mock.calls[1][1];
+			expect(
+				compositeGroup.entries.map((entry: GPUBindGroupEntry) => entry.binding)
+			).toEqual([5]);
 
 			solver.render('fluid');
 			expect(gpu.textures).toHaveLength(1);
@@ -1640,6 +1808,45 @@ describe('GPU MLS-MPM batch encoding', () => {
 			expect(gpu.textures[0].destroy).toHaveBeenCalledOnce();
 			solver.dispose();
 			expect(gpu.textures[1].destroy).toHaveBeenCalledOnce();
+		});
+
+		it('colours up to three liquids by palette with its own renderer variant', async () => {
+			const gpu = setupDevice();
+			const solver = await createMpmMlsGpuSolver(CANVAS, [WATER_PARTICLE, OIL_PARTICLE], {
+				...CONFIG,
+				fluidPalette: [
+					{ material: OIL_PARTICLE.material!, color: [1, 0.5, 0] },
+					{ material: WATER_PARTICLE.material!, color: [0, 0.25, 1] }
+				]
+			});
+			solver.stepBatch(1, 0.001, { x: 0, y: 0 });
+			solver.render('fluid');
+
+			expect(compiledShaders(gpu)).toEqual([
+				MLS_MPM_COMPUTE_WGSL,
+				MLS_MPM_FLUID_PALETTE_RENDER_WGSL
+			]);
+			expect(gpu.buffers.find(({ label }) => label === 'MLS-MPM render parameters')?.size).toBe(96);
+			const renderParameterBytes = gpu.queue.writeBuffer.mock.calls.findLast(
+				([buffer]) => buffer.label === 'MLS-MPM render parameters'
+			)?.[2] as ArrayBuffer;
+			expect(renderParameterBytes.byteLength).toBe(96);
+			// Channel colours with an "owned" flag, then the material-table index of each owner:
+			// the table holds the default solid, then water and oil in particle order.
+			expect([...new Float32Array(renderParameterBytes, 32, 12)]).toEqual([
+				1, 0.5, 0, 1,
+				0, 0.25, 1, 1,
+				0, 0, 0, 0
+			]);
+			expect([...new Uint32Array(renderParameterBytes, 80, 4)]).toEqual([
+				2, 1, 0xffff_ffff, 0xffff_ffff
+			]);
+			// The palette composite reads the render parameters next to the density target.
+			const compositeGroup = gpu.renderPass.setBindGroup.mock.calls[1][1];
+			expect(
+				compositeGroup.entries.map((entry: GPUBindGroupEntry) => entry.binding)
+			).toEqual([1, 5]);
+			solver.dispose();
 		});
 	});
 

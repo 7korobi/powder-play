@@ -31,7 +31,8 @@ const F32_ROUNDING_ULPS = 8;
  */
 export function deriveMpmMlsGpuCflBounds(
 	particles: readonly MpmParticle[],
-	config: Pick<MpmMlsGpuConfig, 'particleMass' | 'particleVolume' | 'material'>
+	config: Pick<MpmMlsGpuConfig, 'particleMass' | 'particleVolume' | 'material'> &
+		Partial<Pick<MpmMlsGpuConfig, 'grid'>>
 ): MpmMlsGpuCflBounds | null {
 	let velocityBound = 0;
 	let waveSpeedBound = 0;
@@ -64,7 +65,8 @@ export function deriveMpmMlsGpuCflBounds(
 function deriveParticleWaveSpeedBound(
 	particle: MpmParticle,
 	material: MpmMaterialParameters,
-	config: Pick<MpmMlsGpuConfig, 'particleMass' | 'particleVolume'>
+	config: Pick<MpmMlsGpuConfig, 'particleMass' | 'particleVolume'> &
+		Partial<Pick<MpmMlsGpuConfig, 'grid'>>
 ): number | null {
 	const lambda = Math.fround(material.lambda);
 	const mu = Math.fround(material.mu);
@@ -77,8 +79,9 @@ function deriveParticleWaveSpeedBound(
 		if (!Number.isFinite(density) || density <= 0 || lambda <= 0) {
 			throw new RangeError('liquid CFL parameters require positive finite lambda and density.');
 		}
+		const viscousSpeed = deriveViscousSpeedEquivalent(material.viscosity, density, config);
 		if (material.equationOfState?.model !== 'tait') {
-			return Math.sqrt(lambda / density);
+			return Math.max(Math.sqrt(lambda / density), viscousSpeed);
 		}
 		const exponent = Math.fround(material.equationOfState.exponent);
 		const f00 = Math.fround(particle.F.m00);
@@ -99,7 +102,7 @@ function deriveParticleWaveSpeedBound(
 		if (!Number.isFinite(waveSpeedSquared) || waveSpeedSquared < 0) {
 			throw new RangeError('Tait CFL wave-speed bound is outside the finite range.');
 		}
-		return Math.sqrt(waveSpeedSquared);
+		return Math.max(Math.sqrt(waveSpeedSquared), viscousSpeed);
 	}
 	if (material.model !== undefined && material.model !== 'neo-hookean') return null;
 	if (lambda < 0 || mu < 0) {
@@ -139,6 +142,32 @@ function deriveParticleWaveSpeedBound(
 		throw new RangeError('Neo-Hookean CFL wave-speed bound is outside the finite range.');
 	}
 	return Math.sqrt(waveSpeedSquared);
+}
+
+/**
+ * Explicit Newtonian viscosity is stable for dt <= h² / (4 nu). A CFL plan never exceeds
+ * dt = h / waveSpeedBound, so 8 mu / (rho0 h) as a wave-speed floor keeps that limit even at
+ * the liquid determinant clamp J = 2, where nu = mu J / rho0 is largest.
+ */
+function deriveViscousSpeedEquivalent(
+	viscosity: number | undefined,
+	density: number,
+	config: Partial<Pick<MpmMlsGpuConfig, 'grid'>>
+): number {
+	if (viscosity === undefined || viscosity === 0) return 0;
+	const viscosityF32 = Math.fround(viscosity);
+	const cellSize = Math.fround(config.grid?.cellSize ?? Number.NaN);
+	if (!Number.isFinite(viscosityF32) || viscosityF32 < 0) {
+		throw new RangeError('liquid CFL viscosity must be finite and non-negative.');
+	}
+	if (!Number.isFinite(cellSize) || cellSize <= 0) {
+		throw new RangeError('viscous liquid CFL bounds require a positive grid.cellSize.');
+	}
+	const speed = (8 * viscosityF32) / (density * cellSize);
+	if (!Number.isFinite(speed)) {
+		throw new RangeError('viscous CFL speed equivalent is outside the finite range.');
+	}
+	return speed;
 }
 
 /**

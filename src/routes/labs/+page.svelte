@@ -27,6 +27,20 @@
 						'水・油・小石・破断固体を GPU MLS-MPM で動かし、計算カーネルや性能・挙動を調べます。'
 				},
 				{
+					href: '/labs/mpm/si',
+					title: 'SI Tait 水槽',
+					label: 'WebGPU · 固定小数点 atomic P2G',
+					description:
+						'20 cm の水槽で水 1 種を SI 単位で動かし、時間刻み・液面表示・粒子分布の補正を計測する基準ラボです。'
+				},
+				{
+					href: '/labs/mpm/liquids',
+					title: '多液体タンク',
+					label: 'WebGPU · atomic P2G · 油・水・シロップ',
+					description:
+						'密度と粘性の違う液体を箱の 7 割まで入れ、横に並べた状態から崩し、傾けたり揺すったりして層の動きを見ます。'
+				},
+				{
 					href: '/labs/mpm/reference',
 					title: 'CPU MLS-MPM 数値参照',
 					label: 'CPU · 同じ MLS-MPM 方程式',

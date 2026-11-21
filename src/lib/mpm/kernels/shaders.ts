@@ -1,13 +1,42 @@
 import {
 	MPM_LIQUID_CONTACT_APPROACH_SPEED_MULTIPLIER,
 	MPM_LIQUID_CONTACT_RELAXATION_SECONDS,
+	MPM_LIQUID_CONTACT_RESOLVED_GRADIENT,
 	MPM_LIQUID_CONTACT_SEPARATION_FRACTION,
+	MPM_LIQUID_DEMIX_CELLS_PER_RELAXATION,
 	MPM_PARTICLE_MARKER_REFERENCE_AREA,
 	MPM_LIQUID_STABLE_ORDER_EPSILON,
 	MPM_TRIANGLE_FLUID_TANGENTIAL_DRAG_RATE
 } from '../materials.js';
 
-export const MLS_MPM_COMPUTE_WGSL = /* wgsl */ `
+/**
+ * Both WGSL templates below hold two variants of their shader module. Lines between
+ * `//#if NAME` and `//#else` (or `//#endif`) belong to the variant with NAME enabled, and
+ * lines between `//#else` and `//#endif` to the variant without it. Markers do not nest.
+ *
+ * The variants without a name enabled are the modules of every scene that asks for neither
+ * the multi-liquid kernels nor a liquid palette. Keeping them as their own text means such a
+ * scene compiles the same WGSL, and so does the same GPU work, whatever the other variant
+ * grows to need.
+ */
+function selectWgslVariant(template: string, name: string, enabled: boolean): string {
+	const lines: string[] = [];
+	let branch: 'if' | 'else' | null = null;
+	for (const line of template.split('\n')) {
+		if (line.startsWith('//#')) {
+			if (line === `//#if ${name}` && branch === null) branch = 'if';
+			else if (line === '//#else' && branch === 'if') branch = 'else';
+			else if (line === '//#endif' && branch !== null) branch = null;
+			else throw new Error(`Unexpected WGSL variant marker "${line}".`);
+			continue;
+		}
+		if (branch === null || (branch === 'if') === enabled) lines.push(line);
+	}
+	if (branch !== null) throw new Error(`Unclosed WGSL variant marker for ${name}.`);
+	return lines.join('\n');
+}
+
+const MLS_MPM_COMPUTE_TEMPLATE = /* wgsl */ `
 struct Particle {
 	position: vec2<f32>,
 	velocity: vec2<f32>,
@@ -21,9 +50,16 @@ struct Particle {
 
 struct GridNode {
 	mass: f32,
+//#if MULTI_LIQUID
+	// The two reference volumes occupy what was alignment padding; the stride stays 80 bytes.
+	waterReferenceVolume: f32,
+//#endif
 	momentum: vec2<f32>,
 	velocity: vec2<f32>,
 	waterMass: f32,
+//#if MULTI_LIQUID
+	oilReferenceVolume: f32,
+//#endif
 	waterMomentum: vec2<f32>,
 	waterVelocity: vec2<f32>,
 	waterVolume: f32,
@@ -172,7 +208,11 @@ const ERROR_CFL_BOUND: u32 = 16384u;
 const ERROR_FRACTURE_BOND: u32 = 32768u;
 const ERROR_FIXED_POINT_RANGE: u32 = 65536u;
 const FIXED_POINT_SCALE: f32 = 16777216.0;
+//#if MULTI_LIQUID
+const ATOMIC_GRID_WORDS: u32 = 13u;
+//#else
 const ATOMIC_GRID_WORDS: u32 = 11u;
+//#endif
 const BONDED_TRIANGLE_SOLVER_ITERATIONS: u32 = 2u;
 const TRIANGLE_CONTACT_SKIN_CELLS: f32 = 0.1;
 const TRIANGLE_CONTACT_IMPULSE_RELAXATION: f32 = 0.25;
@@ -180,6 +220,10 @@ const LIQUID_CONTACT_SEPARATION_FRACTION: f32 = ${MPM_LIQUID_CONTACT_SEPARATION_
 const LIQUID_CONTACT_APPROACH_SPEED_MULTIPLIER: f32 = ${MPM_LIQUID_CONTACT_APPROACH_SPEED_MULTIPLIER};
 const LIQUID_CONTACT_RELAXATION_SECONDS: f32 = ${MPM_LIQUID_CONTACT_RELAXATION_SECONDS};
 const LIQUID_STABLE_ORDER_EPSILON: f32 = ${MPM_LIQUID_STABLE_ORDER_EPSILON};
+//#if MULTI_LIQUID
+const LIQUID_CONTACT_RESOLVED_GRADIENT: f32 = ${MPM_LIQUID_CONTACT_RESOLVED_GRADIENT};
+const LIQUID_DEMIX_CELLS_PER_RELAXATION: f32 = ${MPM_LIQUID_DEMIX_CELLS_PER_RELAXATION};
+//#endif
 const TRIANGLE_FLUID_TANGENTIAL_DRAG_RATE: f32 = ${MPM_TRIANGLE_FLUID_TANGENTIAL_DRAG_RATE};
 const TRIANGLE_FIELD_CANDIDATE_BODY_LIMIT: u32 = 512u;
 const TRIANGLE_FIELD_CANDIDATE_BODY_WORD_BITS: u32 = 32u;
@@ -528,14 +572,37 @@ fn liquidFillCorrection(phaseVolume: f32, minimumNodePhaseVolume: f32) -> f32 {
 	);
 }
 
+//#if MULTI_LIQUID
+// Experimental: relax liquid J toward the grid-averaged J of the particle's own phase field.
+//#else
 // Experimental: relax liquid J toward the grid-averaged J (rest density / local density).
+//#endif
 // Sub-cell J differences exert no grid force, so without this they never decay.
+//#if MULTI_LIQUID
+// One rest density per phase gives rest density / local density. Liquids of different rest
+// density sharing a phase need the transferred reference volume instead (liquidSeparation.y).
+fn liquidJSmoothing(
+	restDensity: f32,
+	phaseMass: f32,
+	phaseVolume: f32,
+	phaseReferenceVolume: f32,
+	determinant: f32,
+) -> f32 {
+//#else
 fn liquidJSmoothing(restDensity: f32, phaseMass: f32, phaseVolume: f32, determinant: f32) -> f32 {
+//#endif
 	let rate = params.liquidCorrection.w;
 	if (!(rate > 0.0)) {
 		return 1.0;
 	}
+//#if MULTI_LIQUID
+	var gridDeterminant = restDensity * phaseVolume / phaseMass;
+	if (params.liquidSeparation.y > 0.5) {
+		gridDeterminant = phaseVolume / phaseReferenceVolume;
+	}
+//#else
 	let gridDeterminant = restDensity * phaseVolume / phaseMass;
+//#endif
 	if (!finiteFloat(gridDeterminant) || gridDeterminant <= 0.0 || !(determinant > 0.0)) {
 		return 1.0;
 	}
@@ -693,6 +760,10 @@ fn triangleDistanceSample(
 fn clearGridNode(index: u32) {
 	atomicStore(&bucketHeads[index], -1);
 	gridNodes[index].mass = 0.0;
+//#if MULTI_LIQUID
+	gridNodes[index].waterReferenceVolume = 0.0;
+	gridNodes[index].oilReferenceVolume = 0.0;
+//#endif
 	gridNodes[index].momentum = vec2<f32>(0.0, 0.0);
 	gridNodes[index].velocity = vec2<f32>(0.0, 0.0);
 	gridNodes[index].waterMass = 0.0;
@@ -987,7 +1058,13 @@ fn prepareParticleState(particle: Particle, particleIndex: u32) {
 				!finiteFloat(material.x) ||
 				material.x <= 0.0 ||
 				!finiteFloat(material.w) ||
+//#if MULTI_LIQUID
+				material.w < 0.0 ||
+				!finiteFloat(material.y) ||
+				material.y < 0.0
+//#else
 				material.w < 0.0
+//#endif
 			) {
 				atomicMin(&stateError[1], particleIndex);
 				atomicOr(&stateError[0], ERROR_P2G | ERROR_P2G_INVALID_MATERIAL);
@@ -1002,6 +1079,16 @@ fn prepareParticleState(particle: Particle, particleIndex: u32) {
 				let pressure = material.x * min(determinant - 1.0, 0.0);
 				stressTimesFt = vec4<f32>(pressure, 0.0, 0.0, pressure);
 			}
+//#if MULTI_LIQUID
+			// Liquids keep their Newtonian viscosity in the shear slot of the material table.
+			// Kirchhoff form of the deviatoric stress mu (C + Cᵀ - tr(C) I); inviscid liquids skip it.
+			if (material.y > 0.0) {
+				let viscous = determinant * material.y;
+				let shear = viscous * (particle.c.y + particle.c.z);
+				let normal = viscous * (particle.c.x - particle.c.w);
+				stressTimesFt = stressTimesFt + vec4<f32>(normal, shear, shear, -normal);
+			}
+//#endif
 		} else if (model == MODEL_POWDER) {
 			if (
 				!finiteFloat(material.x) ||
@@ -1130,6 +1217,14 @@ fn scatterParticleState(particle: Particle, particleIndex: u32) {
 			addFixedPoint(field + 2u, weight * momentum.y / params.physical.y);
 			if (isLiquid) {
 				addFixedPoint(field + 3u, weight * volume / params.physical.z);
+//#if MULTI_LIQUID
+				if (params.liquidSeparation.y > 0.5) {
+					addFixedPoint(
+						node * ATOMIC_GRID_WORDS + select(11u, 12u, model == MODEL_OIL),
+						weight * referenceVolume / params.physical.z,
+					);
+				}
+//#endif
 			}
 		}
 	}
@@ -1142,7 +1237,11 @@ fn gatherAtomicGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
 		return;
 	}
 	clearGridNode(nodeIndex);
+//#if MULTI_LIQUID
+	var values: array<f32, 13>;
+//#else
 	var values: array<f32, 11>;
+//#endif
 	for (var field = 0u; field < ATOMIC_GRID_WORDS; field = field + 1u) {
 		let index = nodeIndex * ATOMIC_GRID_WORDS + field;
 		let value = atomicLoad(&atomicGrid[index]);
@@ -1152,6 +1251,10 @@ fn gatherAtomicGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	if (atomicLoad(&stateError[0]) != 0u) {
 		return;
 	}
+//#if MULTI_LIQUID
+	gridNodes[nodeIndex].waterReferenceVolume = values[11] * params.physical.z;
+	gridNodes[nodeIndex].oilReferenceVolume = values[12] * params.physical.z;
+//#endif
 	gridNodes[nodeIndex].mass = values[0] * params.physical.y;
 	gridNodes[nodeIndex].momentum = vec2<f32>(values[1], values[2]) * params.physical.y;
 	gridNodes[nodeIndex].waterMass = values[3] * params.physical.y;
@@ -1689,16 +1792,49 @@ fn finishGridUpdate(
 				atomicOr(&stateError[0], ERROR_GRID);
 				return;
 			}
+//#if MULTI_LIQUID
+			// Filled-node contact (liquidSeparation.w > 0) tells a resolved interface from a
+			// dispersed mixture by how strongly the two phase volumes oppose each other here.
+			let contactFill = params.liquidSeparation.w;
+			let resolvedInterface =
+				contactFill > 0.0 &&
+				separationLength >=
+					LIQUID_CONTACT_RESOLVED_GRADIENT * (waterVolume + oilVolume);
+			// The legacy contact, and a dispersed mixture, let an unstably ordered pair pass
+			// through each other. A resolved interface keeps its normal instead, so heavy liquid
+			// above light liquid has to overturn by flowing.
+			if (
+				!resolvedInterface &&
+				densityContrast * gravityAlignment < -LIQUID_STABLE_ORDER_EPSILON
+			) {
+//#else
 			if (densityContrast * gravityAlignment < -LIQUID_STABLE_ORDER_EPSILON) {
+//#endif
 				normal = -normal;
 			}
+//#if MULTI_LIQUID
+			var demixing = false;
+			if (contactFill > 0.0 && !resolvedInterface) {
+				// No interface to speak of: separate along gravity, light phase upward.
+				demixing =
+					gravityMagnitude > 0.0 &&
+					abs(densityContrast) > LIQUID_STABLE_ORDER_EPSILON;
+				if (demixing) {
+					normal = sign(densityContrast) * gravity / gravityMagnitude;
+				}
+			}
+//#endif
 			let relativeNormalVelocity = dot(oilVelocity - waterVelocity, normal);
 			let overlapFraction = clamp(
 				2.0 * min(waterVolume, oilVolume) / (waterVolume + oilVolume),
 				0.0,
 				1.0,
 			);
+//#if MULTI_LIQUID
+			var minimumSeparationVelocity = max(
+//#else
 			let minimumSeparationVelocity = max(
+//#endif
 				LIQUID_CONTACT_SEPARATION_FRACTION *
 					overlapFraction *
 					params.physical.x /
@@ -1706,6 +1842,36 @@ fn finishGridUpdate(
 				max(-relativeNormalVelocity, 0.0) *
 					LIQUID_CONTACT_APPROACH_SPEED_MULTIPLIER,
 			);
+//#if MULTI_LIQUID
+			// Experimental filled-node contact. Kernel supports of two layers overlap even when
+			// the liquids only touch, so the legacy target above keeps pushing resting layers
+			// apart. On a resolved interface the phases are in contact only where the node is
+			// full of liquid; contact then stops the approach without rebound, and only liquid
+			// beyond a full node (interpenetration) is driven apart. In a dispersed mixture the
+			// phases separate along gravity at a speed set by their density contrast.
+			if (contactFill > 0.0) {
+				let nodeFill =
+					(waterVolume + oilVolume) /
+					(params.physical.x * params.physical.x *
+						nodeSupportFraction(nodeCoordinate.x, i32(params.grid.x)) *
+						nodeSupportFraction(nodeCoordinate.y, i32(params.grid.y)));
+				minimumSeparationVelocity = relativeNormalVelocity;
+				if (demixing) {
+					minimumSeparationVelocity =
+						LIQUID_DEMIX_CELLS_PER_RELAXATION *
+						abs(densityContrast) *
+						params.physical.x /
+						LIQUID_CONTACT_RELAXATION_SECONDS;
+				} else if (resolvedInterface && nodeFill >= contactFill) {
+					minimumSeparationVelocity =
+						LIQUID_CONTACT_SEPARATION_FRACTION *
+						overlapFraction *
+						max(nodeFill - 1.0, 0.0) *
+						params.physical.x /
+						LIQUID_CONTACT_RELAXATION_SECONDS;
+				}
+			}
+//#endif
 			if (relativeNormalVelocity < minimumSeparationVelocity) {
 				let impulseMagnitude =
 					(minimumSeparationVelocity - relativeNormalVelocity) /
@@ -1917,12 +2083,20 @@ fn accumulatedVolumeGradient(nodeCoordinate: vec2<i32>, phase: u32) -> vec2<f32>
 // step's scatter. Neighbour volumes come from the accumulator because neighbouring nodes may
 // not have written gridNodes yet within this dispatch.
 fn decodeAndUpdateGridNode(nodeIndex: u32) {
+//#if MULTI_LIQUID
+	var values: array<f32, 13>;
+//#else
 	var values: array<f32, 11>;
+//#endif
 	for (var field = 0u; field < ATOMIC_GRID_WORDS; field = field + 1u) {
 		let index = nodeIndex * ATOMIC_GRID_WORDS + field;
 		atomicStore(&atomicGridNext[index], 0);
 		values[field] = f32(atomicLoad(&atomicGrid[index])) / FIXED_POINT_SCALE;
 	}
+//#if MULTI_LIQUID
+	gridNodes[nodeIndex].waterReferenceVolume = values[11] * params.physical.z;
+	gridNodes[nodeIndex].oilReferenceVolume = values[12] * params.physical.z;
+//#endif
 	gridNodes[nodeIndex].mass = values[0] * params.physical.y;
 	gridNodes[nodeIndex].momentum = vec2<f32>(values[1], values[2]) * params.physical.y;
 	gridNodes[nodeIndex].waterMass = values[3] * params.physical.y;
@@ -2403,6 +2577,11 @@ fn g2pParticle(particleIndex: u32) {
 	var affine = vec4<f32>(0.0, 0.0, 0.0, 0.0);
 	var phaseMass = 0.0;
 	var phaseVolume = 0.0;
+//#if MULTI_LIQUID
+	var ownPhaseMass = 0.0;
+	var ownPhaseVolume = 0.0;
+	var ownPhaseReferenceVolume = 0.0;
+//#endif
 	var minimumNodePhaseVolume = 3.0e38;
 
 	for (var oy = 0u; oy < 3u; oy = oy + 1u) {
@@ -2450,6 +2629,24 @@ fn g2pParticle(particleIndex: u32) {
 				phaseMass = phaseMass + weight * nodePhaseMass;
 				phaseVolume = phaseVolume + weight * nodePhaseVolume;
 				minimumNodePhaseVolume = min(minimumNodePhaseVolume, nodePhaseVolume);
+//#if MULTI_LIQUID
+				// The particle's own phase field: with a single phase these equal the sums above.
+				ownPhaseMass = ownPhaseMass + weight * select(
+					gridNodes[nodeIndex].waterMass,
+					gridNodes[nodeIndex].oilMass,
+					isOilParticle,
+				);
+				ownPhaseVolume = ownPhaseVolume + weight * select(
+					gridNodes[nodeIndex].waterVolume,
+					gridNodes[nodeIndex].oilVolume,
+					isOilParticle,
+				);
+				ownPhaseReferenceVolume = ownPhaseReferenceVolume + weight * select(
+					gridNodes[nodeIndex].waterReferenceVolume,
+					gridNodes[nodeIndex].oilReferenceVolume,
+					isOilParticle,
+				);
+//#endif
 			}
 			affine = affine + vec4<f32>(
 				weight * gridVelocity.x * dpos.x,
@@ -2460,6 +2657,9 @@ fn g2pParticle(particleIndex: u32) {
 		}
 	}
 
+//#if MULTI_LIQUID
+	var driftVelocity = vec2<f32>(0.0, 0.0);
+//#endif
 	if (isLiquidParticle) {
 		let particleDeterminant = determinant2x2(particle.f);
 		if (
@@ -2491,11 +2691,36 @@ fn g2pParticle(particleIndex: u32) {
 			atomicOr(&stateError[0], ERROR_G2P);
 			return;
 		}
+//#if MULTI_LIQUID
+		// Experimental: liquids sharing one phase field move with one grid velocity, so a
+		// particle denser or lighter than its own field's mixture could never leave it.
+		// Let it settle at the terminal slip speed driftSeconds * relative density * gravity.
+		let driftSeconds = params.liquidSeparation.z;
+		if (driftSeconds > 0.0) {
+			let ownDensity = ownPhaseMass / ownPhaseVolume;
+			driftVelocity =
+				driftSeconds *
+				((particleDensity - ownDensity) / particleDensity) *
+				params.gravityAndDomain.xy;
+			if (!finiteFloat(ownDensity) || ownDensity <= 0.0 || !finiteVec2(driftVelocity)) {
+				atomicMin(&stateError[1], particleIndex);
+				atomicOr(&stateError[0], ERROR_G2P);
+				return;
+			}
+		}
+//#endif
 	}
 
 	let updatedC = affine * params.material.w;
 	let dt = params.physical.w;
+//#if MULTI_LIQUID
+	var updatedPosition = particle.position + dt * velocity;
+	if (params.liquidSeparation.z > 0.0) {
+		updatedPosition = updatedPosition + dt * driftVelocity;
+	}
+//#else
 	let updatedPosition = particle.position + dt * velocity;
+//#endif
 	if (
 		!finiteVec2(velocity) ||
 		!finiteVec4(updatedC) ||
@@ -2600,7 +2825,17 @@ fn g2pParticle(particleIndex: u32) {
 	) {
 		let fillCorrection =
 			liquidFillCorrection(phaseVolume, minimumNodePhaseVolume) *
+//#if MULTI_LIQUID
+			liquidJSmoothing(
+				material.z,
+				ownPhaseMass,
+				ownPhaseVolume,
+				ownPhaseReferenceVolume,
+				trialDeterminant,
+			);
+//#else
 			liquidJSmoothing(material.z, phaseMass, phaseVolume, trialDeterminant);
+//#endif
 		var correctedF = trialF;
 		if (fillCorrection != 1.0) {
 			correctedF = trialF * sqrt(fillCorrection);
@@ -3622,7 +3857,7 @@ fn cloneObject(@builtin(global_invocation_id) invocation: vec3<u32>) {
 }
 `;
 
-export const MLS_MPM_RENDER_WGSL = /* wgsl */ `
+const MLS_MPM_RENDER_TEMPLATE = /* wgsl */ `
 struct Particle {
 	position: vec2<f32>,
 	velocity: vec2<f32>,
@@ -3641,10 +3876,20 @@ const MODEL_OIL: u32 = 3u;
 const MODEL_POWDER: u32 = 4u;
 const MODEL_REMOVED: u32 = 7u;
 const PARTICLE_MODEL_MASK: u32 = 7u;
+//#if FLUID_PALETTE
+const PARTICLE_MATERIAL_ID_SHIFT: u32 = 5u;
+const FLUID_CHANNELS: u32 = 3u;
+//#endif
 
 struct RenderParams {
 	domainAndRadius: vec4<f32>,
 	particleVolume: vec4<f32>,
+//#if FLUID_PALETTE
+	// Liquid view: colour of each density channel, and the material-table index that owns it
+	// (0xffffffff leaves channel 0 to the water model and channel 1 to the oil model).
+	fluidColors: array<vec4<f32>, 3>,
+	fluidMaterialIds: vec4<u32>,
+//#endif
 }
 
 struct SurfaceRenderParams {
@@ -3666,6 +3911,20 @@ fn particleMaterialModel(particle: Particle) -> u32 {
 	return particle.materialTag & PARTICLE_MODEL_MASK;
 }
 
+//#if FLUID_PALETTE
+// Density channel of a liquid particle: its palette entry, else its model.
+fn fluidChannel(particle: Particle) -> u32 {
+	var channel = select(0u, 1u, particleMaterialModel(particle) == MODEL_OIL);
+	let materialId = particle.materialTag >> PARTICLE_MATERIAL_ID_SHIFT;
+	for (var entry = 0u; entry < FLUID_CHANNELS; entry = entry + 1u) {
+		if (params.fluidMaterialIds[entry] == materialId) {
+			channel = entry;
+		}
+	}
+	return channel;
+}
+
+//#endif
 struct VertexOutput {
 	@builtin(position) position: vec4<f32>,
 	@location(0) localPosition: vec2<f32>,
@@ -3731,6 +3990,14 @@ fn vertexMain(
 	} else if (model == MODEL_POWDER) {
 		materialColor = vec3<f32>(0.72, 0.48, 0.3);
 	}
+//#if FLUID_PALETTE
+	if (isLiquid) {
+		let channel = fluidChannel(particle);
+		if (params.fluidColors[channel].a > 0.5) {
+			materialColor = params.fluidColors[channel].rgb;
+		}
+	}
+//#endif
 	if (model == MODEL_NEO_HOOKEAN) {
 		materialColor = mix(
 			materialColor,
@@ -3930,8 +4197,13 @@ fn fluidSplatVertexMain(
 	output.offset = offset;
 	let areaDensity = area * 4.0 / (FLUID_PI * kernelRadius * kernelRadius);
 	output.weights = vec4<f32>(
+//#if FLUID_PALETTE
+		areaDensity,
+		f32(fluidChannel(particle)),
+//#else
 		select(0.0, areaDensity, model == MODEL_WATER),
 		select(0.0, areaDensity, model == MODEL_OIL),
+//#endif
 		discRadius,
 		kernelRadius,
 	);
@@ -3950,14 +4222,30 @@ fn fluidSplatFragmentMain(input: FluidSplatOutput) -> @location(0) vec4<f32> {
 		input.weights.z + 0.5 * pixelWorld,
 		distance,
 	);
+//#if FLUID_PALETTE
+	// Channels 0, 1 and 2 of the liquid density live in r, g and a; b holds the droplet discs.
+	let density = input.weights.x * kernel;
+	let channel = u32(input.weights.y);
+	return vec4<f32>(
+		select(0.0, density, channel == 0u),
+		select(0.0, density, channel == 1u),
+		disc,
+		select(0.0, density, channel == 2u),
+	);
+//#else
 	return vec4<f32>(input.weights.x * kernel, input.weights.y * kernel, disc, 0.0);
+//#endif
 }
 
 fn fluidTotalAt(coordinate: vec2<i32>) -> f32 {
 	let size = vec2<i32>(textureDimensions(fluidDensity));
 	let clamped = clamp(coordinate, vec2<i32>(0, 0), size - vec2<i32>(1, 1));
 	let sample = textureLoad(fluidDensity, clamped, 0);
+//#if FLUID_PALETTE
+	return sample.x + sample.y + sample.w;
+//#else
 	return sample.x + sample.y;
+//#endif
 }
 
 @fragment
@@ -3965,7 +4253,11 @@ fn fluidCompositeFragmentMain(input: SurfaceVertexOutput) -> @location(0) vec4<f
 	let background = vec3<f32>(0.035, 0.047, 0.063);
 	let coordinate = vec2<i32>(input.position.xy);
 	let sample = textureLoad(fluidDensity, coordinate, 0);
+//#if FLUID_PALETTE
+	let total = sample.x + sample.y + sample.w;
+//#else
 	let total = sample.x + sample.y;
+//#endif
 	let gradient = 0.5 * vec2<f32>(
 		fluidTotalAt(coordinate + vec2<i32>(1, 0)) - fluidTotalAt(coordinate - vec2<i32>(1, 0)),
 		fluidTotalAt(coordinate + vec2<i32>(0, 1)) - fluidTotalAt(coordinate - vec2<i32>(0, 1)),
@@ -3979,11 +4271,29 @@ fn fluidCompositeFragmentMain(input: SurfaceVertexOutput) -> @location(0) vec4<f
 	if (coverage <= 1.0e-4) {
 		return vec4<f32>(background, 1.0);
 	}
+//#if FLUID_PALETTE
+	// Each liquid keeps its colour where it dominates; shares near a half blend, which reads
+	// as a thin interface between two liquids and as a mixed colour inside a mixture.
+	let shares = vec3<f32>(sample.x, sample.y, sample.w) / max(total, 1.0e-6);
+	let sharpened = smoothstep(vec3<f32>(0.35), vec3<f32>(0.65), shares);
+	let sharpenedSum = sharpened.x + sharpened.y + sharpened.z;
+	var blend = shares;
+	if (sharpenedSum > 1.0e-4) {
+		blend = sharpened / sharpenedSum;
+	}
+	var color =
+		blend.x * params.fluidColors[0].rgb +
+		blend.y * params.fluidColors[1].rgb +
+		blend.z * params.fluidColors[2].rgb;
+	let dominantShare = max(shares.x, max(shares.y, shares.z));
+	let interfaceHighlight = (1.0 - smoothstep(0.06, 0.24, dominantShare - 0.5)) * 0.18;
+//#else
 	let waterColor = vec3<f32>(0.12, 0.48, 0.88);
 	let oilColor = vec3<f32>(0.91, 0.62, 0.18);
 	let waterShare = sample.x / max(total, 1.0e-6);
 	var color = mix(oilColor, waterColor, smoothstep(0.35, 0.65, waterShare));
 	let interfaceHighlight = (1.0 - smoothstep(0.06, 0.24, abs(waterShare - 0.5))) * 0.18;
+//#endif
 	color = mix(color, vec3<f32>(0.96, 0.89, 0.68), interfaceHighlight);
 	// A thin bright rim along the free surface and lighter spray read as liquid.
 	let rim = (1.0 - smoothstep(0.0, 2.5, insidePixels)) * surfaceCoverage;
@@ -3992,3 +4302,34 @@ fn fluidCompositeFragmentMain(input: SurfaceVertexOutput) -> @location(0) vec4<f
 	return vec4<f32>(mix(background, color, coverage), 1.0);
 }
 `;
+
+/**
+ * Compute kernels of every scene that uses none of the multi-liquid options: 11 accumulator
+ * words per node, J smoothing over both liquid models together and the legacy phase contact.
+ */
+export const MLS_MPM_COMPUTE_WGSL = selectWgslVariant(
+	MLS_MPM_COMPUTE_TEMPLATE,
+	'MULTI_LIQUID',
+	false
+);
+/**
+ * Compute kernels with liquid viscosity, J smoothing per phase field, the reference-volume
+ * transfer (13 accumulator words per node), the sedimentation drift and filled-node contact.
+ */
+export const MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL = selectWgslVariant(
+	MLS_MPM_COMPUTE_TEMPLATE,
+	'MULTI_LIQUID',
+	true
+);
+/** Renderer whose liquid view colours the water and the oil model. */
+export const MLS_MPM_RENDER_WGSL = selectWgslVariant(
+	MLS_MPM_RENDER_TEMPLATE,
+	'FLUID_PALETTE',
+	false
+);
+/** Renderer whose liquid view and markers colour up to three liquids by `fluidPalette`. */
+export const MLS_MPM_FLUID_PALETTE_RENDER_WGSL = selectWgslVariant(
+	MLS_MPM_RENDER_TEMPLATE,
+	'FLUID_PALETTE',
+	true
+);

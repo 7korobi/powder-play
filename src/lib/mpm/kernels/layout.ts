@@ -16,9 +16,30 @@ import {
 	type MpmConstitutiveModel
 } from '../materials.js';
 
+/** Colour of one liquid in the particle-splat liquid view and the particle markers. */
+export interface MpmMlsGpuFluidPaletteEntry {
+	readonly material: MpmMaterialParameters;
+	/** Linear RGB, each component in [0, 1]. */
+	readonly color: readonly [number, number, number];
+}
+
+/** The liquid view blends its density target's three free channels. */
+export const MAX_FLUID_PALETTE_ENTRIES = 3;
+/** Channel colours when no palette is given: channel 0 is the water model, 1 the oil model. */
+export const DEFAULT_FLUID_COLORS = [
+	[0.12, 0.48, 0.88],
+	[0.91, 0.62, 0.18],
+	[0, 0, 0]
+] as const;
+
 export type MpmMlsGpuConfig = Omit<MpmStepConfig, 'dt' | 'gravity'> & {
 	readonly capacity?: number;
 	readonly particleMarkerReferenceArea?: number;
+	/**
+	 * Up to three liquids drawn in their own colours. Liquids without an entry keep the
+	 * model colours of channels 0 (water) and 1 (oil), so list either none or all of them.
+	 */
+	readonly fluidPalette?: readonly MpmMlsGpuFluidPaletteEntry[];
 };
 
 export interface MpmMlsGpuDeviceLimits {
@@ -102,6 +123,11 @@ export interface ValidatedMpmMlsGpuInput {
 	readonly wallBoundaryCellsF32: number;
 	readonly gradientScale: number;
 	readonly gradientScaleF32: number;
+	/** Palette entries resolved to material-table keys. */
+	readonly fluidPalette: readonly {
+		readonly key: string;
+		readonly color: readonly [number, number, number];
+	}[];
 }
 
 export interface MpmMlsGpuMaterialDefinition {
@@ -142,10 +168,27 @@ export interface MpmMlsGpuLiquidCorrection {
 	readonly jSmoothingRate?: number;
 	/** Simulated duration of the batch; isolated particles fall `g t² / 2` per separation pass. */
 	readonly batchSeconds?: number;
+	/**
+	 * Transfer each phase's reference volume so J smoothing targets current / reference volume.
+	 * Required when liquids of different rest density share a phase field.
+	 */
+	readonly referenceVolumeTransfer?: boolean;
+	/** Terminal-slip time of the sedimentation drift between liquids sharing a phase field. */
+	readonly driftSeconds?: number;
+	/**
+	 * Liquid fill of a node at which the two phase fields count as touching (0 keeps the
+	 * legacy overlap-driven contact).
+	 */
+	readonly contactFill?: number;
 }
 /** Legacy wall velocity taper width used by the Gate 4 world-unit scenes. */
 export const DEFAULT_WALL_BOUNDARY_CELLS = 8;
 export const RENDER_PARAMS_BYTES = 32;
+/**
+ * Render parameters of a scene with a `fluidPalette`: the 32 bytes above, then three palette
+ * colours (48 bytes) and the material-table indices that own them (16 bytes).
+ */
+export const FLUID_PALETTE_RENDER_PARAMS_BYTES = 96;
 export const SURFACE_RENDER_PARAMS_BYTES = 32;
 export const COMPUTE_WORKGROUP_SIZE = 64;
 export const NUMERICAL_STATUS_WORDS = 8;
@@ -371,6 +414,8 @@ export function validateMpmMlsGpuInput(
 		'GPU grid height',
 		true
 	);
+
+	const fluidPalette = validateFluidPalette(rawConfig.fluidPalette);
 
 	if (!Array.isArray(particles)) {
 		throw new TypeError('particles must be an array');
@@ -705,7 +750,10 @@ export function validateMpmMlsGpuInput(
 			material,
 			wallFriction,
 			...(rawConfig.wallBoundaryCells === undefined ? {} : { wallBoundaryCells }),
-			capacity: particleCapacity
+			capacity: particleCapacity,
+			...(fluidPalette.length === 0
+				? {}
+				: { fluidPalette: config.fluidPalette as readonly MpmMlsGpuFluidPaletteEntry[] })
 		},
 		particleCount,
 		particleCapacity,
@@ -737,8 +785,50 @@ export function validateMpmMlsGpuInput(
 		wallFrictionF32,
 		wallBoundaryCellsF32,
 		gradientScale,
-		gradientScaleF32
+		gradientScaleF32,
+		fluidPalette
 	};
+}
+
+function validateFluidPalette(value: unknown): ValidatedMpmMlsGpuInput['fluidPalette'] {
+	if (value === undefined) return [];
+	if (!Array.isArray(value) || value.length > MAX_FLUID_PALETTE_ENTRIES) {
+		throw new RangeError(
+			`fluidPalette must be an array of at most ${MAX_FLUID_PALETTE_ENTRIES} entries`
+		);
+	}
+	const keys = new Set<string>();
+	return value.map((entry: unknown, index) => {
+		const record = assertRecord(entry, `fluidPalette[${index}]`);
+		const definition = createMpmMlsGpuMaterialDefinition(
+			record.material as MpmMaterialParameters,
+			`fluidPalette[${index}].material`
+		);
+		if (definition.model !== 'water' && definition.model !== 'oil') {
+			throw new RangeError(`fluidPalette[${index}].material must be a liquid`);
+		}
+		if (keys.has(definition.key)) {
+			throw new RangeError(`fluidPalette[${index}].material repeats an earlier entry`);
+		}
+		keys.add(definition.key);
+		const color = record.color;
+		if (
+			!Array.isArray(color) ||
+			color.length !== 3 ||
+			color.some(
+				(component) =>
+					typeof component !== 'number' ||
+					!Number.isFinite(component) ||
+					component < 0 ||
+					component > 1
+			)
+		) {
+			throw new RangeError(
+				`fluidPalette[${index}].color must be three numbers between zero and one`
+			);
+		}
+		return { key: definition.key, color: [color[0], color[1], color[2]] as const };
+	});
 }
 
 export function calculateMpmMlsGpuBufferLayout(
@@ -947,7 +1037,11 @@ export function calculateMpmMlsGpuBufferLayout(
 	if (limits.maxUniformBufferBindingSize < SIMULATION_PARAMS_BYTES) {
 		throw new RangeError('GPU maxUniformBufferBindingSize is too small for simulation parameters');
 	}
-	if (limits.maxUniformBufferBindingSize < RENDER_PARAMS_BYTES) {
+	const renderParamsBytes =
+		state.config.fluidPalette === undefined
+			? RENDER_PARAMS_BYTES
+			: FLUID_PALETTE_RENDER_PARAMS_BYTES;
+	if (limits.maxUniformBufferBindingSize < renderParamsBytes) {
 		throw new RangeError('GPU maxUniformBufferBindingSize is too small for render parameters');
 	}
 	if (limits.maxUniformBufferBindingSize < SURFACE_RENDER_PARAMS_BYTES) {
@@ -975,7 +1069,7 @@ export function calculateMpmMlsGpuBufferLayout(
 		['fracture bond topology', fractureBondTopologyBufferBytes],
 		['water/oil surface field', surfaceFieldBytes],
 		['simulation parameters', SIMULATION_PARAMS_BYTES],
-		['render parameters', RENDER_PARAMS_BYTES],
+		['render parameters', renderParamsBytes],
 		['surface render parameters', SURFACE_RENDER_PARAMS_BYTES],
 		['numerical status', NUMERICAL_STATUS_BYTES],
 		['particle readback', readbackBytes]
@@ -1170,7 +1264,11 @@ export function packMpmMlsGpuStepParameters(
 		const { fillRelaxationRate, separationDistance, separationStrength } = liquidCorrection;
 		const jSmoothingRate = liquidCorrection.jSmoothingRate ?? 0;
 		const batchSeconds = liquidCorrection.batchSeconds ?? 0;
+		const driftSeconds = liquidCorrection.driftSeconds ?? 0;
+		const contactFill = liquidCorrection.contactFill ?? 0;
 		if (
+			!(contactFill === 0 || (contactFill >= 0.5 && contactFill <= 1.5)) ||
+			!(driftSeconds >= 0 && driftSeconds <= 0.1) ||
 			!(batchSeconds >= 0 && batchSeconds < 1) ||
 			!(fillRelaxationRate >= 0 && fillRelaxationRate <= 1) ||
 			!(jSmoothingRate >= 0 && jSmoothingRate <= 1) ||
@@ -1178,10 +1276,15 @@ export function packMpmMlsGpuStepParameters(
 			!(separationStrength >= 0 && separationStrength <= 1)
 		) {
 			throw new RangeError(
-				'liquidCorrection requires fillRelaxationRate, jSmoothingRate and separationStrength in [0, 1], separationDistance in [0, 1.5], and batchSeconds in [0, 1)'
+				'liquidCorrection requires fillRelaxationRate, jSmoothingRate and separationStrength in [0, 1], separationDistance in [0, 1.5], batchSeconds in [0, 1), driftSeconds in [0, 0.1], and contactFill of 0 or in [0.5, 1.5]'
 			);
 		}
-		new Float32Array(result, 160, 4).set([batchSeconds, 0, 0, 0]);
+		new Float32Array(result, 160, 4).set([
+			batchSeconds,
+			liquidCorrection.referenceVolumeTransfer === true ? 1 : 0,
+			driftSeconds,
+			contactFill
+		]);
 		new Float32Array(result, 144, 4).set([
 			fillRelaxationRate,
 			separationDistance,
@@ -1220,9 +1323,10 @@ function createMpmMlsGpuMaterialDefinition(
 	const model = normalizeMpmConstitutiveModel(normalized.model, `${name}.model`);
 	const modelCode = encodeMpmConstitutiveModel(model);
 	const lambda = finiteFloat32(normalized.lambda, `${name}.lambda`);
+	// Liquids have no shear modulus; their table slot carries the Newtonian viscosity.
 	const mu =
-		model === 'water' || model === 'oil'
-			? finiteFloat32(normalized.mu, `${name}.mu`)
+		normalized.model === 'water' || normalized.model === 'oil'
+			? finiteFloat32(normalized.viscosity ?? 0, `${name}.viscosity`)
 			: finiteFloat32(normalized.mu, `${name}.mu`, true);
 	let density = 0;
 	let parameter = 0;
@@ -1257,7 +1361,8 @@ function createMpmMlsGpuMaterialDefinition(
 			density,
 			...(parameter > 0
 				? { equationOfState: { model: 'tait' as const, exponent: parameter } }
-				: {})
+				: {}),
+			...(mu > 0 ? { viscosity: mu } : {})
 		};
 	} else if (model === 'powder') {
 		material = { model, lambda, mu, frictionCoefficient: parameter };
@@ -1287,9 +1392,13 @@ function validateMaterial(value: unknown, name: string): MpmMaterialParameters {
 			throw new RangeError(`${name}.frictionCoefficient is only valid for powder`);
 		}
 		if (density <= 0) throw new RangeError(`${name}.density must be greater than zero`);
+		const viscosity =
+			record.viscosity === undefined ? 0 : finiteNumber(record.viscosity, `${name}.viscosity`);
+		if (viscosity < 0) throw new RangeError(`${name}.viscosity must be non-negative`);
 		finiteFloat32(lambda, `${name}.lambda`, true);
 		finiteFloat32(mu, `${name}.mu`);
 		finiteFloat32(density, `${name}.density`, true);
+		finiteFloat32(viscosity, `${name}.viscosity`);
 		if (equationOfState !== undefined) {
 			finiteFloat32(
 				equationOfState.exponent,
@@ -1302,8 +1411,12 @@ function validateMaterial(value: unknown, name: string): MpmMaterialParameters {
 			mu: 0,
 			model,
 			density,
-			...(equationOfState === undefined ? {} : { equationOfState })
+			...(equationOfState === undefined ? {} : { equationOfState }),
+			...(viscosity > 0 ? { viscosity } : {})
 		};
+	}
+	if (record.viscosity !== undefined) {
+		throw new RangeError(`${name}.viscosity is only valid for liquids`);
 	}
 	if (model === 'powder') {
 		const frictionCoefficient = finiteNumber(

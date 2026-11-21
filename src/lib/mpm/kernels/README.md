@@ -271,6 +271,12 @@ the kernel threshold remain visible. Every particle is drawn as four instances
 (itself and its x-, y-, and corner-wall mirror ghosts); ghosts contribute only
 within one kernel radius of a wall, which removes the half-density band along
 the box walls. The splat cost is independent of the simulation grid.
+The density target keeps the water model in r, the oil model in g and the droplet discs
+in b. `config.fluidPalette` selects a second variant of the renderer instead: it assigns up
+to three liquid materials their own channel (r, g and a) and linear RGB colour, resolved to
+material-table indices in 96 bytes of render parameters, and the particle markers use the
+same colours. A scene without a palette compiles the two-colour renderer with its 32 bytes
+of render parameters. The legacy grid `surface` view colours by model only.
 
 `createExperimentalMpmMlsAtomicGpuSolver` also accepts three opt-in liquid
 distribution corrections (all disabled by default; disabled results are
@@ -294,6 +300,49 @@ bitwise unchanged). They pack into `SimulationParams.liquidCorrection`:
   sub-cell J differences random-walk and break hydrostatics.
 - `liquidJSmoothingSeconds` relaxes J toward the grid-averaged J
   (`ρ₀ × node volume / node mass`), assuming a single rest density.
+
+### Multi-liquid kernels
+
+Tanks that hold several liquids (the `/labs/mpm/liquids` lab) need more from the kernels.
+That code is a second variant of the compute module, `MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL`;
+`shaders.ts` keeps both variants in one template between `//#if MULTI_LIQUID` markers. A
+solver compiles the multi-liquid variant only when one of its liquids has a `viscosity` or
+when it is created with one of the three options below. Every other scene compiles
+`MLS_MPM_COMPUTE_WGSL`, which is the module as it was before these options existed, so
+its results and its GPU work do not depend on them. The variant is chosen once: adding a
+viscous liquid to a solver created without one is rejected.
+
+In the multi-liquid variant, J smoothing uses the grid-averaged J of the particle's own
+phase field (the water or the oil field) instead of both fields together. The three options
+pack into `SimulationParams.liquidSeparation.yzw`:
+- `liquidContactFill` replaces the legacy water/oil contact target. Quadratic kernels of
+  two layers overlap across about one cell even when the liquids only touch, so the
+  legacy target (`0.25 × overlap × cellSize / 0.05 s`, or the reflected approach speed)
+  keeps pushing resting layers apart: in the SI tank it lifted the top layer of a settled
+  three-layer stack by 20 mm within 0.05 s. With this option a node first tells a resolved
+  interface from a dispersed mixture: the interface is resolved where the opposing
+  phase-volume gradients reach half the node's liquid volume
+  (`MPM_LIQUID_CONTACT_RESOLVED_GRADIENT`).
+  - On a resolved interface the fields are in contact only where the wall-corrected liquid
+    fill `(waterVolume + oilVolume) / (h² × support)` reaches the given fraction. Contact
+    removes the approaching normal velocity without rebound, and a separating bias
+    `0.25 × overlap × (fill − 1) × cellSize / 0.05 s` acts only on interpenetrating liquid.
+    The normal keeps its direction whichever liquid is on top, so heavy liquid above light
+    liquid cannot pass through it and has to overturn by flowing.
+  - In a dispersed mixture the normal is the gravity axis, and the fields separate at
+    `2.5 × |density contrast| × cellSize / 0.05 s` with the lighter one moving up. The
+    legacy stable-order reversal of the normal still applies there, as it does without
+    this option.
+- `liquidMixedDensityPhases` lets liquids of different rest density share one phase
+  field. Each liquid particle then also scatters its reference volume (accumulator
+  words 11 and 12, nine more fixed-point adds per particle and microstep), and J
+  smoothing targets `phase volume / phase reference volume`, which does not depend on a
+  rest density.
+- `liquidDriftSeconds` gives liquids that share a field a sedimentation drift. They move
+  with one grid velocity, so a stray particle could never leave a mixture; its position
+  (not its stored velocity) advances by an extra
+  `driftSeconds × (ρ − ρ_own field) / ρ × gravity`.
+
 The measurements and remaining issues are in `docs/LEDGER-POWDER-PLAY.md`.
 
 ## Interaction and capacity
@@ -373,6 +422,10 @@ there is no saturation or automatic fallback. The range is roughly ±128
 reference units per node/component, not an arbitrary-density/velocity guarantee.
 Gathering decodes and clears the accumulators for the next step.
 Two accumulators add 88 bytes per halo node (162,712 bytes for the SI 40×40 grid).
+The multi-liquid kernels hold 13 int32 words per node for the two reference volumes, so
+their accumulators add 104 bytes per node (192,296 bytes for the same grid). The two
+reference-volume fields of their `GridNode` occupy what is alignment padding in the
+default variant, so the stride stays 80 bytes.
 
 For CFL batches without bonded bodies or fracture bonds, the atomic solver
 fuses each microstep into two dispatches (`fusedMicrosteps`, default true):
@@ -399,7 +452,14 @@ The Gate 4 scene uses water, oil, and 200 three-particle Neo-Hookean pebbles;
 powder remains an optional experimental constitutive model, not part of this
 initial sample.
 Water and oil use a tension-free, weakly-compressible bulk equation of state;
-their reference densities affect particle mass. Liquid deformation is
+their reference densities affect particle mass. A liquid material may set `viscosity`
+(dynamic viscosity in stress × time). It is stored in the shear slot of the material
+table, which the kernels do not read for inviscid liquids, and adds the Kirchhoff form of
+the Newtonian deviatoric stress `J μ (C + Cᵀ − tr(C) I)` from the APIC velocity gradient in
+both the multi-liquid GPU kernels and the CPU reference. Inviscid liquids skip the term.
+`deriveMpmMlsGpuCflBounds` floors the wave-speed bound at `8 μ / (ρ₀ h)`, which keeps
+`dt ≤ h² / (4 ν)` for explicit viscosity even at the `J = 2` clamp; this needs
+`config.grid`. Liquid deformation is
 projected to its volume-preserving polar rotation, discarding shear that does
 not contribute to fluid stress. Powder uses a
 Drucker-Prager-like pressure-dependent shear cap in log-stretch space, and its

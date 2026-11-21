@@ -23,7 +23,10 @@ import {
 import {
 	calculateMpmMlsGpuBufferLayout,
 	COMPUTE_WORKGROUP_SIZE,
+	DEFAULT_FLUID_COLORS,
+	FLUID_PALETTE_RENDER_PARAMS_BYTES,
 	MATERIAL_STRIDE_BYTES,
+	MAX_FLUID_PALETTE_ENTRIES,
 	NUMERICAL_STATUS_BYTES,
 	NUMERICAL_STATUS_WORDS,
 	PARTICLE_DAMAGE_WORD,
@@ -48,7 +51,12 @@ import {
 	type MpmMlsGpuObjectRange,
 	type ValidatedMpmMlsGpuInput
 } from './layout.js';
-import { MLS_MPM_COMPUTE_WGSL, MLS_MPM_RENDER_WGSL } from './shaders.js';
+import {
+	MLS_MPM_COMPUTE_WGSL,
+	MLS_MPM_FLUID_PALETTE_RENDER_WGSL,
+	MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL,
+	MLS_MPM_RENDER_WGSL
+} from './shaders.js';
 
 export type { MpmMlsGpuConfig } from './layout.js';
 
@@ -423,6 +431,10 @@ const TRIANGLE_FIELD_CANDIDATE_BODY_WORD_BITS = 32;
 export const MPM_MLS_GPU_DRAG_STIFFNESS = 20;
 export const MPM_MLS_GPU_DRAG_DAMPING = 8;
 const FLUID_DENSITY_FORMAT: GPUTextureFormat = 'rgba16float';
+/** Int32 words per node of a fixed-point accumulator: see ATOMIC_GRID_WORDS in shaders.ts. */
+const ATOMIC_GRID_NODE_BYTES = 11 * Int32Array.BYTES_PER_ELEMENT;
+/** The multi-liquid kernels add the reference volume of each liquid phase field. */
+const MULTI_LIQUID_ATOMIC_GRID_NODE_BYTES = 13 * Int32Array.BYTES_PER_ELEMENT;
 const TEXTURE_USAGE = { TEXTURE_BINDING: 0x04, RENDER_ATTACHMENT: 0x10 } as const;
 const BUFFER_USAGE = {
 	MAP_READ: 0x0001,
@@ -462,6 +474,24 @@ export interface MpmMlsGpuAtomicSolverOptions {
 	readonly liquidSeparationStrength?: number;
 	/** Experimental: relaxation time (s) of liquid J toward the grid-averaged J. */
 	readonly liquidJSmoothingSeconds?: number;
+	/**
+	 * Experimental: liquids of different rest density share a phase field. Transfers each
+	 * phase's reference volume (nine more fixed-point adds per liquid particle and microstep)
+	 * so J smoothing targets current / reference volume instead of rest density / density.
+	 */
+	readonly liquidMixedDensityPhases?: boolean;
+	/**
+	 * Experimental: terminal-slip time (s) of the sedimentation drift between liquids that
+	 * share a phase field: slip velocity = time × relative density × gravity. 0 disables it.
+	 */
+	readonly liquidDriftSeconds?: number;
+	/**
+	 * Experimental: the two liquid phase fields count as touching only where a node's liquid
+	 * fill reaches this fraction. Contact then stops their approach without rebound, and only
+	 * interpenetration is driven apart, so resting layers stay in contact. Omitted or 0 keeps
+	 * the legacy contact, which separates the phases wherever their kernels overlap.
+	 */
+	readonly liquidContactFill?: number;
 }
 
 interface LiquidCorrectionSettings {
@@ -469,6 +499,9 @@ interface LiquidCorrectionSettings {
 	readonly fillRelaxationSeconds: number;
 	readonly separationDistance: number;
 	readonly separationStrength: number;
+	readonly mixedDensityPhases: boolean;
+	readonly driftSeconds: number;
+	readonly contactFill: number;
 }
 
 const LIQUID_SEPARATION_REFERENCE_SECONDS = 1 / 120;
@@ -483,7 +516,10 @@ export async function createExperimentalMpmMlsAtomicGpuSolver(
 		liquidFillRelaxationSeconds = 0,
 		liquidSeparationDistance = 0,
 		liquidSeparationStrength = 0.5,
-		liquidJSmoothingSeconds = 0
+		liquidJSmoothingSeconds = 0,
+		liquidMixedDensityPhases = false,
+		liquidDriftSeconds = 0,
+		liquidContactFill = 0
 	}: MpmMlsGpuAtomicSolverOptions = {}
 ): Promise<MpmMlsGpuSolver> {
 	if (
@@ -492,18 +528,48 @@ export async function createExperimentalMpmMlsAtomicGpuSolver(
 		!(liquidJSmoothingSeconds >= 0) ||
 		!Number.isFinite(liquidJSmoothingSeconds) ||
 		!(liquidSeparationDistance >= 0 && liquidSeparationDistance <= 1.5) ||
-		!(liquidSeparationStrength >= 0 && liquidSeparationStrength <= 1)
+		!(liquidSeparationStrength >= 0 && liquidSeparationStrength <= 1) ||
+		typeof liquidMixedDensityPhases !== 'boolean' ||
+		!(liquidDriftSeconds >= 0 && liquidDriftSeconds <= 0.1) ||
+		!(liquidContactFill === 0 || (liquidContactFill >= 0.5 && liquidContactFill <= 1.5))
 	) {
 		throw new RangeError(
-			'liquidFillRelaxationSeconds and liquidJSmoothingSeconds must be finite and non-negative, liquidSeparationDistance within [0, 1.5], and liquidSeparationStrength within [0, 1].'
+			'liquidFillRelaxationSeconds and liquidJSmoothingSeconds must be finite and non-negative, liquidSeparationDistance within [0, 1.5], liquidSeparationStrength within [0, 1], liquidMixedDensityPhases a boolean, liquidDriftSeconds within [0, 0.1], and liquidContactFill 0 or within [0.5, 1.5].'
 		);
 	}
 	return createGpuSolver(canvas, particles, config, cflBounds, true, fusedMicrosteps, {
 		jSmoothingSeconds: liquidJSmoothingSeconds,
 		fillRelaxationSeconds: liquidFillRelaxationSeconds,
 		separationDistance: liquidSeparationDistance,
-		separationStrength: liquidSeparationStrength
+		separationStrength: liquidSeparationStrength,
+		mixedDensityPhases: liquidMixedDensityPhases,
+		driftSeconds: liquidDriftSeconds,
+		contactFill: liquidContactFill
 	});
+}
+
+function isViscousLiquid({ material }: MpmMlsGpuMaterialDefinition): boolean {
+	return (
+		(material.model === 'water' || material.model === 'oil') && (material.viscosity ?? 0) > 0
+	);
+}
+
+/**
+ * Liquid viscosity and the mixed-liquid options live in a second variant of the compute
+ * kernels (see shaders.ts). A scene that needs none of them compiles the first one, whose
+ * WGSL, buffers and parameters are what they were before these options existed.
+ */
+function needsMultiLiquidKernels(
+	state: ValidatedMpmMlsGpuInput,
+	liquidCorrection: LiquidCorrectionSettings | null
+): boolean {
+	return (
+		state.materialTable.some(isViscousLiquid) ||
+		(liquidCorrection !== null &&
+			(liquidCorrection.mixedDensityPhases ||
+				liquidCorrection.driftSeconds > 0 ||
+				liquidCorrection.contactFill > 0))
+	);
 }
 
 async function createGpuSolver(
@@ -525,6 +591,7 @@ async function createGpuSolver(
 		initialState,
 		derivedCflBounds
 	);
+	const multiLiquid = needsMultiLiquidKernels(initialState, liquidCorrection);
 	const session = await createMpmWebGpuSession(canvas);
 	const ownedBuffers = new Set<GPUBuffer>();
 
@@ -540,7 +607,8 @@ async function createGpuSolver(
 					initialState,
 					layout,
 					ownedBuffers,
-					atomicP2g
+					atomicP2g,
+					multiLiquid
 				)
 		);
 		return createSolver(
@@ -551,7 +619,8 @@ async function createGpuSolver(
 			ownedBuffers,
 			certifiedCflBounds,
 			fusedMicrosteps,
-			liquidCorrection
+			liquidCorrection,
+			multiLiquid
 		);
 	} catch (cause) {
 		const cleanupErrors = destroyBuffers(ownedBuffers);
@@ -716,15 +785,17 @@ async function createRuntime(
 	state: ValidatedMpmMlsGpuInput,
 	layout: MpmMlsGpuBufferLayout,
 	ownedBuffers: Set<GPUBuffer>,
-	atomicP2g: boolean
+	atomicP2g: boolean,
+	multiLiquid: boolean
 ): Promise<MpmMlsGpuRuntime> {
+	const fluidPalette = state.fluidPalette.length > 0;
 	const computeModule = device.createShaderModule({
 		label: 'MLS-MPM compute shaders',
-		code: MLS_MPM_COMPUTE_WGSL
+		code: multiLiquid ? MLS_MPM_MULTI_LIQUID_COMPUTE_WGSL : MLS_MPM_COMPUTE_WGSL
 	});
 	const renderModule = device.createShaderModule({
 		label: 'MLS-MPM particle renderer',
-		code: MLS_MPM_RENDER_WGSL
+		code: fluidPalette ? MLS_MPM_FLUID_PALETTE_RENDER_WGSL : MLS_MPM_RENDER_WGSL
 	});
 	await assertShaderModuleCompiles(computeModule, 'MLS-MPM compute shaders');
 	await assertShaderModuleCompiles(renderModule, 'MLS-MPM particle renderer');
@@ -873,10 +944,13 @@ async function createRuntime(
 		Math.ceil(layout.particleCapacity / COMPUTE_WORKGROUP_SIZE)
 	);
 	// Two accumulators let a fused microstep decode one while the next step scatters into the other.
+	const atomicGridBytes =
+		layout.nodeCount *
+		(multiLiquid ? MULTI_LIQUID_ATOMIC_GRID_NODE_BYTES : ATOMIC_GRID_NODE_BYTES);
 	const atomicGrids = atomicP2g
 		? ([
-			createBuffer('MLS-MPM experimental fixed-point grid', layout.nodeCount * 44, BUFFER_USAGE.STORAGE),
-			createBuffer('MLS-MPM experimental fixed-point grid (next)', layout.nodeCount * 44, BUFFER_USAGE.STORAGE)
+			createBuffer('MLS-MPM experimental fixed-point grid', atomicGridBytes, BUFFER_USAGE.STORAGE),
+			createBuffer('MLS-MPM experimental fixed-point grid (next)', atomicGridBytes, BUFFER_USAGE.STORAGE)
 		] as const)
 		: null;
 
@@ -893,7 +967,7 @@ async function createRuntime(
 		),
 		renderParams: createBuffer(
 			'MLS-MPM render parameters',
-			RENDER_PARAMS_BYTES,
+			fluidPalette ? FLUID_PALETTE_RENDER_PARAMS_BYTES : RENDER_PARAMS_BYTES,
 			BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST
 		),
 		materialTable: createBuffer(
@@ -1058,7 +1132,11 @@ async function createRuntime(
 	device.queue.writeBuffer(
 		buffers.renderParams,
 		0,
-		createRenderParameters(state, 'particles')
+		createRenderParameters(
+			state,
+			'particles',
+			new Map(state.materialTable.map((material, index) => [material.key, index]))
+		)
 	);
 	device.queue.writeBuffer(
 		buffers.surfaceRenderParams,
@@ -1491,7 +1569,8 @@ function createSolver(
 	ownedBuffers: Set<GPUBuffer>,
 	cflBounds: MpmMlsGpuCflBounds | null,
 	fusedMicrosteps: boolean,
-	liquidCorrectionSettings: LiquidCorrectionSettings | null = null
+	liquidCorrectionSettings: LiquidCorrectionSettings | null = null,
+	multiLiquid = false
 ): MpmMlsGpuSolver {
 	let currentBuffer = 0;
 	let lastBatchStartBuffer = 0;
@@ -1518,6 +1597,8 @@ function createSolver(
 	let latestCflBatchMicrostepCount = 0;
 	let latestCompletedCflMeasurementSequence = 0;
 	let currentRenderMode: MpmMlsGpuRenderMode = 'particles';
+	// Set when the material table grows, so palette entries can pick up their new indices.
+	let renderParametersStale = false;
 	let fluidTarget: {
 		readonly texture: GPUTexture;
 		readonly bindGroup: GPUBindGroup;
@@ -1541,7 +1622,13 @@ function createSolver(
 			texture,
 			bindGroup: session.device.createBindGroup({
 				layout: runtime.pipelines.fluidComposite.getBindGroupLayout(0),
-				entries: [{ binding: 5, resource: texture.createView() }]
+				// Only the palette variant of the composite reads the render parameters.
+				entries: [
+					...(state.fluidPalette.length > 0
+						? [bufferEntry(1, runtime.buffers.renderParams)]
+						: []),
+					{ binding: 5, resource: texture.createView() }
+				]
 			}),
 			width,
 			height
@@ -1777,13 +1864,30 @@ function createSolver(
 		dt: number
 	): MpmMlsGpuLiquidCorrection | undefined {
 		if (liquidCorrectionSettings === null) return undefined;
-		const { jSmoothingSeconds, fillRelaxationSeconds, separationDistance, separationStrength } =
-			liquidCorrectionSettings;
-		if (fillRelaxationSeconds === 0 && separationDistance === 0 && jSmoothingSeconds === 0) {
+		const {
+			jSmoothingSeconds,
+			fillRelaxationSeconds,
+			separationDistance,
+			separationStrength,
+			mixedDensityPhases,
+			driftSeconds,
+			contactFill
+		} = liquidCorrectionSettings;
+		if (
+			fillRelaxationSeconds === 0 &&
+			separationDistance === 0 &&
+			jSmoothingSeconds === 0 &&
+			!mixedDensityPhases &&
+			driftSeconds === 0 &&
+			contactFill === 0
+		) {
 			return undefined;
 		}
 		return {
 			batchSeconds: stepCount * dt,
+			referenceVolumeTransfer: mixedDensityPhases,
+			driftSeconds,
+			contactFill,
 			jSmoothingRate: jSmoothingSeconds > 0 ? Math.min(1, dt / jSmoothingSeconds) : 0,
 			fillRelaxationRate:
 				fillRelaxationSeconds > 0 ? Math.min(1, dt / fillRelaxationSeconds) : 0,
@@ -2486,13 +2590,14 @@ function createSolver(
 			throw new RangeError('render mode must be "surface", "particles" or "fluid".');
 		}
 		try {
-			if (mode !== currentRenderMode) {
+			if (mode !== currentRenderMode || renderParametersStale) {
 				session.device.queue.writeBuffer(
 					runtime.buffers.renderParams,
 					0,
-					createRenderParameters(state, mode)
+					createRenderParameters(state, mode, materialIndicesByKey)
 				);
 				currentRenderMode = mode;
+				renderParametersStale = false;
 			}
 			const encoder = session.device.createCommandEncoder({
 				label:
@@ -2728,6 +2833,11 @@ function createSolver(
 				);
 		}
 		const addedMaterials = nextMaterialTable.slice(materialTable.length);
+		if (!multiLiquid && addedMaterials.some(isViscousLiquid)) {
+			throw new RangeError(
+				'A viscous liquid needs the multi-liquid kernels, which a solver compiles only when it is created with one.'
+			);
+		}
 		const packedAddedMaterials = packMpmMlsGpuMaterialTable(addedMaterials);
 		const requiredMaterialTableCapacity = Math.max(1, nextMaterialTable.length);
 		let nextMaterialTableBufferCapacity = materialTableBufferCapacity;
@@ -2826,6 +2936,7 @@ function createSolver(
 
 		materialTable = nextMaterialTable;
 		materialIndicesByKey = nextMaterialIndicesByKey;
+		renderParametersStale = state.fluidPalette.length > 0;
 		objectRanges.set(objectId, {
 			objectId,
 			start: destinationStart,
@@ -3719,8 +3830,9 @@ function bufferEntry(binding: number, buffer: GPUBuffer): GPUBindGroupEntry {
 
 function createRenderParameters(
 	state: ValidatedMpmMlsGpuInput,
-	mode: MpmMlsGpuRenderMode
-): Float32Array {
+	mode: MpmMlsGpuRenderMode,
+	materialIndicesByKey: ReadonlyMap<string, number>
+): Float32Array | ArrayBuffer {
 	const radius = Math.fround(
 		state.cellSizeF32 *
 			0.22 *
@@ -3734,7 +3846,7 @@ function createRenderParameters(
 	}
 	// The fluid splat kernel spans two reference particle spacings (see fluidSplatVertexMain).
 	const fluidKernelRadius = Math.fround(2 * Math.sqrt(state.particleMarkerReferenceAreaF32));
-	return new Float32Array([
+	const common = new Float32Array([
 		state.domainWidthF32,
 		state.domainHeightF32,
 		radius,
@@ -3744,6 +3856,21 @@ function createRenderParameters(
 		0,
 		0
 	]);
+	if (state.fluidPalette.length === 0) return common;
+	const parameters = new ArrayBuffer(FLUID_PALETTE_RENDER_PARAMS_BYTES);
+	const floats = new Float32Array(parameters, 0, 20);
+	floats.set(common);
+	// A palette entry owns blend channel `index`; without one the channels follow the model.
+	const materialIds = new Uint32Array(parameters, 80, 4).fill(MAX_U32);
+	for (let channel = 0; channel < MAX_FLUID_PALETTE_ENTRIES; channel += 1) {
+		const entry = state.fluidPalette[channel];
+		floats.set(
+			[...(entry?.color ?? DEFAULT_FLUID_COLORS[channel]), entry ? 1 : 0],
+			8 + channel * 4
+		);
+		if (entry) materialIds[channel] = materialIndicesByKey.get(entry.key) ?? MAX_U32;
+	}
+	return parameters;
 }
 
 function createSurfaceRenderParameters(

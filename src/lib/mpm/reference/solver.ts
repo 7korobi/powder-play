@@ -71,6 +71,11 @@ export type MpmMaterialParameters =
 			readonly model: 'water' | 'oil';
 			readonly density: number;
 			readonly equationOfState?: MpmTaitEquationOfState;
+			/**
+			 * Newtonian dynamic viscosity in stress × time units (areal Pa·s in the SI slab
+			 * scenes). Omitted or zero keeps the liquid inviscid.
+			 */
+			readonly viscosity?: number;
 	  }
 	| {
 			readonly lambda: number;
@@ -428,7 +433,8 @@ export function stepMpm(
 			particle.F,
 			plasticVolume,
 			state.material,
-			particle.damage ?? 0
+			particle.damage ?? 0,
+			particle.C
 		);
 		const stressScale = -validated.dt * state.volume * validated.gradientScale;
 		assertComputedFinite(stressScale, 'particle stress scale');
@@ -2105,13 +2111,20 @@ function validateMaterial(value: unknown, name: string): MpmMaterialParameters {
 			throw new RangeError(`${name}.frictionCoefficient is only valid for powder`);
 		}
 		if (density <= 0) throw new RangeError(`${name}.density must be greater than zero`);
+		const viscosity = value.viscosity ?? 0;
+		assertFiniteNumber(viscosity, `${name}.viscosity`);
+		if (viscosity < 0) throw new RangeError(`${name}.viscosity must be non-negative`);
 		return {
 			lambda,
 			mu: 0,
 			model,
 			density,
-			...(equationOfState === undefined ? {} : { equationOfState })
+			...(equationOfState === undefined ? {} : { equationOfState }),
+			...(viscosity > 0 ? { viscosity } : {})
 		};
+	}
+	if (value.viscosity !== undefined) {
+		throw new RangeError(`${name}.viscosity is only valid for liquids`);
 	}
 	if (model === 'powder') {
 		const frictionCoefficient = value.frictionCoefficient;
@@ -2171,7 +2184,8 @@ function constitutiveStressTimesFt(
 	F: MpmMatrix2,
 	plasticVolume: number,
 	material: MpmMaterialParameters,
-	damage = 0
+	damage = 0,
+	velocityGradient: MpmMatrix2 = { m00: 0, m01: 0, m10: 0, m11: 0 }
 ): MpmMatrix2 {
 	if (material.model === 'water' || material.model === 'oil') {
 		const jacobian = determinant(F);
@@ -2181,12 +2195,25 @@ function constitutiveStressTimesFt(
 					material.lambda *
 					((1 / jacobian) ** material.equationOfState.exponent - 1)
 				: material.lambda * Math.min(jacobian - 1, 0);
-		const stressTimesFt = {
+		let stressTimesFt = {
 			m00: pressureStress,
 			m01: 0,
 			m10: 0,
 			m11: pressureStress
 		};
+		const viscosity = material.viscosity ?? 0;
+		if (viscosity > 0) {
+			// Kirchhoff form of the Newtonian deviatoric stress mu (C + Cᵀ - tr(C) I).
+			const viscous = jacobian * viscosity;
+			const shear = viscous * (velocityGradient.m01 + velocityGradient.m10);
+			const normal = viscous * (velocityGradient.m00 - velocityGradient.m11);
+			stressTimesFt = {
+				m00: pressureStress + normal,
+				m01: shear,
+				m10: shear,
+				m11: pressureStress - normal
+			};
+		}
 		assertComputedMatrixFinite(stressTimesFt, `${material.model} stress`);
 		return stressTimesFt;
 	}

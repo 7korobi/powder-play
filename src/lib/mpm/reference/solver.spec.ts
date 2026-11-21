@@ -570,6 +570,57 @@ describe('CPU MLS-MPM reference', () => {
 		expect(result.diagnostics.outputMomentum.y).toBeCloseTo(-0.0065, 14);
 	});
 
+	it('diffuses a shear layer in a viscous liquid and leaves an inviscid one alone', () => {
+		const material = { lambda: 8, mu: 0 as const, model: 'water' as const, density: 1 };
+		// Uniform liquid whose upper half moves right and lower half left.
+		const shearLayer = (viscosity?: number) =>
+			Array.from({ length: 12 * 12 }, (_, index) => {
+				const column = index % 12;
+				const row = Math.floor(index / 12);
+				return makeParticle({
+					position: { x: 5.125 + column * 0.5, y: 5.125 + row * 0.5 },
+					velocity: { x: row < 6 ? -0.1 : 0.1, y: 0 },
+					volume: 0.25,
+					material: viscosity === undefined ? material : { ...material, viscosity }
+				});
+			});
+		const run = (viscosity?: number) => {
+			let particles: readonly MpmParticle[] = shearLayer(viscosity);
+			for (let step = 0; step < 100; step += 1) {
+				particles = stepMpm(
+					particles,
+					makeConfig({ dt: 0.01, gravity: { x: 0, y: 0 } })
+				).particles;
+			}
+			return particles;
+		};
+		const kineticEnergy = (particles: readonly MpmParticle[]) =>
+			particles.reduce(
+				(sum, { velocity }) => sum + 0.5 * 0.25 * (velocity.x ** 2 + velocity.y ** 2),
+				0
+			);
+		const momentumX = (particles: readonly MpmParticle[]) =>
+			particles.reduce((sum, { velocity }) => sum + 0.25 * velocity.x, 0);
+
+		const inviscid = run();
+		const thin = run(0.5);
+		const viscous = run(2);
+		// After one time unit the layer has spread over sqrt(nu t) = 0.7 and 1.4 cells.
+		expect(kineticEnergy(thin)).toBeLessThan(0.85 * kineticEnergy(inviscid));
+		expect(kineticEnergy(viscous)).toBeLessThan(0.65 * kineticEnergy(inviscid));
+		expect(kineticEnergy(viscous)).toBeLessThan(kineticEnergy(thin));
+		// Viscous stress is internal: it redistributes momentum without creating any.
+		expect(momentumX(viscous)).toBeCloseTo(momentumX(inviscid), 10);
+		expect(viscous[0].material).toMatchObject({ viscosity: 2 });
+		expect(inviscid[0].material).not.toHaveProperty('viscosity');
+		expect(() =>
+			stepMpm(
+				[makeParticle({ material: { ...material, viscosity: -1 } })],
+				makeConfig({ dt: 0.01, gravity: { x: 0, y: 0 } })
+			)
+		).toThrow('viscosity must be non-negative');
+	});
+
 	it('restores compressed liquid volume more strongly with a stiffer EOS', () => {
 		const initialParticle = makeParticle({
 			position: { x: 8.37, y: 8.23 },
