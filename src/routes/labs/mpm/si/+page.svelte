@@ -4,16 +4,20 @@
 	import {
 		createExperimentalMpmMlsAtomicGpuSolver,
 		createMpmMlsGpuSolver,
+		type MpmMlsGpuRenderMode,
 		type MpmMlsGpuSolver
 	} from '#lib/mpm/kernels/solver.js';
+	import { deriveMpmMlsGpuCflBounds } from '#lib/mpm/kernels/cfl-bounds.js';
 	import { calculateMpmCflStepBatch } from '#lib/mpm/kernels/step-scheduler.js';
 	import type { MpmVector2 } from '#lib/mpm/reference/solver.js';
 	import {
 		createSiFluidScene,
 		SI_FLUID_COURANT_LIMIT,
 		SI_FLUID_EFFECTIVE_SOUND_SPEED_M_PER_S,
+		SI_FLUID_CONSERVATIVE_COURANT_LIMIT,
 		SI_FLUID_FIXED_STEP_SECONDS,
 		SI_FLUID_GRID,
+		SI_FLUID_LIQUID_CORRECTION,
 		SI_FLUID_MAX_MICROSTEPS_PER_BATCH,
 		SI_TAIT_WATER_PARAMETERS
 	} from '#lib/mpm/scenes/si-fluid.js';
@@ -29,7 +33,11 @@
 	let measuredFps = $state(0);
 	let effectiveSpeed = $state(0);
 	let unprocessedSeconds = $state(0);
-	let atomicP2g = $state(false);
+	let atomicP2g = $state(true);
+	let particleRefinement = $state<1 | 2>(1);
+	let liquidCorrection = $state(true);
+	let renderMode = $state<MpmMlsGpuRenderMode>('fluid');
+	let courantLimit = $state(SI_FLUID_COURANT_LIMIT);
 	let simulatedSeconds = $state(0);
 	let lastBatchMicrosteps = $state(0);
 	let lastBatchMilliseconds = $state(0);
@@ -41,6 +49,21 @@
 	let sensorGravityUnit = $state<MpmVector2>({ x: 0, y: 1 });
 	let manualGravityX = $state(0);
 	let manualGravityY = $state(1);
+
+	function labHref({
+		p2g = atomicP2g ? 'atomic' : 'gather',
+		cfl = courantLimit,
+		refinement = particleRefinement,
+		correction = liquidCorrection
+	}: {
+		p2g?: 'atomic' | 'gather';
+		cfl?: number;
+		refinement?: 1 | 2;
+		correction?: boolean;
+	} = {}): string {
+		const liquid = correction ? 'corrected' : 'standard';
+		return `?p2g=${p2g}&cfl=${cfl}&particles=${refinement === 2 ? 6400 : 1600}&liquid=${liquid}`;
+	}
 
 	function effectiveGravity(): MpmVector2 {
 		const unit =
@@ -160,7 +183,7 @@
 			activeSolver: MpmMlsGpuSolver,
 			timestamp: number
 		): void => {
-			activeSolver.render('surface');
+			activeSolver.render(renderMode);
 			if (renderWindowStartedAt === 0) renderWindowStartedAt = timestamp;
 			submittedRenderCount += 1;
 		};
@@ -173,21 +196,50 @@
 
 		const start = async (): Promise<void> => {
 			statusMessage = 'WebGPU パイプラインを作成しています。';
-			const transfer = new URL(window.location.href).searchParams.get('p2g');
+			const searchParams = new URL(window.location.href).searchParams;
+			const transfer = searchParams.get('p2g');
 			if (transfer !== null && transfer !== 'gather' && transfer !== 'atomic') {
 				throw new RangeError('P2G 方式は gather または atomic を指定してください。');
 			}
-			atomicP2g = transfer === 'atomic';
-			const scene = createSiFluidScene();
+			const particlesParameter = searchParams.get('particles');
+			if (particlesParameter !== null && particlesParameter !== '1600' && particlesParameter !== '6400') {
+				throw new RangeError('粒子数は 1600 または 6400 を指定してください。');
+			}
+			particleRefinement = particlesParameter === '6400' ? 2 : 1;
+			const cflParameter = searchParams.get('cfl');
+			if (cflParameter !== null && cflParameter !== '0.3' && cflParameter !== '0.4') {
+				throw new RangeError('CFL 上限は 0.3 または 0.4 を指定してください。');
+			}
+			courantLimit =
+				cflParameter === '0.3'
+					? SI_FLUID_CONSERVATIVE_COURANT_LIMIT
+					: SI_FLUID_COURANT_LIMIT;
+			atomicP2g = transfer !== 'gather';
+			const liquidParameter = searchParams.get('liquid');
+			if (
+				liquidParameter !== null &&
+				liquidParameter !== 'corrected' &&
+				liquidParameter !== 'standard'
+			) {
+				throw new RangeError('粒子分布の補正は liquid=corrected または standard を指定してください。');
+			}
+			liquidCorrection = liquidParameter !== 'standard' && atomicP2g;
+			const scene = createSiFluidScene(particleRefinement);
 			particleCount = scene.particles.length;
-			const createSolver = atomicP2g
-				? createExperimentalMpmMlsAtomicGpuSolver
-				: createMpmMlsGpuSolver;
-			const createdSolver = await createSolver(
-				canvas,
-				scene.particles,
-				scene.config
-			);
+			const cflBounds = deriveMpmMlsGpuCflBounds(scene.particles, scene.config);
+			if (cflBounds === null) {
+				throw new Error('この材料から安全な CFL 上限を導出できませんでした。');
+			}
+			const bounds = { ...cflBounds, courantLimit };
+			const createdSolver = atomicP2g
+				? await createExperimentalMpmMlsAtomicGpuSolver(
+					canvas,
+					scene.particles,
+					scene.config,
+					bounds,
+					liquidCorrection ? SI_FLUID_LIQUID_CORRECTION : {}
+				)
+				: await createMpmMlsGpuSolver(canvas, scene.particles, scene.config, bounds);
 			if (disposed) {
 				createdSolver.dispose();
 				return;
@@ -459,20 +511,142 @@
 			<fieldset class="control-group">
 				<legend>P2G 方式の性能比較</legend>
 				<p class="control-description">
-					現在: {atomicP2g ? '整数 atomic scatter（実験）' : '連結リスト gather（標準）'}。
+					現在: {atomicP2g ? '固定小数点 atomic scatter（標準）' : '連結リスト gather（比較）'}。
 					切り替えると初期状態から再開します。
 				</p>
 				<div class="button-row">
-					<a href="?p2g=gather" data-sveltekit-reload aria-current={!atomicP2g ? 'page' : undefined}>
-						標準 gather
+					<a
+						href={labHref({ p2g: 'atomic' })}
+						data-sveltekit-reload
+						aria-current={atomicP2g ? 'page' : undefined}
+					>
+						標準 atomic
 					</a>
-					<a href="?p2g=atomic" data-sveltekit-reload aria-current={atomicP2g ? 'page' : undefined}>
-						実験 atomic
+					<a
+						href={labHref({ p2g: 'gather' })}
+						data-sveltekit-reload
+						aria-current={!atomicP2g ? 'page' : undefined}
+					>
+						比較 gather
 					</a>
 				</div>
 				<p class="caution">
-					実験方式は整数への丸めを伴います。範囲超過では巻き戻して停止します。
-					EOS・有効音速・CFL は標準と同じです。120 fps 達成を保証するものではありません。
+					atomic は格子への加算を整数へ丸め、加算順序によらず同じ結果を再現します。
+					範囲超過では巻き戻して停止します。gather は浮動小数点の連結リスト集計で、
+					圧縮域で遅くなります。EOS・有効音速・CFL は共通で、120 fps 達成を保証するものではありません。
+				</p>
+			</fieldset>
+
+			<fieldset class="control-group">
+				<legend>粒子数</legend>
+				<p class="control-description">
+					現在: {particleCount.toLocaleString('ja-JP')} 粒子。総質量と水量は同じまま、粒子間隔だけを変えます。
+					切り替えると初期状態から再開します。
+				</p>
+				<div class="button-row">
+					<a
+						href={labHref({ refinement: 1 })}
+						data-sveltekit-reload
+						aria-current={particleRefinement === 1 ? 'page' : undefined}
+					>
+						1,600
+					</a>
+					<a
+						href={labHref({ refinement: 2 })}
+						data-sveltekit-reload
+						aria-current={particleRefinement === 2 ? 'page' : undefined}
+					>
+						6,400
+					</a>
+				</div>
+			</fieldset>
+
+			<fieldset class="control-group">
+				<legend>粒子分布の補正</legend>
+				<p class="control-description">
+					現在: {liquidCorrection ? '補正あり（標準）' : 'なし（比較用）'}。激しく揺らした後に、水中の空隙や液面上に浮いた飛沫が残らないようにします。
+					近すぎる粒子を押し広げ、格子で測った充填率と粒子の体積比 J のずれを緩和し、液面上で浮いている粒子を落とします。
+					atomic 方式でのみ有効です。切り替えると初期状態から再開します。
+				</p>
+				<div class="button-row">
+					<a
+						href={labHref({ p2g: 'atomic', correction: true })}
+						data-sveltekit-reload
+						aria-current={liquidCorrection ? 'page' : undefined}
+					>
+						補正あり（標準）
+					</a>
+					<a
+						href={labHref({ correction: false })}
+						data-sveltekit-reload
+						aria-current={!liquidCorrection ? 'page' : undefined}
+					>
+						なし（比較）
+					</a>
+				</div>
+			</fieldset>
+
+			<fieldset class="control-group">
+				<legend>CFL 上限</legend>
+				<p class="control-description">
+					現在: {courantLimit.toFixed(1)}。0.4 が標準です。0.3 は microsteps が約 3 割多い比較用の設定で、
+					時間刻みが変わるため粒子軌道は一致しません。
+				</p>
+				<div class="button-row">
+					<a
+						href={labHref({ cfl: 0.4 })}
+						data-sveltekit-reload
+						aria-current={courantLimit === SI_FLUID_COURANT_LIMIT ? 'page' : undefined}
+					>
+						標準 0.4
+					</a>
+					<a
+						href={labHref({ cfl: 0.3 })}
+						data-sveltekit-reload
+						aria-current={
+							courantLimit === SI_FLUID_CONSERVATIVE_COURANT_LIMIT ? 'page' : undefined
+						}
+					>
+						比較 0.3
+					</a>
+				</div>
+			</fieldset>
+
+			<fieldset class="control-group">
+				<legend>描画方式</legend>
+				<p class="control-description">
+					液面は粒子ごとの面積を画面解像度で重ね、物理面積に合う水面と飛沫を描きます。
+					格子液面は計算格子（40×40）の占有場から描く旧表示、粒子は材料モデルごとに色を分ける診断表示です。
+					シミュレーションの物理計算は変わりません。
+				</p>
+				<div class="button-row render-mode-buttons" role="group" aria-label="描画方式">
+					<button
+						class="secondary-button"
+						type="button"
+						onclick={() => (renderMode = 'fluid')}
+						aria-pressed={renderMode === 'fluid'}
+					>
+						液面
+					</button>
+					<button
+						class="secondary-button"
+						type="button"
+						onclick={() => (renderMode = 'surface')}
+						aria-pressed={renderMode === 'surface'}
+					>
+						格子液面
+					</button>
+					<button
+						class="secondary-button"
+						type="button"
+						onclick={() => (renderMode = 'particles')}
+						aria-pressed={renderMode === 'particles'}
+					>
+						粒子
+					</button>
+				</div>
+				<p class="control-description">
+					現在の水槽は水 1 種のみです。複数材料の色分けは、材料を追加したときに表示されます。
 				</p>
 			</fieldset>
 
@@ -762,6 +936,16 @@
 	.button-row a[aria-current='page'] {
 		background: #1d3650;
 		font-weight: 700;
+	}
+
+	.render-mode-buttons {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
+
+	.render-mode-buttons button[aria-pressed='true'] {
+		border-color: #3f9ef4;
+		background: #1d3650;
+		color: #fff;
 	}
 
 	button {

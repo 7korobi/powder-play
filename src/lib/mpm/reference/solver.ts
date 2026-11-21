@@ -91,6 +91,8 @@ export interface MpmStepConfig {
 	readonly material: MpmMaterialParameters;
 	readonly gravity: MpmVector2;
 	readonly wallFriction?: number;
+	/** Grid-cell width of the wall velocity taper; defaults to the legacy eight cells. */
+	readonly wallBoundaryCells?: number;
 }
 
 export interface MpmStepDiagnostics {
@@ -120,6 +122,7 @@ interface ValidatedConfig {
 	readonly material: MpmMaterialParameters;
 	readonly gravity: MpmVector2;
 	readonly wallFriction: number;
+	readonly wallBoundaryCells: number;
 	readonly domainWidth: number;
 	readonly domainHeight: number;
 	readonly gradientScale: number;
@@ -541,68 +544,80 @@ export function stepMpm(
 		node.velocityX = applyWallCushion(
 			node.velocityX,
 			node.xIndex,
-			validated.grid.cellsX
+			validated.grid.cellsX,
+			validated.wallBoundaryCells
 		);
 		node.velocityY = applyWallCushion(
 			node.velocityY,
 			node.yIndex,
-			validated.grid.cellsY
+			validated.grid.cellsY,
+			validated.wallBoundaryCells
 		);
 		node.velocityX = applyWallTangentialFriction(
 			node.velocityX,
 			node.yIndex,
 			validated.grid.cellsY,
-			validated.wallFriction
+			validated.wallFriction,
+			validated.wallBoundaryCells
 		);
 		node.velocityY = applyWallTangentialFriction(
 			node.velocityY,
 			node.xIndex,
 			validated.grid.cellsX,
-			validated.wallFriction
+			validated.wallFriction,
+			validated.wallBoundaryCells
 		);
 		node.waterVelocityX = applyWallCushion(
 			node.waterVelocityX,
 			node.xIndex,
-			validated.grid.cellsX
+			validated.grid.cellsX,
+			validated.wallBoundaryCells
 		);
 		node.waterVelocityY = applyWallCushion(
 			node.waterVelocityY,
 			node.yIndex,
-			validated.grid.cellsY
+			validated.grid.cellsY,
+			validated.wallBoundaryCells
 		);
 		node.waterVelocityX = applyWallTangentialFriction(
 			node.waterVelocityX,
 			node.yIndex,
 			validated.grid.cellsY,
-			validated.wallFriction
+			validated.wallFriction,
+			validated.wallBoundaryCells
 		);
 		node.waterVelocityY = applyWallTangentialFriction(
 			node.waterVelocityY,
 			node.xIndex,
 			validated.grid.cellsX,
-			validated.wallFriction
+			validated.wallFriction,
+			validated.wallBoundaryCells
 		);
 		node.oilVelocityX = applyWallCushion(
 			node.oilVelocityX,
 			node.xIndex,
-			validated.grid.cellsX
+			validated.grid.cellsX,
+			validated.wallBoundaryCells
 		);
 		node.oilVelocityY = applyWallCushion(
 			node.oilVelocityY,
 			node.yIndex,
-			validated.grid.cellsY
+			validated.grid.cellsY,
+			validated.wallBoundaryCells
 		);
 		node.oilVelocityX = applyWallTangentialFriction(
 			node.oilVelocityX,
 			node.yIndex,
 			validated.grid.cellsY,
-			validated.wallFriction
+			validated.wallFriction,
+			validated.wallBoundaryCells
 		);
 		node.oilVelocityY = applyWallTangentialFriction(
 			node.oilVelocityY,
 			node.xIndex,
 			validated.grid.cellsX,
-			validated.wallFriction
+			validated.wallFriction,
+			validated.wallBoundaryCells
 		);
 		assertGridNodeFinite(node);
 	}
@@ -846,6 +861,8 @@ function validateConfig(config: MpmStepConfig): ValidatedConfig {
 	const bondReferenceDt =
 		raw.bondReferenceDt === undefined ? dt : raw.bondReferenceDt;
 	const wallFriction = raw.wallFriction === undefined ? 0 : raw.wallFriction;
+	const wallBoundaryCells =
+		raw.wallBoundaryCells === undefined ? WALL_CUSHION_CELLS : raw.wallBoundaryCells;
 	const fractureBonds =
 		raw.fractureBonds === undefined
 			? undefined
@@ -863,6 +880,7 @@ function validateConfig(config: MpmStepConfig): ValidatedConfig {
 	assertFiniteNumber(bondStiffness, 'bondStiffness');
 	assertFiniteNumber(bondReferenceDt, 'bondReferenceDt');
 	assertFiniteNumber(wallFriction, 'wallFriction');
+	assertFiniteNumber(wallBoundaryCells, 'wallBoundaryCells');
 	assertFiniteNumber(lambda, 'material.lambda');
 	assertFiniteNumber(mu, 'material.mu');
 	assertVector(gravity, 'gravity');
@@ -899,6 +917,9 @@ function validateConfig(config: MpmStepConfig): ValidatedConfig {
 	}
 	if (wallFriction < 0 || wallFriction > 1) {
 		throw new RangeError('wallFriction must be between zero and one');
+	}
+	if (wallBoundaryCells < 1) {
+		throw new RangeError('wallBoundaryCells must be at least one grid cell');
 	}
 	const domainWidth = cellsX * cellSize;
 	const domainHeight = cellsY * cellSize;
@@ -938,6 +959,7 @@ function validateConfig(config: MpmStepConfig): ValidatedConfig {
 		material,
 		gravity: { x: gravity.x, y: gravity.y },
 		wallFriction,
+		wallBoundaryCells,
 		domainWidth,
 		domainHeight,
 		gradientScale,
@@ -2539,9 +2561,14 @@ function confineAxis(
 	return { position: nextPosition, velocity };
 }
 
-function applyWallCushion(velocity: number, coordinate: number, extent: number): number {
+function applyWallCushion(
+	velocity: number,
+	coordinate: number,
+	extent: number,
+	boundaryCells: number
+): number {
 	const distance = velocity < 0 ? coordinate : extent - coordinate;
-	const cushionCells = Math.min(WALL_CUSHION_CELLS, extent / 4);
+	const cushionCells = Math.min(boundaryCells, extent / 4);
 	return velocity * Math.max(0, Math.min(1, distance / cushionCells));
 }
 
@@ -2549,11 +2576,12 @@ function applyWallTangentialFriction(
 	velocity: number,
 	coordinate: number,
 	extent: number,
-	friction: number
+	friction: number,
+	boundaryCells: number
 ): number {
 	if (friction === 0) return velocity;
 	const distance = Math.max(0, Math.min(coordinate, extent - coordinate));
-	const cushionCells = Math.min(WALL_CUSHION_CELLS, extent / 4);
+	const cushionCells = Math.min(boundaryCells, extent / 4);
 	const wallInfluence = 1 - Math.max(0, Math.min(1, distance / cushionCells));
 	return velocity * (1 - friction * wallInfluence);
 }

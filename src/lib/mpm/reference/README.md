@@ -36,7 +36,9 @@ complete 3×3 quadratic B-spline support, including ghost grid nodes beyond the
 domain edges. Grid walls at the domain edge remove only outward normal velocity;
 after G2P, any particle crossing is clipped to the edge and its outward normal
 velocity is set to zero. `wallFriction` defaults to zero; values from zero to
-one damp tangential velocity near walls over the existing wall-cushion width.
+one damp tangential velocity near walls over the wall-cushion width.
+`wallBoundaryCells` sets that width in grid cells (default eight, capped at a
+quarter of the grid extent); values below one are rejected.
 One is a no-slip approximation, not a calibrated Coulomb-friction coefficient.
 
 ## Equations and model

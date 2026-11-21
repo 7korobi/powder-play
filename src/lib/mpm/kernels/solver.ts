@@ -4,7 +4,10 @@ import type {
 	MpmParticle,
 	MpmVector2
 } from '../reference/solver.js';
-import { decodeMpmConstitutiveModel } from '../materials.js';
+import {
+	decodeMpmConstitutiveModel,
+	MPM_PARTICLE_MARKER_REFERENCE_AREA
+} from '../materials.js';
 import { createMpmWebGpuSession } from '../platform/webgpu.js';
 import {
 	calculateMpmCflSafeDt,
@@ -20,18 +23,28 @@ import {
 import {
 	calculateMpmMlsGpuBufferLayout,
 	COMPUTE_WORKGROUP_SIZE,
+	MATERIAL_STRIDE_BYTES,
 	NUMERICAL_STATUS_BYTES,
 	NUMERICAL_STATUS_WORDS,
+	PARTICLE_DAMAGE_WORD,
 	OBJECT_ID_STRIDE_BYTES,
+	PARTICLE_MATERIAL_TAG_WORD,
+	PARTICLE_VOLUME_WORD,
 	PARTICLE_FLOATS,
+	packMpmMlsGpuMaterialTable,
+	packMpmMlsGpuParticleTag,
 	packMpmMlsGpuStepParameters,
 	PARTICLE_STRIDE_BYTES,
 	RENDER_PARAMS_BYTES,
+	REMOVED_PARTICLE_MODEL_CODE,
 	SURFACE_RENDER_PARAMS_BYTES,
 	SIMULATION_PARAMS_BYTES,
+	unpackMpmMlsGpuParticleTag,
 	validateMpmMlsGpuInput,
 	type MpmMlsGpuBufferLayout,
 	type MpmMlsGpuConfig,
+	type MpmMlsGpuLiquidCorrection,
+	type MpmMlsGpuMaterialDefinition,
 	type MpmMlsGpuObjectRange,
 	type ValidatedMpmMlsGpuInput
 } from './layout.js';
@@ -47,6 +60,8 @@ export interface MpmMlsGpuSelection {
 
 export interface MpmMlsGpuSpeedMeasurement {
 	readonly maximumSpeed: number;
+	/** Largest current material wave speed; null when no finite measurement exists. */
+	readonly maximumWaveSpeed: number | null;
 	readonly sequence: number;
 }
 
@@ -57,10 +72,20 @@ export interface MpmMlsGpuCflFailureDetails {
 	readonly waveSpeedLimit: number;
 }
 
+/** One GPU-rejected CFL attempt; its uncommitted microsteps were rolled back. */
+export interface MpmMlsGpuCflRejectedAttempt {
+	readonly flags: number;
+	readonly attemptedMicrosteps: number;
+	readonly completedMicrosteps: number;
+	readonly measuredMaximumSpeed?: number;
+	readonly cflDetails?: MpmMlsGpuCflFailureDetails;
+}
+
 export interface MpmMlsGpuCflBatchMeasurement extends MpmMlsGpuSpeedMeasurement {
 	readonly recommendedVelocityBound: number;
 	readonly attemptedMicroStepCount: number;
 	readonly retryCount: number;
+	readonly rejectedAttempts: readonly MpmMlsGpuCflRejectedAttempt[];
 	readonly retrySubmissionMilliseconds: number;
 	readonly readbackMilliseconds: number;
 	readonly simulatedDuration: number;
@@ -71,6 +96,9 @@ const ERROR_DEFORMATION = 2;
 const ERROR_DEFORMATION_SUBSTEP_LIMIT = 32;
 const ERROR_CFL_BOUND = 16_384;
 const CFL_RECOVERY_BOUND_SAFETY_FACTOR = 1.25;
+/** Headroom over the measured maximum wave speed when planning the next CFL batch. */
+const CFL_WAVE_SPEED_PLANNING_FACTOR = 1.1;
+const FLOAT32_MAX = 3.4028234663852886e38;
 
 function isCflMicrostepCapacityError(error: unknown): boolean {
 	return (
@@ -101,7 +129,8 @@ export interface MpmMlsGpuOutletBounds {
 export type MpmMlsGpuCflBounds = DerivedMpmMlsGpuCflBounds &
 	Pick<MpmCflMicrostepInput, 'courantLimit'>;
 
-export type MpmMlsGpuRenderMode = 'surface' | 'particles';
+/** `fluid` splats particles at canvas resolution; `surface` reconstructs from the grid field. */
+export type MpmMlsGpuRenderMode = 'surface' | 'particles' | 'fluid';
 
 export interface MpmMlsGpuSolver {
 	readonly deviceLost: Promise<GPUDeviceLostInfo>;
@@ -334,11 +363,20 @@ interface MpmMlsGpuPipelines {
 	readonly applyFractureParticleDamage: GPUComputePipeline;
 	readonly removeParticlesInOutlet: GPUComputePipeline;
 	readonly commitParticles: GPUComputePipeline;
+	/** Fused fixed-point microstep pipelines; null when atomic P2G is disabled. */
+	readonly g2pAndScatter: GPUComputePipeline | null;
+	readonly g2pFusedFinal: GPUComputePipeline | null;
+	readonly decodeAndUpdateGrid: GPUComputePipeline | null;
+	readonly decodeAndUpdateGridInitial: GPUComputePipeline | null;
+	readonly commitFusedProgress: GPUComputePipeline | null;
+	readonly separateLiquidParticles: GPUComputePipeline | null;
 	readonly pick: GPUComputePipeline;
 	readonly cloneObject: GPUComputePipeline;
 	readonly render: GPURenderPipeline;
 	readonly pebbleRender: GPURenderPipeline;
 	readonly surfaceRender: GPURenderPipeline;
+	readonly fluidSplat: GPURenderPipeline;
+	readonly fluidComposite: GPURenderPipeline;
 }
 
 interface MpmMlsGpuStepBindings {
@@ -361,9 +399,15 @@ interface MpmMlsGpuStepBindings {
 	readonly applyFractureParticleDamage: GPUBindGroup;
 	readonly removeParticlesInOutlet: GPUBindGroup;
 	readonly commitParticles: GPUBindGroup;
+	readonly g2pAndScatter: GPUBindGroup | null;
+	readonly g2pFusedFinal: GPUBindGroup | null;
+	readonly decodeAndUpdateGrid: GPUBindGroup | null;
+	readonly decodeAndUpdateGridInitial: GPUBindGroup | null;
+	readonly separateLiquidParticles: GPUBindGroup | null;
 	readonly pick: GPUBindGroup;
 	readonly render: GPUBindGroup;
 	readonly pebbleRender: GPUBindGroup;
+	readonly fluidSplat: GPUBindGroup;
 }
 
 const INTERACTION_PARAMS_BYTES = 32;
@@ -378,6 +422,8 @@ const MAX_U32 = 0xffff_ffff;
 const TRIANGLE_FIELD_CANDIDATE_BODY_WORD_BITS = 32;
 export const MPM_MLS_GPU_DRAG_STIFFNESS = 20;
 export const MPM_MLS_GPU_DRAG_DAMPING = 8;
+const FLUID_DENSITY_FORMAT: GPUTextureFormat = 'rgba16float';
+const TEXTURE_USAGE = { TEXTURE_BINDING: 0x04, RENDER_ATTACHMENT: 0x10 } as const;
 const BUFFER_USAGE = {
 	MAP_READ: 0x0001,
 	COPY_SRC: 0x0004,
@@ -396,13 +442,68 @@ export async function createMpmMlsGpuSolver(
 	return createGpuSolver(canvas, particles, config, cflBounds, false);
 }
 
+export interface MpmMlsGpuAtomicSolverOptions {
+	/**
+	 * Fuse each CFL microstep into G2P+scatter and decode+grid-update dispatches when the
+	 * scene has no bonded bodies or fracture bonds. Results match the unfused fixed-point path.
+	 */
+	readonly fusedMicrosteps?: boolean;
+	/**
+	 * Experimental: relaxation time (s) of liquid J toward the grid-measured occupancy.
+	 * Omitted or 0 disables it; results are then unchanged.
+	 */
+	readonly liquidFillRelaxationSeconds?: number;
+	/**
+	 * Experimental: minimum liquid pair distance as a fraction of the particle spacing,
+	 * enforced by one Jacobi pass after each fused batch. Omitted or 0 disables it.
+	 */
+	readonly liquidSeparationDistance?: number;
+	/** Fraction of the pair overlap removed per 1/120 s of simulated time (default 0.5). */
+	readonly liquidSeparationStrength?: number;
+	/** Experimental: relaxation time (s) of liquid J toward the grid-averaged J. */
+	readonly liquidJSmoothingSeconds?: number;
+}
+
+interface LiquidCorrectionSettings {
+	readonly jSmoothingSeconds: number;
+	readonly fillRelaxationSeconds: number;
+	readonly separationDistance: number;
+	readonly separationStrength: number;
+}
+
+const LIQUID_SEPARATION_REFERENCE_SECONDS = 1 / 120;
+
 export async function createExperimentalMpmMlsAtomicGpuSolver(
 	canvas: HTMLCanvasElement,
 	particles: readonly MpmParticle[],
 	config: MpmMlsGpuConfig,
-	cflBounds?: MpmMlsGpuCflBounds
+	cflBounds?: MpmMlsGpuCflBounds,
+	{
+		fusedMicrosteps = true,
+		liquidFillRelaxationSeconds = 0,
+		liquidSeparationDistance = 0,
+		liquidSeparationStrength = 0.5,
+		liquidJSmoothingSeconds = 0
+	}: MpmMlsGpuAtomicSolverOptions = {}
 ): Promise<MpmMlsGpuSolver> {
-	return createGpuSolver(canvas, particles, config, cflBounds, true);
+	if (
+		!(liquidFillRelaxationSeconds >= 0) ||
+		!Number.isFinite(liquidFillRelaxationSeconds) ||
+		!(liquidJSmoothingSeconds >= 0) ||
+		!Number.isFinite(liquidJSmoothingSeconds) ||
+		!(liquidSeparationDistance >= 0 && liquidSeparationDistance <= 1.5) ||
+		!(liquidSeparationStrength >= 0 && liquidSeparationStrength <= 1)
+	) {
+		throw new RangeError(
+			'liquidFillRelaxationSeconds and liquidJSmoothingSeconds must be finite and non-negative, liquidSeparationDistance within [0, 1.5], and liquidSeparationStrength within [0, 1].'
+		);
+	}
+	return createGpuSolver(canvas, particles, config, cflBounds, true, fusedMicrosteps, {
+		jSmoothingSeconds: liquidJSmoothingSeconds,
+		fillRelaxationSeconds: liquidFillRelaxationSeconds,
+		separationDistance: liquidSeparationDistance,
+		separationStrength: liquidSeparationStrength
+	});
 }
 
 async function createGpuSolver(
@@ -410,7 +511,9 @@ async function createGpuSolver(
 	particles: readonly MpmParticle[],
 	config: MpmMlsGpuConfig,
 	cflBounds: MpmMlsGpuCflBounds | undefined,
-	atomicP2g: boolean
+	atomicP2g: boolean,
+	fusedMicrosteps = false,
+	liquidCorrection: LiquidCorrectionSettings | null = null
 ): Promise<MpmMlsGpuSolver> {
 	if (canvas === null || typeof canvas?.getContext !== 'function') {
 		throw new TypeError('canvas must be an HTML canvas with getContext()');
@@ -446,7 +549,9 @@ async function createGpuSolver(
 			layout,
 			runtime,
 			ownedBuffers,
-			certifiedCflBounds
+			certifiedCflBounds,
+			fusedMicrosteps,
+			liquidCorrection
 		);
 	} catch (cause) {
 		const cleanupErrors = destroyBuffers(ownedBuffers);
@@ -533,6 +638,7 @@ interface MpmMlsGpuRuntime {
 		readonly interactionParams: GPUBuffer;
 		readonly renderParams: GPUBuffer;
 		readonly surfaceRenderParams: GPUBuffer;
+		materialTable: GPUBuffer;
 		readonly stateError: GPUBuffer;
 		readonly bucketHeads: GPUBuffer;
 		readonly bucketNext: GPUBuffer;
@@ -562,9 +668,11 @@ interface MpmMlsGpuRuntime {
 	readonly clearGrid: GPUBindGroup;
 	readonly clearSurfaceOccupancy: GPUBindGroup;
 	readonly surfaceRender: GPUBindGroup;
-	readonly bindings: [MpmMlsGpuStepBindings, MpmMlsGpuStepBindings];
+	readonly commitFusedProgress: GPUBindGroup | null;
+	bindings: [MpmMlsGpuStepBindings, MpmMlsGpuStepBindings];
 	readonly cloneBindings: readonly [GPUBindGroup, GPUBindGroup];
 	readonly reduceParticleSpeedPartials: GPUBindGroup;
+	replaceMaterialTableBuffer(buffer: GPUBuffer): void;
 }
 
 function createTriangleFieldBindings(
@@ -706,6 +814,24 @@ async function createRuntime(
 			'removeParticlesInOutlet'
 		),
 		commitParticles: await createComputePipeline(device, computeModule, 'commitParticles'),
+		g2pAndScatter: atomicP2g
+			? await createComputePipeline(device, computeModule, 'g2pAndScatter')
+			: null,
+		g2pFusedFinal: atomicP2g
+			? await createComputePipeline(device, computeModule, 'g2pFusedFinal')
+			: null,
+		decodeAndUpdateGrid: atomicP2g
+			? await createComputePipeline(device, computeModule, 'decodeAndUpdateGrid')
+			: null,
+		decodeAndUpdateGridInitial: atomicP2g
+			? await createComputePipeline(device, computeModule, 'decodeAndUpdateGridInitial')
+			: null,
+		commitFusedProgress: atomicP2g
+			? await createComputePipeline(device, computeModule, 'commitFusedProgress')
+			: null,
+		separateLiquidParticles: atomicP2g
+			? await createComputePipeline(device, computeModule, 'separateLiquidParticles')
+			: null,
 		pick: await createComputePipeline(device, computeModule, 'pickParticle'),
 		cloneObject: await createComputePipeline(device, computeModule, 'cloneObject'),
 		render: await createRenderPipeline(device, renderModule, format),
@@ -718,6 +844,20 @@ async function createRuntime(
 			label: 'MLS-MPM water/oil surface render pipeline',
 			vertexEntryPoint: 'surfaceVertexMain',
 			fragmentEntryPoint: 'surfaceFragmentMain'
+		}),
+		fluidSplat: await createRenderPipeline(device, renderModule, FLUID_DENSITY_FORMAT, {
+			label: 'MLS-MPM fluid density splat pipeline',
+			vertexEntryPoint: 'fluidSplatVertexMain',
+			fragmentEntryPoint: 'fluidSplatFragmentMain',
+			blend: {
+				color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+				alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' }
+			}
+		}),
+		fluidComposite: await createRenderPipeline(device, renderModule, format, {
+			label: 'MLS-MPM fluid surface composite pipeline',
+			vertexEntryPoint: 'surfaceVertexMain',
+			fragmentEntryPoint: 'fluidCompositeFragmentMain'
 		})
 	};
 
@@ -732,8 +872,12 @@ async function createRuntime(
 		1,
 		Math.ceil(layout.particleCapacity / COMPUTE_WORKGROUP_SIZE)
 	);
-	const atomicGrid = atomicP2g
-		? createBuffer('MLS-MPM experimental fixed-point grid', layout.nodeCount * 44, BUFFER_USAGE.STORAGE)
+	// Two accumulators let a fused microstep decode one while the next step scatters into the other.
+	const atomicGrids = atomicP2g
+		? ([
+			createBuffer('MLS-MPM experimental fixed-point grid', layout.nodeCount * 44, BUFFER_USAGE.STORAGE),
+			createBuffer('MLS-MPM experimental fixed-point grid (next)', layout.nodeCount * 44, BUFFER_USAGE.STORAGE)
+		] as const)
 		: null;
 
 	const buffers = {
@@ -751,6 +895,11 @@ async function createRuntime(
 			'MLS-MPM render parameters',
 			RENDER_PARAMS_BYTES,
 			BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST
+		),
+		materialTable: createBuffer(
+			'MLS-MPM shared material parameters',
+			layout.materialTableBytes,
+			BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST
 		),
 		surfaceRenderParams: createBuffer(
 			'MLS-MPM free-surface render parameters',
@@ -859,12 +1008,12 @@ async function createRuntime(
 		),
 		cflSpeedPartials: createBuffer(
 			'MLS-MPM CFL maximum-speed partials',
-			cflSpeedPartialCount * Float32Array.BYTES_PER_ELEMENT,
+			2 * cflSpeedPartialCount * Float32Array.BYTES_PER_ELEMENT,
 			BUFFER_USAGE.STORAGE
 		),
 		cflMaximumSpeed: createBuffer(
 			'MLS-MPM CFL maximum-speed scalar',
-			Float32Array.BYTES_PER_ELEMENT,
+			2 * Float32Array.BYTES_PER_ELEMENT,
 			BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_SRC
 		),
 		cflStepProgress: createBuffer(
@@ -899,6 +1048,7 @@ async function createRuntime(
 		packMpmMlsGpuStepParameters(state, layout, SURFACE_PARAMETER_DT, { x: 0, y: 0 })
 	);
 	device.queue.writeBuffer(buffers.interactionParams, 0, new Float32Array(8));
+	device.queue.writeBuffer(buffers.materialTable, 0, state.packedMaterialTable);
 	device.queue.writeBuffer(buffers.pickResult, 0, new Uint32Array([MAX_U32, 0, 0, 0]));
 	device.queue.writeBuffer(
 		buffers.outletRemovalCounter,
@@ -940,7 +1090,9 @@ async function createRuntime(
 		bufferEntry(3, buffers.bucketHeads),
 		bufferEntry(5, buffers.gridNodes),
 		bufferEntry(16, buffers.triangleFieldNodes),
-		...(atomicGrid ? [bufferEntry(29, atomicGrid)] : [])
+		...(atomicGrids
+			? [bufferEntry(29, atomicGrids[0]), bufferEntry(31, atomicGrids[1])]
+			: [])
 	]);
 	const clearSurfaceOccupancy = createBindGroup(
 		device,
@@ -959,6 +1111,8 @@ async function createRuntime(
 		const inputBuffers = buffers.particles;
 		const input = inputBuffers[inputIndex];
 		const output = inputBuffers[1 - inputIndex];
+		const atomicGrid = atomicGrids?.[inputIndex] ?? null;
+		const nextAtomicGrid = atomicGrids?.[1 - inputIndex] ?? null;
 		const prepareParticles = createBindGroup(device, pipelines.prepareParticles, [
 			bufferEntry(0, buffers.simulationParams),
 			bufferEntry(1, input),
@@ -966,7 +1120,8 @@ async function createRuntime(
 				? [bufferEntry(29, atomicGrid)]
 				: [bufferEntry(3, buffers.bucketHeads), bufferEntry(4, buffers.bucketNext)]),
 			bufferEntry(6, buffers.stateError),
-			bufferEntry(14, buffers.preparedAffines)
+			bufferEntry(14, buffers.preparedAffines),
+			bufferEntry(30, buffers.materialTable)
 		]);
 		const buildBuckets = createBindGroup(device, pipelines.buildBuckets, [
 			bufferEntry(0, buffers.simulationParams),
@@ -1012,6 +1167,7 @@ async function createRuntime(
 			bufferEntry(5, buffers.gridNodes),
 			bufferEntry(6, buffers.stateError),
 			bufferEntry(14, buffers.preparedAffines),
+			bufferEntry(30, buffers.materialTable),
 			bufferEntry(16, buffers.triangleFieldNodes)
 		]);
 		const updateGrid = createBindGroup(device, pipelines.updateGrid, [
@@ -1028,7 +1184,8 @@ async function createRuntime(
 			bufferEntry(2, output),
 			bufferEntry(5, buffers.gridNodes),
 			bufferEntry(6, buffers.stateError),
-			bufferEntry(16, buffers.triangleFieldNodes)
+			bufferEntry(16, buffers.triangleFieldNodes),
+			bufferEntry(30, buffers.materialTable)
 		]);
 		const validateCflParticles = createBindGroup(
 			device,
@@ -1036,7 +1193,8 @@ async function createRuntime(
 			[
 				bufferEntry(0, buffers.simulationParams),
 				bufferEntry(1, output),
-				bufferEntry(6, buffers.stateError)
+				bufferEntry(6, buffers.stateError),
+				bufferEntry(30, buffers.materialTable)
 			]
 		);
 		const measureParticleSpeedPartials = createBindGroup(
@@ -1045,7 +1203,8 @@ async function createRuntime(
 			[
 				bufferEntry(0, buffers.simulationParams),
 				bufferEntry(1, input),
-				bufferEntry(18, buffers.cflSpeedPartials)
+				bufferEntry(18, buffers.cflSpeedPartials),
+				bufferEntry(30, buffers.materialTable)
 			]
 		);
 		const applyTriangleContactImpulses = createBindGroup(
@@ -1153,6 +1312,67 @@ async function createRuntime(
 			bufferEntry(6, buffers.stateError),
 			bufferEntry(24, buffers.cflStepProgress)
 		]);
+		// A fused G2P at input parity p scatters into the accumulator decoded at parity 1 - p.
+		const g2pAndScatter =
+			pipelines.g2pAndScatter && nextAtomicGrid
+				? createBindGroup(device, pipelines.g2pAndScatter, [
+					bufferEntry(0, buffers.simulationParams),
+					bufferEntry(1, input),
+					bufferEntry(2, output),
+					bufferEntry(5, buffers.gridNodes),
+					bufferEntry(6, buffers.stateError),
+					bufferEntry(14, buffers.preparedAffines),
+					bufferEntry(16, buffers.triangleFieldNodes),
+					bufferEntry(29, nextAtomicGrid),
+					bufferEntry(30, buffers.materialTable)
+				])
+				: null;
+		const g2pFusedFinal = pipelines.g2pFusedFinal
+			? createBindGroup(device, pipelines.g2pFusedFinal, [
+				bufferEntry(0, buffers.simulationParams),
+				bufferEntry(1, input),
+				bufferEntry(2, output),
+				bufferEntry(5, buffers.gridNodes),
+				bufferEntry(6, buffers.stateError),
+				bufferEntry(16, buffers.triangleFieldNodes),
+				bufferEntry(30, buffers.materialTable)
+			])
+			: null;
+		const decodeEntries =
+			atomicGrid && nextAtomicGrid
+				? [
+					bufferEntry(0, buffers.simulationParams),
+					bufferEntry(1, input),
+					bufferEntry(5, buffers.gridNodes),
+					bufferEntry(6, buffers.stateError),
+					bufferEntry(7, buffers.interactionParams),
+					bufferEntry(16, buffers.triangleFieldNodes),
+					bufferEntry(29, atomicGrid),
+					bufferEntry(31, nextAtomicGrid)
+				]
+				: null;
+		const decodeAndUpdateGrid =
+			pipelines.decodeAndUpdateGrid && decodeEntries
+				? createBindGroup(device, pipelines.decodeAndUpdateGrid, [
+					...decodeEntries,
+					bufferEntry(24, buffers.cflStepProgress)
+				])
+				: null;
+		const decodeAndUpdateGridInitial =
+			pipelines.decodeAndUpdateGridInitial && decodeEntries
+				? createBindGroup(device, pipelines.decodeAndUpdateGridInitial, decodeEntries)
+				: null;
+		const separateLiquidParticles = pipelines.separateLiquidParticles
+			? createBindGroup(device, pipelines.separateLiquidParticles, [
+				bufferEntry(0, buffers.simulationParams),
+				bufferEntry(1, input),
+				bufferEntry(2, output),
+				bufferEntry(3, buffers.bucketHeads),
+				bufferEntry(4, buffers.bucketNext),
+				bufferEntry(5, buffers.gridNodes),
+				bufferEntry(6, buffers.stateError)
+			])
+			: null;
 		const render = createBindGroup(device, pipelines.render, [
 			bufferEntry(0, input),
 			bufferEntry(1, buffers.renderParams)
@@ -1161,6 +1381,10 @@ async function createRuntime(
 			bufferEntry(0, input),
 			bufferEntry(1, buffers.renderParams),
 			bufferEntry(4, buffers.bondedBodyStarts)
+		]);
+		const fluidSplat = createBindGroup(device, pipelines.fluidSplat, [
+			bufferEntry(0, input),
+			bufferEntry(1, buffers.renderParams)
 		]);
 		const pick = createBindGroup(device, pipelines.pick, [
 			bufferEntry(1, input),
@@ -1187,9 +1411,15 @@ async function createRuntime(
 			applyFractureParticleDamage,
 			removeParticlesInOutlet,
 			commitParticles,
+			g2pAndScatter,
+			g2pFusedFinal,
+			decodeAndUpdateGrid,
+			decodeAndUpdateGridInitial,
+			separateLiquidParticles,
 			pick,
 			render,
-			pebbleRender
+			pebbleRender,
+			fluidSplat
 		};
 	};
 	const createCloneBinding = (inputIndex: 0 | 1): GPUBindGroup =>
@@ -1203,6 +1433,21 @@ async function createRuntime(
 		createStepBindings(0),
 		createStepBindings(1)
 	];
+	const replaceMaterialTableBuffer = (buffer: GPUBuffer): void => {
+		const previousBuffer = buffers.materialTable;
+		buffers.materialTable = buffer;
+		try {
+			const refreshedBindings: [MpmMlsGpuStepBindings, MpmMlsGpuStepBindings] = [
+				createStepBindings(0),
+				createStepBindings(1)
+			];
+			bindings[0] = refreshedBindings[0];
+			bindings[1] = refreshedBindings[1];
+		} catch (cause) {
+			buffers.materialTable = previousBuffer;
+			throw cause;
+		}
+	};
 	const cloneBindings: readonly [GPUBindGroup, GPUBindGroup] = [
 		createCloneBinding(0),
 		createCloneBinding(1)
@@ -1216,6 +1461,13 @@ async function createRuntime(
 			bufferEntry(19, buffers.cflMaximumSpeed)
 		]
 	);
+	const commitFusedProgress = pipelines.commitFusedProgress
+		? createBindGroup(device, pipelines.commitFusedProgress, [
+			bufferEntry(0, buffers.simulationParams),
+			bufferEntry(6, buffers.stateError),
+			bufferEntry(24, buffers.cflStepProgress)
+		])
+		: null;
 
 	return {
 		buffers,
@@ -1223,9 +1475,11 @@ async function createRuntime(
 		clearGrid,
 		clearSurfaceOccupancy,
 		surfaceRender,
+		commitFusedProgress,
 		bindings,
 		cloneBindings,
-		reduceParticleSpeedPartials
+		reduceParticleSpeedPartials,
+		replaceMaterialTableBuffer
 	};
 }
 
@@ -1235,11 +1489,20 @@ function createSolver(
 	layout: MpmMlsGpuBufferLayout,
 	runtime: MpmMlsGpuRuntime,
 	ownedBuffers: Set<GPUBuffer>,
-	cflBounds: MpmMlsGpuCflBounds | null
+	cflBounds: MpmMlsGpuCflBounds | null,
+	fusedMicrosteps: boolean,
+	liquidCorrectionSettings: LiquidCorrectionSettings | null = null
 ): MpmMlsGpuSolver {
 	let currentBuffer = 0;
+	let lastBatchStartBuffer = 0;
+	let lastBatchUsedParityRollback = false;
 	let particleSlotCount = state.particleCount;
 	let activeParticleCount = state.particleCount;
+	let materialTable = [...state.materialTable];
+	let materialIndicesByKey = new Map(
+		materialTable.map((material, index) => [material.key, index])
+	);
+	let materialTableBufferCapacity = layout.materialTableCapacity;
 	let disposed = false;
 	let lostInfo: GPUDeviceLostInfo | null = null;
 	let pickPending = false;
@@ -1250,10 +1513,41 @@ function createSolver(
 	let cflSpeedMeasurementSubmitted = false;
 	let cflStateCflUsable = cflBounds !== null;
 	let lastScheduledVelocityBound = cflBounds?.velocityBound ?? null;
+	const minimumCflWaveSpeedBound = cflBounds?.waveSpeedBound ?? 0;
 	let latestCflBatchSequence = 0;
 	let latestCflBatchMicrostepCount = 0;
 	let latestCompletedCflMeasurementSequence = 0;
 	let currentRenderMode: MpmMlsGpuRenderMode = 'particles';
+	let fluidTarget: {
+		readonly texture: GPUTexture;
+		readonly bindGroup: GPUBindGroup;
+		readonly width: number;
+		readonly height: number;
+	} | null = null;
+
+	function ensureFluidTarget(width: number, height: number) {
+		if (fluidTarget && fluidTarget.width === width && fluidTarget.height === height) {
+			return fluidTarget;
+		}
+		fluidTarget?.texture.destroy();
+		fluidTarget = null;
+		const texture = session.device.createTexture({
+			label: 'MLS-MPM fluid density target',
+			size: { width, height },
+			format: FLUID_DENSITY_FORMAT,
+			usage: TEXTURE_USAGE.RENDER_ATTACHMENT | TEXTURE_USAGE.TEXTURE_BINDING
+		});
+		fluidTarget = {
+			texture,
+			bindGroup: session.device.createBindGroup({
+				layout: runtime.pipelines.fluidComposite.getBindGroupLayout(0),
+				entries: [{ binding: 5, resource: texture.createView() }]
+			}),
+			width,
+			height
+		};
+		return fluidTarget;
+	}
 	let bondedBodyCount = state.bondedBodyStarts.length;
 	let triangleFieldCandidateWordsPerTile =
 		layout.triangleFieldCandidateWordsPerTile;
@@ -1404,6 +1698,103 @@ function createSolver(
 		stepBatch(1, dt, gravity);
 	}
 
+	/**
+	 * Encodes scatter, initial grid update, then per microstep one fused G2P+scatter and one
+	 * fused decode+grid update; the last microstep uses G2P alone. There are no per-step commit
+	 * copies: after a GPU error the last valid state is the input buffer of the failed step, and
+	 * later fused G2P dispatches skip G2P's rollback copy so that buffer stays intact.
+	 */
+	function encodeFusedMicrosteps(
+		pass: GPUComputePassEncoder,
+		stepCount: number,
+		startIndex: number
+	): number | null {
+		const pipelines = runtime.pipelines;
+		const g2pAndScatter = pipelines.g2pAndScatter;
+		const g2pFusedFinal = pipelines.g2pFusedFinal;
+		const decodeAndUpdateGrid = pipelines.decodeAndUpdateGrid;
+		const decodeAndUpdateGridInitial = pipelines.decodeAndUpdateGridInitial;
+		const commitFusedProgress = pipelines.commitFusedProgress;
+		const commitGroup = runtime.commitFusedProgress;
+		if (
+			!g2pAndScatter ||
+			!g2pFusedFinal ||
+			!decodeAndUpdateGrid ||
+			!decodeAndUpdateGridInitial ||
+			!commitFusedProgress ||
+			!commitGroup
+		) {
+			return null;
+		}
+		let inputIndex = startIndex;
+		const initialGroups = runtime.bindings[inputIndex];
+		if (
+			!initialGroups.decodeAndUpdateGridInitial ||
+			runtime.bindings.some(
+				(groups) =>
+					!groups.g2pAndScatter || !groups.g2pFusedFinal || !groups.decodeAndUpdateGrid
+			)
+		) {
+			return null;
+		}
+		dispatchCompute(
+			pass,
+			pipelines.prepareParticles,
+			initialGroups.prepareParticles,
+			particleSlotCount
+		);
+		dispatchCompute(
+			pass,
+			decodeAndUpdateGridInitial,
+			initialGroups.decodeAndUpdateGridInitial,
+			layout.nodeCount
+		);
+		for (let stepIndex = 0; stepIndex < stepCount; stepIndex += 1) {
+			const groups = runtime.bindings[inputIndex];
+			const lastStep = stepIndex === stepCount - 1;
+			if (lastStep || !groups.g2pAndScatter) {
+				dispatchCompute(
+					pass,
+					g2pFusedFinal,
+					groups.g2pFusedFinal ?? groups.g2p,
+					particleSlotCount
+				);
+			} else {
+				dispatchCompute(pass, g2pAndScatter, groups.g2pAndScatter, particleSlotCount);
+			}
+			inputIndex = 1 - inputIndex;
+			const nextDecode = runtime.bindings[inputIndex].decodeAndUpdateGrid;
+			if (!lastStep && nextDecode) {
+				dispatchCompute(pass, decodeAndUpdateGrid, nextDecode, layout.nodeCount);
+			}
+		}
+		dispatchCompute(pass, commitFusedProgress, commitGroup, 1);
+		return inputIndex;
+	}
+
+	function liquidCorrectionForBatch(
+		stepCount: number,
+		dt: number
+	): MpmMlsGpuLiquidCorrection | undefined {
+		if (liquidCorrectionSettings === null) return undefined;
+		const { jSmoothingSeconds, fillRelaxationSeconds, separationDistance, separationStrength } =
+			liquidCorrectionSettings;
+		if (fillRelaxationSeconds === 0 && separationDistance === 0 && jSmoothingSeconds === 0) {
+			return undefined;
+		}
+		return {
+			batchSeconds: stepCount * dt,
+			jSmoothingRate: jSmoothingSeconds > 0 ? Math.min(1, dt / jSmoothingSeconds) : 0,
+			fillRelaxationRate:
+				fillRelaxationSeconds > 0 ? Math.min(1, dt / fillRelaxationSeconds) : 0,
+			separationDistance,
+			separationStrength: Math.min(
+				1,
+				(separationStrength * stepCount * dt) / LIQUID_SEPARATION_REFERENCE_SECONDS
+			)
+		};
+	}
+
 	function stepBatch(
 		stepCount: number,
 		dt: number,
@@ -1429,6 +1820,7 @@ function createSolver(
 				velocityBound: cflVelocityBound
 			};
 		}
+		const liquidCorrection = liquidCorrectionForBatch(stepCount, dt);
 		const parameters = packMpmMlsGpuStepParameters(
 			state,
 			layout,
@@ -1437,7 +1829,8 @@ function createSolver(
 			particleSlotCount,
 			bondedBodyCount,
 			cflGuard,
-			bondReferenceDt
+			bondReferenceDt,
+			liquidCorrection
 		);
 		let inputIndex = currentBuffer;
 		try {
@@ -1462,7 +1855,20 @@ function createSolver(
 				runtime.clearGrid,
 				layout.nodeCount
 			);
-			for (let stepIndex = 0; stepIndex < stepCount; stepIndex += 1) {
+			const batchStartBuffer = inputIndex;
+			const fusedEndIndex =
+				fusedMicrosteps &&
+				cflGuard !== null &&
+				bondedBodyCount === 0 &&
+				state.fractureBondCount === 0
+					? encodeFusedMicrosteps(pass, stepCount, inputIndex)
+					: null;
+			if (fusedEndIndex !== null) inputIndex = fusedEndIndex;
+			for (
+				let stepIndex = 0;
+				fusedEndIndex === null && stepIndex < stepCount;
+				stepIndex += 1
+			) {
 				const groups = runtime.bindings[inputIndex];
 				dispatchCompute(
 					pass,
@@ -1568,6 +1974,37 @@ function createSolver(
 				);
 				inputIndex = 1 - inputIndex;
 			}
+			const separateLiquid = runtime.pipelines.separateLiquidParticles;
+			const separationGroups = runtime.bindings[inputIndex];
+			if (
+				fusedEndIndex !== null &&
+				liquidCorrection !== undefined &&
+				liquidCorrection.separationDistance > 0 &&
+				liquidCorrection.separationStrength > 0 &&
+				separateLiquid &&
+				separationGroups.separateLiquidParticles
+			) {
+				// After a failed microstep this pass writes nothing; parity rollback still applies.
+				dispatchCompute(
+					pass,
+					runtime.pipelines.clearSurfaceOccupancy,
+					runtime.clearSurfaceOccupancy,
+					layout.nodeCount
+				);
+				dispatchCompute(
+					pass,
+					runtime.pipelines.buildBuckets,
+					separationGroups.buildBuckets,
+					particleSlotCount
+				);
+				dispatchCompute(
+					pass,
+					separateLiquid,
+					separationGroups.separateLiquidParticles,
+					particleSlotCount
+				);
+				inputIndex = 1 - inputIndex;
+			}
 			if (cflGuard !== null) {
 				const finalGroups = runtime.bindings[inputIndex];
 				dispatchCompute(
@@ -1586,6 +2023,8 @@ function createSolver(
 			pass.end();
 			session.device.queue.submit([encoder.finish()]);
 			currentBuffer = inputIndex;
+			lastBatchStartBuffer = batchStartBuffer;
+			lastBatchUsedParityRollback = fusedEndIndex !== null;
 			cflSpeedMeasurementSubmitted = cflGuard !== null;
 			if (cflGuard === null) cflStateCflUsable = false;
 		} catch (cause) {
@@ -1754,6 +2193,7 @@ function createSolver(
 		let attemptVelocityBound = velocityBound;
 		let consumedMicrostepBudget = 0;
 		let retryCount = 0;
+		const rejectedAttempts: MpmMlsGpuCflRejectedAttempt[] = [];
 		let adaptiveSubmissionCount = 0;
 		let retrySubmissionMilliseconds = 0;
 		let readbackMilliseconds = 0;
@@ -1766,6 +2206,7 @@ function createSolver(
 			recommendedVelocityBound,
 			attemptedMicroStepCount: consumedMicrostepBudget,
 			retryCount,
+			rejectedAttempts,
 			retrySubmissionMilliseconds,
 			readbackMilliseconds,
 			simulatedDuration: Math.max(0, totalDuration - remainingDuration),
@@ -1835,6 +2276,13 @@ function createSolver(
 						{ cause: error }
 					);
 				}
+				rejectedAttempts.push({
+					flags: error.flags,
+					attemptedMicrosteps: attemptMicroStepCount,
+					completedMicrosteps,
+					measuredMaximumSpeed: error.measuredMaximumSpeed,
+					cflDetails: error.cflDetails
+				});
 				remainingDuration -= completedDuration;
 				consumedMicrostepBudget += attemptMicroStepCount;
 
@@ -1884,6 +2332,7 @@ function createSolver(
 					return makeBatchMeasurement(
 						{
 							maximumSpeed: observedMaximumSpeed,
+							maximumWaveSpeed: null,
 							sequence: latestCflBatchSequence
 						},
 						retryVelocityBound
@@ -1924,6 +2373,7 @@ function createSolver(
 					return makeBatchMeasurement(
 						{
 							maximumSpeed: observedMaximumSpeed,
+							maximumWaveSpeed: null,
 							sequence: latestCflBatchSequence
 						},
 						retryVelocityBound
@@ -1948,6 +2398,16 @@ function createSolver(
 			remainingDuration = Math.max(0, remainingDuration - attemptDuration);
 			if (remainingDuration <= durationTolerance) {
 				remainingDuration = 0;
+				// Track the measured state after clean batches; a rejection keeps its raised bound.
+				if (rejectedAttempts.length === 0 && measurement.maximumWaveSpeed !== null) {
+					const plannedWaveSpeedBound = Math.max(
+						minimumCflWaveSpeedBound,
+						measurement.maximumWaveSpeed * CFL_WAVE_SPEED_PLANNING_FACTOR
+					);
+					if (Number.isFinite(plannedWaveSpeedBound)) {
+						cflBounds = { ...cflBounds, waveSpeedBound: plannedWaveSpeedBound };
+					}
+				}
 				return makeBatchMeasurement(
 					measurement,
 					retryCount > 0
@@ -2022,8 +2482,8 @@ function createSolver(
 
 	function render(mode: MpmMlsGpuRenderMode = 'particles'): void {
 		assertActive();
-		if (mode !== 'surface' && mode !== 'particles') {
-			throw new RangeError('render mode must be "surface" or "particles".');
+		if (mode !== 'surface' && mode !== 'particles' && mode !== 'fluid') {
+			throw new RangeError('render mode must be "surface", "particles" or "fluid".');
 		}
 		try {
 			if (mode !== currentRenderMode) {
@@ -2038,8 +2498,33 @@ function createSolver(
 				label:
 					mode === 'surface'
 						? 'MLS-MPM water/oil surface render'
-						: 'MLS-MPM particle-marker diagnostic render'
+						: mode === 'fluid'
+							? 'MLS-MPM particle-splatted fluid render'
+							: 'MLS-MPM particle-marker diagnostic render'
 			});
+			const canvasTexture = session.context.getCurrentTexture();
+			const target =
+				mode === 'fluid'
+					? ensureFluidTarget(canvasTexture.width, canvasTexture.height)
+					: null;
+			if (target) {
+				const splatPass = encoder.beginRenderPass({
+					label: 'MLS-MPM fluid density splat',
+					colorAttachments: [
+						{
+							view: target.texture.createView(),
+							clearValue: { r: 0, g: 0, b: 0, a: 0 },
+							loadOp: 'clear',
+							storeOp: 'store'
+						}
+					]
+				});
+				splatPass.setPipeline(runtime.pipelines.fluidSplat);
+				splatPass.setBindGroup(0, runtime.bindings[currentBuffer].fluidSplat);
+				// Four instances per particle: itself plus wall mirror images (see fluidSplatVertexMain).
+				splatPass.draw(6, 4 * particleSlotCount);
+				splatPass.end();
+			}
 			if (mode === 'surface') {
 				const computePass = encoder.beginComputePass({
 					label: 'MLS-MPM final-particle occupancy gather'
@@ -2068,7 +2553,7 @@ function createSolver(
 			const pass = encoder.beginRenderPass({
 				colorAttachments: [
 					{
-						view: session.context.getCurrentTexture().createView(),
+						view: canvasTexture.createView(),
 						clearValue: { r: 0.035, g: 0.047, b: 0.063, a: 1 },
 						loadOp: 'clear',
 						storeOp: 'store'
@@ -2078,6 +2563,10 @@ function createSolver(
 			if (mode === 'surface') {
 				pass.setPipeline(runtime.pipelines.surfaceRender);
 				pass.setBindGroup(0, runtime.surfaceRender);
+				pass.draw(3, 1);
+			} else if (target) {
+				pass.setPipeline(runtime.pipelines.fluidComposite);
+				pass.setBindGroup(0, target.bindGroup);
 				pass.draw(3, 1);
 			}
 			pass.setPipeline(runtime.pipelines.render);
@@ -2199,6 +2688,74 @@ function createSolver(
 
 		const accepted = Math.min(requested, available);
 		const acceptedParticles = sourceParticles.slice(0, accepted);
+		const appendedParticleData = candidateState.packedParticles.slice(
+			0,
+			accepted * PARTICLE_FLOATS
+		);
+		const appendedParticleWords = new Uint32Array(
+			appendedParticleData.buffer,
+			appendedParticleData.byteOffset,
+			appendedParticleData.length
+		);
+		const nextMaterialTable = [...materialTable];
+		const nextMaterialIndicesByKey = new Map(materialIndicesByKey);
+		for (let index = 0; index < accepted; index += 1) {
+			const particleOffset = index * PARTICLE_FLOATS;
+			const tag = unpackMpmMlsGpuParticleTag(
+				appendedParticleWords[particleOffset + PARTICLE_MATERIAL_TAG_WORD]
+			);
+			const definition = candidateState.materialTable[tag.materialId];
+			if (definition === undefined || definition.modelCode !== tag.modelCode) {
+				throw new Error(`Validated emitter particle ${index} has an invalid material tag.`);
+			}
+			let materialId = nextMaterialIndicesByKey.get(definition.key);
+			if (materialId === undefined) {
+				materialId = nextMaterialTable.length;
+				if (
+					materialId >=
+					layout.maxMaterialTableBytes / MATERIAL_STRIDE_BYTES
+				) {
+					throw new RangeError('GPU material table capacity is exhausted.');
+				}
+				nextMaterialTable.push(definition);
+				nextMaterialIndicesByKey.set(definition.key, materialId);
+			}
+			appendedParticleWords[particleOffset + PARTICLE_MATERIAL_TAG_WORD] =
+				packMpmMlsGpuParticleTag(
+					tag.modelCode,
+					materialId,
+					tag.bondedTriangleVertexMarker
+				);
+		}
+		const addedMaterials = nextMaterialTable.slice(materialTable.length);
+		const packedAddedMaterials = packMpmMlsGpuMaterialTable(addedMaterials);
+		const requiredMaterialTableCapacity = Math.max(1, nextMaterialTable.length);
+		let nextMaterialTableBufferCapacity = materialTableBufferCapacity;
+		if (requiredMaterialTableCapacity > materialTableBufferCapacity) {
+			const deviceMaximumCapacity = Math.floor(
+				Math.min(
+					session.device.limits.maxBufferSize,
+					session.device.limits.maxStorageBufferBindingSize
+				) / MATERIAL_STRIDE_BYTES
+			);
+			const maximumCapacity = Math.min(
+				layout.maxMaterialTableBytes / MATERIAL_STRIDE_BYTES,
+				deviceMaximumCapacity
+			);
+			if (requiredMaterialTableCapacity > maximumCapacity) {
+				return emptyResult(
+					0,
+					requested,
+					0,
+					0,
+					`material table needs ${requiredMaterialTableCapacity} entries, beyond the GPU storage-buffer limit`
+				);
+			}
+			nextMaterialTableBufferCapacity = Math.min(
+				maximumCapacity,
+				Math.max(requiredMaterialTableCapacity, materialTableBufferCapacity * 2)
+			);
+		}
 		const additionBounds = deriveMpmMlsGpuCflBounds(
 			acceptedParticles,
 			candidateState.config
@@ -2215,14 +2772,34 @@ function createSolver(
 
 		const destinationStart = particleSlotCount;
 		const destinationOffset = destinationStart * PARTICLE_STRIDE_BYTES;
-		const appendedWords = accepted * PARTICLE_FLOATS;
 		const nextSlotCount = particleSlotCount + accepted;
 		try {
+			if (nextMaterialTableBufferCapacity > materialTableBufferCapacity) {
+				const grownMaterialBuffer = session.device.createBuffer({
+					label: 'MLS-MPM expanded shared material parameters',
+					size: nextMaterialTableBufferCapacity * MATERIAL_STRIDE_BYTES,
+					usage: BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST
+				});
+				ownedBuffers.add(grownMaterialBuffer);
+				session.device.queue.writeBuffer(
+					grownMaterialBuffer,
+					0,
+					packMpmMlsGpuMaterialTable(nextMaterialTable)
+				);
+				runtime.replaceMaterialTableBuffer(grownMaterialBuffer);
+				materialTableBufferCapacity = nextMaterialTableBufferCapacity;
+			} else if (packedAddedMaterials.byteLength > 0) {
+				session.device.queue.writeBuffer(
+					runtime.buffers.materialTable,
+					materialTable.length * MATERIAL_STRIDE_BYTES,
+					packedAddedMaterials
+				);
+			}
 			for (const particleBuffer of runtime.buffers.particles) {
 				session.device.queue.writeBuffer(
 					particleBuffer,
 					destinationOffset,
-					candidateState.packedParticles.subarray(0, appendedWords)
+					appendedParticleData
 				);
 			}
 			session.device.queue.writeBuffer(
@@ -2247,6 +2824,8 @@ function createSolver(
 			});
 		}
 
+		materialTable = nextMaterialTable;
+		materialIndicesByKey = nextMaterialIndicesByKey;
 		objectRanges.set(objectId, {
 			objectId,
 			start: destinationStart,
@@ -2395,7 +2974,8 @@ function createSolver(
 
 		const progressOffset = Float32Array.BYTES_PER_ELEMENT;
 		const numericalStatusOffset = progressOffset + Uint32Array.BYTES_PER_ELEMENT;
-		const readbackBytes = numericalStatusOffset + NUMERICAL_STATUS_BYTES;
+		const waveSpeedOffset = numericalStatusOffset + NUMERICAL_STATUS_BYTES;
+		const readbackBytes = waveSpeedOffset + Float32Array.BYTES_PER_ELEMENT;
 		let readback: GPUBuffer;
 		try {
 			readback = session.device.createBuffer({
@@ -2439,6 +3019,13 @@ function createSolver(
 				numericalStatusOffset,
 				NUMERICAL_STATUS_BYTES
 			);
+			encoder.copyBufferToBuffer(
+				runtime.buffers.cflMaximumSpeed,
+				Float32Array.BYTES_PER_ELEMENT,
+				readback,
+				waveSpeedOffset,
+				Float32Array.BYTES_PER_ELEMENT
+			);
 			session.device.queue.submit([encoder.finish()]);
 			await readback.mapAsync(MAP_MODE_READ);
 			mapped = true;
@@ -2464,7 +3051,12 @@ function createSolver(
 				undefined,
 				{ completedMicrosteps, measuredMaximumSpeed }
 			);
-			if (numericalError) throw numericalError;
+			if (numericalError) {
+				if (lastBatchUsedParityRollback) {
+					currentBuffer = lastBatchStartBuffer ^ (completedMicrosteps & 1);
+				}
+				throw numericalError;
+			}
 			const surfaceError = decodeSurfaceError(
 				snapshot,
 				numericalStatusOffset
@@ -2474,13 +3066,20 @@ function createSolver(
 			if (!Number.isFinite(maximumSpeed) || maximumSpeed < 0) {
 				throw new RangeError('GPU returned an invalid maximum-particle-speed scalar.');
 			}
+			const measuredWaveSpeed = new Float32Array(snapshot, waveSpeedOffset, 1)[0];
+			const maximumWaveSpeed =
+				Number.isFinite(measuredWaveSpeed) &&
+				measuredWaveSpeed >= 0 &&
+				measuredWaveSpeed < FLOAT32_MAX
+					? measuredWaveSpeed
+					: null;
 			if (measurementSequence >= latestCompletedCflMeasurementSequence) {
 				latestCompletedCflMeasurementSequence = measurementSequence;
 				if (measurementSequence === latestCflBatchSequence) {
 					lastScheduledVelocityBound = maximumSpeed;
 				}
 			}
-			return { maximumSpeed, sequence: measurementSequence };
+			return { maximumSpeed, maximumWaveSpeed, sequence: measurementSequence };
 		} catch (cause) {
 			cflStateCflUsable = false;
 			if (
@@ -2678,7 +3277,9 @@ function createSolver(
 				new Float32Array(snapshot, 0, particleStateBytes / Float32Array.BYTES_PER_ELEMENT),
 				new Uint32Array(snapshot, 0, particleStateBytes / Uint32Array.BYTES_PER_ELEMENT),
 				readParticleCount,
-				new Uint32Array(snapshot, particleStateBytes, readParticleCount)
+				new Uint32Array(snapshot, particleStateBytes, readParticleCount),
+				materialTable,
+				state.particleVolumeF32
 			);
 			const numericalError = decodeNumericalError(
 				snapshot,
@@ -2953,6 +3554,12 @@ function createSolver(
 		activeDrag = null;
 		const errors = destroyBuffers(ownedBuffers);
 		try {
+			fluidTarget?.texture.destroy();
+			fluidTarget = null;
+		} catch (error) {
+			errors.push(error);
+		}
+		try {
 			session.dispose();
 		} catch (error) {
 			errors.push(error);
@@ -3055,6 +3662,7 @@ async function createRenderPipeline(
 		readonly label?: string;
 		readonly vertexEntryPoint?: string;
 		readonly fragmentEntryPoint?: string;
+		readonly blend?: GPUBlendState;
 	} = {}
 ): Promise<GPURenderPipeline> {
 	const label = options.label ?? 'MLS-MPM particle render pipeline';
@@ -3066,7 +3674,7 @@ async function createRenderPipeline(
 			fragment: {
 				module,
 				entryPoint: options.fragmentEntryPoint ?? 'fragmentMain',
-				targets: [{ format }]
+				targets: [options.blend ? { format, blend: options.blend } : { format }]
 			},
 			primitive: { topology: 'triangle-list' }
 		});
@@ -3113,15 +3721,28 @@ function createRenderParameters(
 	state: ValidatedMpmMlsGpuInput,
 	mode: MpmMlsGpuRenderMode
 ): Float32Array {
-	const radius = Math.fround(state.cellSizeF32 * 0.22);
+	const radius = Math.fround(
+		state.cellSizeF32 *
+			0.22 *
+			Math.sqrt(
+				MPM_PARTICLE_MARKER_REFERENCE_AREA /
+					state.particleMarkerReferenceAreaF32
+			)
+	);
 	if (!Number.isFinite(radius) || radius <= 0) {
 		throw new RangeError('grid.cellSize cannot produce a visible float32 particle radius');
 	}
+	// The fluid splat kernel spans two reference particle spacings (see fluidSplatVertexMain).
+	const fluidKernelRadius = Math.fround(2 * Math.sqrt(state.particleMarkerReferenceAreaF32));
 	return new Float32Array([
 		state.domainWidthF32,
 		state.domainHeightF32,
 		radius,
-		mode === 'surface' ? 1 : 0
+		mode === 'particles' ? 0 : 1,
+		state.particleVolumeF32,
+		fluidKernelRadius,
+		0,
+		0
 	]);
 }
 
@@ -3145,58 +3766,48 @@ function createSurfaceRenderParameters(
 	return parameters;
 }
 
+function copyMpmMaterial(material: MpmMaterialParameters): MpmMaterialParameters {
+	if (material.model === 'water' || material.model === 'oil') {
+		return {
+			...material,
+			...(material.equationOfState === undefined
+				? {}
+				: { equationOfState: { ...material.equationOfState } })
+		};
+	}
+	return { ...material };
+}
+
 function unpackParticles(
 	values: Float32Array,
 	words: Uint32Array,
 	particleCount: number,
-	objectIds: Uint32Array
+	objectIds: Uint32Array,
+	materialTable: readonly MpmMlsGpuMaterialDefinition[],
+	defaultParticleVolume: number
 ): readonly MpmParticle[] {
 	const particles: MpmParticle[] = [];
 	for (let index = 0; index < particleCount; index++) {
 		const offset = index * PARTICLE_FLOATS;
-		if (words[offset + 13] === MAX_U32) continue;
-		const model = decodeMpmConstitutiveModel(words[offset + 13]);
-		const bondedVertexMarker = words[offset + 19];
-		if (bondedVertexMarker > 3) {
-			throw new RangeError(`GPU particle ${index} has an invalid bonded triangle marker.`);
+		const tag = unpackMpmMlsGpuParticleTag(
+			words[offset + PARTICLE_MATERIAL_TAG_WORD]
+		);
+		if (tag.modelCode === REMOVED_PARTICLE_MODEL_CODE) continue;
+		const model = decodeMpmConstitutiveModel(tag.modelCode);
+		const materialDefinition = materialTable[tag.materialId];
+		if (materialDefinition === undefined || materialDefinition.model !== model) {
+			throw new RangeError(`GPU particle ${index} has an invalid material table index.`);
 		}
 		const bondedTriangleVertex =
-			bondedVertexMarker === 1
+			tag.bondedTriangleVertexMarker === 1
 				? 0
-				: bondedVertexMarker === 2
+				: tag.bondedTriangleVertexMarker === 2
 					? 1
-					: bondedVertexMarker === 3
+					: tag.bondedTriangleVertexMarker === 3
 						? 2
 						: undefined;
-		const lambda = values[offset + 14];
-		const mu = values[offset + 15];
-		const materialParameter = values[offset + 18];
-		let material: MpmMaterialParameters;
-		if (model === 'water' || model === 'oil') {
-			material = {
-				model,
-				lambda,
-				mu: 0,
-				density: values[offset + 16],
-				...(materialParameter > 0
-					? {
-							equationOfState: {
-								model: 'tait' as const,
-								exponent: materialParameter
-							}
-						}
-					: {})
-			};
-		} else if (model === 'powder') {
-			material = {
-				model,
-				lambda,
-				mu,
-				frictionCoefficient: values[offset + 18]
-			};
-		} else {
-			material = { model, lambda, mu };
-		}
+		const material = copyMpmMaterial(materialDefinition.material);
+		const packedVolume = values[offset + PARTICLE_VOLUME_WORD];
 		particles.push({
 			position: { x: values[offset], y: values[offset + 1] },
 			velocity: { x: values[offset + 2], y: values[offset + 3] },
@@ -3213,10 +3824,10 @@ function unpackParticles(
 				m11: values[offset + 11]
 			},
 			plasticVolume: values[offset + 12],
-			volume: values[offset + 17],
+			volume: packedVolume === 0 ? defaultParticleVolume : packedVolume,
 			material,
-			...(model === 'neo-hookean' && values[offset + 18] > 0
-				? { damage: values[offset + 18] }
+			...(model === 'neo-hookean' && values[offset + PARTICLE_DAMAGE_WORD] > 0
+				? { damage: values[offset + PARTICLE_DAMAGE_WORD] }
 				: {}),
 			...(bondedTriangleVertex === undefined ? {} : { bondedTriangleVertex }),
 			objectId: objectIds[index]

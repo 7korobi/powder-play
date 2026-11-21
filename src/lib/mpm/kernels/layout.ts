@@ -9,13 +9,16 @@ import { DEFAULT_BONDED_TRIANGLE_STIFFNESS } from '../reference/solver.js';
 import { validateMpmSolidBondGraph } from '../reference/solid-bonds.js';
 import {
 	encodeMpmConstitutiveModel,
+	MPM_PARTICLE_MARKER_REFERENCE_AREA,
 	normalizeMpmConstitutiveModel,
 	normalizeMpmTaitEquationOfState,
-	SNOW_PLASTICITY
+	SNOW_PLASTICITY,
+	type MpmConstitutiveModel
 } from '../materials.js';
 
 export type MpmMlsGpuConfig = Omit<MpmStepConfig, 'dt' | 'gravity'> & {
 	readonly capacity?: number;
+	readonly particleMarkerReferenceArea?: number;
 };
 
 export interface MpmMlsGpuDeviceLimits {
@@ -34,6 +37,9 @@ export interface MpmMlsGpuBufferLayout {
 	readonly particleCapacity: number;
 	readonly particleStateBytes: number;
 	readonly particleBufferBytes: number;
+	readonly materialTableBytes: number;
+	readonly materialTableCapacity: number;
+	readonly maxMaterialTableBytes: number;
 	readonly preparedAffineBytes: number;
 	readonly objectIdBufferBytes: number;
 	readonly bucketHeadBytes: number;
@@ -68,6 +74,8 @@ export interface ValidatedMpmMlsGpuInput {
 	readonly particleCount: number;
 	readonly particleCapacity: number;
 	readonly packedParticles: Float32Array;
+	readonly materialTable: readonly MpmMlsGpuMaterialDefinition[];
+	readonly packedMaterialTable: Float32Array;
 	readonly packedObjectIds: Uint32Array;
 	readonly bondedBodyStarts: Uint32Array;
 	readonly bondedBodyCountsByObjectId: ReadonlyMap<number, number>;
@@ -84,22 +92,60 @@ export interface ValidatedMpmMlsGpuInput {
 	readonly cellSizeF32: number;
 	readonly particleMassF32: number;
 	readonly particleVolumeF32: number;
+	readonly particleMarkerReferenceAreaF32: number;
 	readonly bondRestLengthF32: number;
 	readonly bondStiffnessF32: number;
 	readonly bondReferenceDtF32: number | null;
 	readonly lambdaF32: number;
 	readonly muF32: number;
 	readonly wallFrictionF32: number;
+	readonly wallBoundaryCellsF32: number;
 	readonly gradientScale: number;
 	readonly gradientScaleF32: number;
 }
 
-export const PARTICLE_FLOATS = 20;
+export interface MpmMlsGpuMaterialDefinition {
+	readonly key: string;
+	readonly model: MpmConstitutiveModel;
+	readonly modelCode: number;
+	readonly material: MpmMaterialParameters;
+	readonly parameters: readonly [number, number, number, number];
+}
+
+export const PARTICLE_FLOATS = 16;
 export const PARTICLE_STRIDE_BYTES = PARTICLE_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+export const MATERIAL_FLOATS = 4;
+export const MATERIAL_STRIDE_BYTES = MATERIAL_FLOATS * Float32Array.BYTES_PER_ELEMENT;
+export const PARTICLE_MODEL_MASK = 0x7;
+export const PARTICLE_BONDED_VERTEX_SHIFT = 3;
+export const PARTICLE_MATERIAL_ID_SHIFT = 5;
+export const MAX_PARTICLE_MATERIAL_ID = 0x07ff_ffff;
+export const REMOVED_PARTICLE_MODEL_CODE = 0x7;
+export const PARTICLE_MATERIAL_TAG_WORD = 13;
+export const PARTICLE_VOLUME_WORD = 14;
+export const PARTICLE_DAMAGE_WORD = 15;
 export const PREPARED_AFFINE_STRIDE_BYTES = 4 * Float32Array.BYTES_PER_ELEMENT;
 export const OBJECT_ID_STRIDE_BYTES = Uint32Array.BYTES_PER_ELEMENT;
-export const SIMULATION_PARAMS_BYTES = 144;
-export const RENDER_PARAMS_BYTES = 16;
+export const SIMULATION_PARAMS_BYTES = 176;
+
+/**
+ * Experimental liquid-distribution corrections (all zero = disabled).
+ * `fillRelaxationRate` relaxes liquid J toward grid-measured occupancy per microstep;
+ * `separationDistance` is the minimum pair distance as a fraction of the particle spacing,
+ * applied once per batch with `separationStrength` (0..1).
+ */
+export interface MpmMlsGpuLiquidCorrection {
+	readonly fillRelaxationRate: number;
+	readonly separationDistance: number;
+	readonly separationStrength: number;
+	/** Per-microstep relaxation of liquid J toward the grid-averaged J. */
+	readonly jSmoothingRate?: number;
+	/** Simulated duration of the batch; isolated particles fall `g t² / 2` per separation pass. */
+	readonly batchSeconds?: number;
+}
+/** Legacy wall velocity taper width used by the Gate 4 world-unit scenes. */
+export const DEFAULT_WALL_BOUNDARY_CELLS = 8;
+export const RENDER_PARAMS_BYTES = 32;
 export const SURFACE_RENDER_PARAMS_BYTES = 32;
 export const COMPUTE_WORKGROUP_SIZE = 64;
 export const NUMERICAL_STATUS_WORDS = 8;
@@ -119,6 +165,65 @@ const MAX_TRIANGLE_PAIR_CONTACT_CACHE_BODIES = 512;
 const TRIANGLE_PAIR_CONTACT_CACHE_ENTRY_BYTES = 4 * Float32Array.BYTES_PER_ELEMENT;
 const TRIANGLE_PAIR_CONTACT_CANDIDATE_WORD_BITS = 32;
 
+export function packMpmMlsGpuParticleTag(
+	modelCode: number,
+	materialId: number,
+	bondedTriangleVertexMarker: number
+): number {
+	if (
+		!Number.isSafeInteger(modelCode) ||
+		modelCode < 0 ||
+		modelCode >= REMOVED_PARTICLE_MODEL_CODE
+	) {
+		throw new RangeError('modelCode must identify a supported constitutive model');
+	}
+	if (
+		!Number.isSafeInteger(materialId) ||
+		materialId < 0 ||
+		materialId > MAX_PARTICLE_MATERIAL_ID
+	) {
+		throw new RangeError('materialId exceeds the packed GPU material-index range');
+	}
+	if (
+		!Number.isSafeInteger(bondedTriangleVertexMarker) ||
+		bondedTriangleVertexMarker < 0 ||
+		bondedTriangleVertexMarker > 3
+	) {
+		throw new RangeError('bondedTriangleVertexMarker must be between zero and three');
+	}
+	return (
+		materialId * 2 ** PARTICLE_MATERIAL_ID_SHIFT +
+		bondedTriangleVertexMarker * 2 ** PARTICLE_BONDED_VERTEX_SHIFT +
+		modelCode
+	);
+}
+
+export function unpackMpmMlsGpuParticleTag(tag: number): {
+	readonly modelCode: number;
+	readonly materialId: number;
+	readonly bondedTriangleVertexMarker: number;
+} {
+	if (!Number.isSafeInteger(tag) || tag < 0 || tag > UINT32_MAX) {
+		throw new RangeError('particle tag must be an unsigned 32-bit integer');
+	}
+	return {
+		modelCode: tag & PARTICLE_MODEL_MASK,
+		materialId: tag >>> PARTICLE_MATERIAL_ID_SHIFT,
+		bondedTriangleVertexMarker:
+			(tag >>> PARTICLE_BONDED_VERTEX_SHIFT) & 0x3
+	};
+}
+
+export function packMpmMlsGpuMaterialTable(
+	materials: readonly MpmMlsGpuMaterialDefinition[]
+): Float32Array {
+	const packed = new Float32Array(materials.length * MATERIAL_FLOATS);
+	for (let index = 0; index < materials.length; index += 1) {
+		packed.set(materials[index].parameters, index * MATERIAL_FLOATS);
+	}
+	return packed;
+}
+
 export function validateMpmMlsGpuInput(
 	particles: readonly MpmParticle[],
 	config: MpmMlsGpuConfig
@@ -132,6 +237,13 @@ export function validateMpmMlsGpuInput(
 	const cellSize = finiteNumber(rawGrid.cellSize, 'grid.cellSize');
 	const particleMass = finiteNumber(rawConfig.particleMass, 'particleMass');
 	const particleVolume = finiteNumber(rawConfig.particleVolume, 'particleVolume');
+	const particleMarkerReferenceArea =
+		rawConfig.particleMarkerReferenceArea === undefined
+			? MPM_PARTICLE_MARKER_REFERENCE_AREA
+			: finiteNumber(
+					rawConfig.particleMarkerReferenceArea,
+					'particleMarkerReferenceArea'
+				);
 	const bondRestLength =
 		rawConfig.bondRestLength === undefined
 			? undefined
@@ -148,6 +260,10 @@ export function validateMpmMlsGpuInput(
 		rawConfig.wallFriction === undefined
 			? 0
 			: finiteNumber(rawConfig.wallFriction, 'wallFriction');
+	const wallBoundaryCells =
+		rawConfig.wallBoundaryCells === undefined
+			? DEFAULT_WALL_BOUNDARY_CELLS
+			: finiteNumber(rawConfig.wallBoundaryCells, 'wallBoundaryCells');
 	const lambda = material.lambda;
 	const mu = material.mu;
 
@@ -160,6 +276,9 @@ export function validateMpmMlsGpuInput(
 	if (cellSize <= 0) throw new RangeError('grid.cellSize must be greater than zero');
 	if (particleMass <= 0) throw new RangeError('particleMass must be greater than zero');
 	if (particleVolume <= 0) throw new RangeError('particleVolume must be greater than zero');
+	if (particleMarkerReferenceArea <= 0) {
+		throw new RangeError('particleMarkerReferenceArea must be greater than zero');
+	}
 	if (bondRestLength !== undefined && bondRestLength <= 0) {
 		throw new RangeError('bondRestLength must be greater than zero');
 	}
@@ -171,6 +290,9 @@ export function validateMpmMlsGpuInput(
 	}
 	if (wallFriction < 0 || wallFriction > 1) {
 		throw new RangeError('wallFriction must be between zero and one');
+	}
+	if (wallBoundaryCells < 1) {
+		throw new RangeError('wallBoundaryCells must be at least one grid cell');
 	}
 	if (lambda < 0) throw new RangeError('material.lambda must be non-negative');
 	if (
@@ -212,6 +334,11 @@ export function validateMpmMlsGpuInput(
 	const cellSizeF32 = finiteFloat32(cellSize, 'grid.cellSize', true);
 	const particleMassF32 = finiteFloat32(particleMass, 'particleMass', true);
 	const particleVolumeF32 = finiteFloat32(particleVolume, 'particleVolume', true);
+	const particleMarkerReferenceAreaF32 = finiteFloat32(
+		particleMarkerReferenceArea,
+		'particleMarkerReferenceArea',
+		true
+	);
 	const bondRestLengthF32 =
 		bondRestLength === undefined
 			? 0
@@ -232,6 +359,7 @@ export function validateMpmMlsGpuInput(
 		material.model !== 'water' && material.model !== 'oil'
 	);
 	const wallFrictionF32 = finiteFloat32(wallFriction, 'wallFriction');
+	const wallBoundaryCellsF32 = finiteFloat32(wallBoundaryCells, 'wallBoundaryCells', true);
 	const gradientScaleF32 = finiteFloat32(gradientScale, 'grid gradient scale', true);
 	const domainWidthF32 = finiteFloat32(
 		cellsX * cellSizeF32,
@@ -281,6 +409,21 @@ export function validateMpmMlsGpuInput(
 
 	const objectRanges: MpmMlsGpuObjectRange[] = [];
 	const closedObjectIds = new Set<number>();
+	const materialTable: MpmMlsGpuMaterialDefinition[] = [];
+	const materialIndicesByKey = new Map<string, number>();
+	const internMaterial = (value: MpmMaterialParameters, name: string): number => {
+		const definition = createMpmMlsGpuMaterialDefinition(value, name);
+		const existing = materialIndicesByKey.get(definition.key);
+		if (existing !== undefined) return existing;
+		const materialId = materialTable.length;
+		if (materialId > MAX_PARTICLE_MATERIAL_ID) {
+			throw new RangeError('material table exceeds the packed GPU material-index range');
+		}
+		materialTable.push(definition);
+		materialIndicesByKey.set(definition.key, materialId);
+		return materialId;
+	};
+	internMaterial(material, 'material');
 	for (let index = 0; index < particleCount; index++) {
 		const rawParticle = assertRecord(particles[index], `particles[${index}]`);
 		const objectId = validateObjectId(rawParticle.objectId, `particles[${index}].objectId`);
@@ -356,28 +499,19 @@ export function validateMpmMlsGpuInput(
 
 		const isLiquid =
 			particleMaterial.model === 'water' || particleMaterial.model === 'oil';
-		const density = isLiquid ? particleMaterial.density : 0;
-		const materialParameter =
-			particleMaterial.model === 'powder'
-				? particleMaterial.frictionCoefficient
-				: particleMaterial.model === 'neo-hookean'
-					? damage
-					: isLiquid &&
-							particleMaterial.equationOfState?.model === 'tait'
-						? particleMaterial.equationOfState.exponent
-						: 0;
-		const packedVolume = finiteFloat32(
-			particleVolume,
-			`particles[${index}].volume`,
-			true
+		const materialId = internMaterial(
+			particleMaterial,
+			`particles[${index}].material`
 		);
-		const packedDensity = finiteFloat32(
-			density,
-			`particles[${index}].material.density`,
-			isLiquid
-		);
+		const materialDefinition = materialTable[materialId];
+		const packedVolume =
+			rawParticle.volume === undefined
+				? 0
+				: finiteFloat32(particleVolume, `particles[${index}].volume`, true);
+		const referenceVolume =
+			rawParticle.volume === undefined ? particleVolumeF32 : packedVolume;
 		const packedMass = isLiquid
-			? Math.fround(packedDensity * packedVolume)
+			? Math.fround(materialDefinition.parameters[2] * referenceVolume)
 			: particleMassF32;
 		if (!Number.isFinite(packedMass) || packedMass <= 0) {
 			throw new RangeError(`particles[${index}] mass is outside the supported float32 range`);
@@ -398,16 +532,8 @@ export function validateMpmMlsGpuInput(
 			finiteFloat32(F.m11, `particles[${index}].F.m11`),
 			finiteFloat32(plasticVolume, `particles[${index}].plasticVolume`, true),
 			0,
-			finiteFloat32(particleMaterial.lambda, `particles[${index}].material.lambda`),
-			finiteFloat32(
-				particleMaterial.mu,
-				`particles[${index}].material.mu`,
-				!isLiquid
-			),
-			packedDensity,
 			packedVolume,
-			finiteFloat32(materialParameter, `particles[${index}].material parameter`),
-			0
+			finiteFloat32(damage, `particles[${index}].damage`)
 		];
 
 		const packedDeterminant = Math.fround(
@@ -430,11 +556,12 @@ export function validateMpmMlsGpuInput(
 			);
 		}
 		packedParticles.set(packed, offset);
-		packedParticleWords[offset + 13] = encodeMpmConstitutiveModel(
-			particleMaterial.model ?? 'neo-hookean'
-		);
-		packedParticleWords[offset + 19] =
-			bondedTriangleVertex === undefined ? 0 : bondedTriangleVertex + 1;
+		packedParticleWords[offset + PARTICLE_MATERIAL_TAG_WORD] =
+			packMpmMlsGpuParticleTag(
+				encodeMpmConstitutiveModel(particleMaterial.model ?? 'neo-hookean'),
+				materialId,
+				bondedTriangleVertex === undefined ? 0 : bondedTriangleVertex + 1
+			);
 		packedObjectIds[index] = objectId;
 
 		const currentRange = objectRanges.at(-1);
@@ -568,17 +695,23 @@ export function validateMpmMlsGpuInput(
 			grid: { cellsX, cellsY, cellSize },
 			particleMass,
 			particleVolume,
+			...(rawConfig.particleMarkerReferenceArea === undefined
+				? {}
+				: { particleMarkerReferenceArea }),
 			...(bondRestLength === undefined ? {} : { bondRestLength }),
 			bondStiffness,
 			...(bondReferenceDt === null ? {} : { bondReferenceDt }),
 			...(config.fractureBonds === undefined ? {} : { fractureBonds }),
 			material,
 			wallFriction,
+			...(rawConfig.wallBoundaryCells === undefined ? {} : { wallBoundaryCells }),
 			capacity: particleCapacity
 		},
 		particleCount,
 		particleCapacity,
 		packedParticles,
+		materialTable,
+		packedMaterialTable: packMpmMlsGpuMaterialTable(materialTable),
 		packedObjectIds,
 		bondedBodyStarts: new Uint32Array(bondedBodyStarts),
 		bondedBodyCountsByObjectId,
@@ -595,12 +728,14 @@ export function validateMpmMlsGpuInput(
 		cellSizeF32,
 		particleMassF32,
 		particleVolumeF32,
+		particleMarkerReferenceAreaF32,
 		bondRestLengthF32,
 		bondStiffnessF32,
 		bondReferenceDtF32,
 		lambdaF32,
 		muF32,
 		wallFrictionF32,
+		wallBoundaryCellsF32,
 		gradientScale,
 		gradientScaleF32
 	};
@@ -612,6 +747,8 @@ export function calculateMpmMlsGpuBufferLayout(
 		| 'config'
 		| 'particleCount'
 		| 'particleCapacity'
+		| 'materialTable'
+		| 'packedMaterialTable'
 		| 'bondedBodyStarts'
 		| 'fractureBondCount'
 		| 'fractureBondIncidenceCount'
@@ -645,6 +782,28 @@ export function calculateMpmMlsGpuBufferLayout(
 		'particle state capacity size'
 	);
 	const particleBufferBytes = Math.max(PARTICLE_STRIDE_BYTES, capacityStateBytes);
+	const materialTableBytes = state.packedMaterialTable.byteLength;
+	const maxMaterialTableCapacity = Math.max(
+		1,
+		safeSum(state.particleCapacity, 1, 'material table capacity')
+	);
+	if (state.materialTable.length > maxMaterialTableCapacity) {
+		throw new RangeError('material table exceeds the particle capacity');
+	}
+	const materialTableCapacity = Math.max(1, state.materialTable.length);
+	const expectedMaterialTableBytes = safeProduct(
+		state.materialTable.length,
+		MATERIAL_STRIDE_BYTES,
+		'material table size'
+	);
+	if (materialTableBytes !== expectedMaterialTableBytes) {
+		throw new RangeError('packed material table size does not match its definitions');
+	}
+	const maxMaterialTableBytes = safeProduct(
+		maxMaterialTableCapacity,
+		MATERIAL_STRIDE_BYTES,
+		'material table buffer size'
+	);
 	const preparedAffineBytes = Math.max(
 		PREPARED_AFFINE_STRIDE_BYTES,
 		safeProduct(state.particleCapacity, PREPARED_AFFINE_STRIDE_BYTES, 'prepared affine buffer size')
@@ -788,6 +947,9 @@ export function calculateMpmMlsGpuBufferLayout(
 	if (limits.maxUniformBufferBindingSize < SIMULATION_PARAMS_BYTES) {
 		throw new RangeError('GPU maxUniformBufferBindingSize is too small for simulation parameters');
 	}
+	if (limits.maxUniformBufferBindingSize < RENDER_PARAMS_BYTES) {
+		throw new RangeError('GPU maxUniformBufferBindingSize is too small for render parameters');
+	}
 	if (limits.maxUniformBufferBindingSize < SURFACE_RENDER_PARAMS_BYTES) {
 		throw new RangeError('GPU maxUniformBufferBindingSize is too small for surface render parameters');
 	}
@@ -797,6 +959,7 @@ export function calculateMpmMlsGpuBufferLayout(
 
 	const buffers = [
 		['particle buffers', particleBufferBytes],
+		['material table', materialTableBytes],
 		['prepared affine buffer', preparedAffineBytes],
 		['particle object ids', objectIdBufferBytes],
 		['bucket heads', bucketHeadBytes],
@@ -825,6 +988,7 @@ export function calculateMpmMlsGpuBufferLayout(
 
 	const storageBuffers = [
 		['particle buffers', particleBufferBytes],
+		['material table', materialTableBytes],
 		['prepared affine buffer', preparedAffineBytes],
 		['particle object ids', objectIdBufferBytes],
 		['bucket heads', bucketHeadBytes],
@@ -869,6 +1033,9 @@ export function calculateMpmMlsGpuBufferLayout(
 		particleCapacity: state.particleCapacity,
 		particleStateBytes,
 		particleBufferBytes,
+		materialTableBytes,
+		materialTableCapacity,
+		maxMaterialTableBytes,
 		preparedAffineBytes,
 		objectIdBufferBytes,
 		bucketHeadBytes,
@@ -906,7 +1073,8 @@ export function packMpmMlsGpuStepParameters(
 				readonly velocityBound: number;
 		  }
 		| null = null,
-	bondReferenceDt?: number
+	bondReferenceDt?: number,
+	liquidCorrection?: MpmMlsGpuLiquidCorrection
 ): ArrayBuffer {
 	if (!Number.isSafeInteger(particleCount) || particleCount < 0 || particleCount > layout.particleCapacity) {
 		throw new RangeError('particleCount must be an integer within the allocated GPU capacity');
@@ -992,7 +1160,35 @@ export function packMpmMlsGpuStepParameters(
 			? 1
 			: 0
 	]);
-	new Float32Array(result, 128, 4).set([state.wallFrictionF32, 0, 0, 0]);
+	new Float32Array(result, 128, 4).set([
+		state.wallFrictionF32,
+		state.wallBoundaryCellsF32,
+		0,
+		0
+	]);
+	if (liquidCorrection) {
+		const { fillRelaxationRate, separationDistance, separationStrength } = liquidCorrection;
+		const jSmoothingRate = liquidCorrection.jSmoothingRate ?? 0;
+		const batchSeconds = liquidCorrection.batchSeconds ?? 0;
+		if (
+			!(batchSeconds >= 0 && batchSeconds < 1) ||
+			!(fillRelaxationRate >= 0 && fillRelaxationRate <= 1) ||
+			!(jSmoothingRate >= 0 && jSmoothingRate <= 1) ||
+			!(separationDistance >= 0 && separationDistance <= 1.5) ||
+			!(separationStrength >= 0 && separationStrength <= 1)
+		) {
+			throw new RangeError(
+				'liquidCorrection requires fillRelaxationRate, jSmoothingRate and separationStrength in [0, 1], separationDistance in [0, 1.5], and batchSeconds in [0, 1)'
+			);
+		}
+		new Float32Array(result, 160, 4).set([batchSeconds, 0, 0, 0]);
+		new Float32Array(result, 144, 4).set([
+			fillRelaxationRate,
+			separationDistance,
+			separationStrength,
+			jSmoothingRate
+		]);
+	}
 	return result;
 }
 
@@ -1014,6 +1210,61 @@ function validateObjectId(value: unknown, name: string): number {
 		throw new RangeError(`${name} must be an unsigned 32-bit integer`);
 	}
 	return value;
+}
+
+function createMpmMlsGpuMaterialDefinition(
+	value: MpmMaterialParameters,
+	name: string
+): MpmMlsGpuMaterialDefinition {
+	const normalized = validateMaterial(value, name);
+	const model = normalizeMpmConstitutiveModel(normalized.model, `${name}.model`);
+	const modelCode = encodeMpmConstitutiveModel(model);
+	const lambda = finiteFloat32(normalized.lambda, `${name}.lambda`);
+	const mu =
+		model === 'water' || model === 'oil'
+			? finiteFloat32(normalized.mu, `${name}.mu`)
+			: finiteFloat32(normalized.mu, `${name}.mu`, true);
+	let density = 0;
+	let parameter = 0;
+	if (normalized.model === 'water' || normalized.model === 'oil') {
+		density = finiteFloat32(normalized.density, `${name}.density`, true);
+		if (normalized.equationOfState !== undefined) {
+			parameter = finiteFloat32(
+				normalized.equationOfState.exponent,
+				`${name}.equationOfState.exponent`,
+				true
+			);
+		}
+	} else if (normalized.model === 'powder') {
+		parameter = finiteFloat32(
+			normalized.frictionCoefficient,
+			`${name}.frictionCoefficient`
+		);
+	}
+	const parameters: readonly [number, number, number, number] = [
+		lambda,
+		mu,
+		density,
+		parameter
+	];
+	const key = `${modelCode}:${parameters.join(':')}`;
+	let material: MpmMaterialParameters;
+	if (model === 'water' || model === 'oil') {
+		material = {
+			model,
+			lambda,
+			mu: 0,
+			density,
+			...(parameter > 0
+				? { equationOfState: { model: 'tait' as const, exponent: parameter } }
+				: {})
+		};
+	} else if (model === 'powder') {
+		material = { model, lambda, mu, frictionCoefficient: parameter };
+	} else {
+		material = { model, lambda, mu };
+	}
+	return { key, model, modelCode, material, parameters };
 }
 
 function validateMaterial(value: unknown, name: string): MpmMaterialParameters {

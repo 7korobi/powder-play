@@ -267,6 +267,26 @@ describe('CPU MLS-MPM reference', () => {
 		expect(noSlip.velocity.y).toBeLessThan(frictionless.velocity.y);
 	});
 
+	it('limits the wall velocity taper to the configured boundary width', () => {
+		const particle = makeParticle({
+			position: { x: 3, y: 8 },
+			velocity: { x: -10, y: 0 }
+		});
+		const config = makeConfig({
+			dt: 0.01,
+			gravity: { x: 0, y: 0 },
+			grid: { cellsX: 16, cellsY: 16, cellSize: 1 }
+		});
+		const legacy = stepMpm([particle], config).particles[0];
+		const narrow = stepMpm([particle], { ...config, wallBoundaryCells: 1 }).particles[0];
+
+		expect(Math.abs(legacy.velocity.x)).toBeLessThan(9.5);
+		expect(narrow.velocity.x).toBeCloseTo(-10, 6);
+		expect(() => stepMpm([particle], { ...config, wallBoundaryCells: 0 })).toThrow(
+			'wallBoundaryCells must be at least one grid cell'
+		);
+	});
+
 	it('uses the Tait pressure law in liquid stress while retaining the linear legacy profile', () => {
 		const taitMaterial: MpmMaterialParameters = {
 			lambda: 1_000,

@@ -402,6 +402,14 @@ M2受け入れ後に現行source hashのM0を更新する。M1が採用されれ
 これは本節の一部を実装したものだが、M2の解析応力・圧力・収束・保存量gateを通過した意味ではない。
 回帰と実GPUの結果が揃うまでは実験的な作業状態として扱う。
 
+**SI水槽範囲の受け入れ（2026-10-31）**: 60秒の時間会計（未計上0秒、予算超過は繰り越し）、
+棄却理由の記録、静置液柱、短時間のdt収束、atomic P2Gのビット再現性を
+[司令塔台帳](./LEDGER-POWDER-PLAY.md)に記録し、SI水槽の範囲で受け入れた。
+この過程で、CFL guardを `speed + waveSpeed` の合計判定にし、波速上限を実測最大波速の1.1倍へ追従させた。
+また、microstepごとに倍率を掛ける8 cellの壁テーパーが平衡をdt依存にしていたため、
+`wallBoundaryCells` を追加し、SI水槽では1 cellとした。ゼリー振動周期と解析応力のGPU全粒子比較は未実施で、
+M2全体の合格ではない。
+
 **実装済みの単位・空間契約**: [`si-domain.ts`](../src/lib/mpm/si-domain.ts) の内寸
 200 mm × 200 mm、面外厚さ20 mm、viewport外の壁厚50 mm、初期四辺閉鎖を
 [`si-fluid.ts`](../src/lib/mpm/scenes/si-fluid.ts) のGPU sceneへ接続した。

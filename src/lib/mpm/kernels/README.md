@@ -8,8 +8,11 @@ material, deformation, and actual initial particle velocities. Optional
 `cflBounds` may widen those derived initial bounds, but may not lower them.
 Snow and powder have no derived acoustic bound and are rejected for CFL
 stepping rather than assigned a guessed value. Every CFL microstep checks the
-GPU-resident velocities and current constitutive wave-speed bound before
-commit; exceeding either records a numerical error and rolls back that
+GPU-resident velocities and current constitutive wave speeds before commit:
+a particle is rejected when `speed + waveSpeed` exceeds the planned
+`waveSpeedBound + velocityLimit`, which is exactly the certified CFL condition,
+so slack in one term may absorb overshoot in the other. A violation records a
+numerical error and rolls back that
 microstep. When a Neo-Hookean deformation approaches a collapsed or extreme
 stretch, its principal stretches are projected into `[0.05, 20]` before
 commit, preventing valid-but-ill-conditioned states from destabilizing later
@@ -27,9 +30,9 @@ status buffer and rejects if a GPU step was rolled back. The lab calls it about
 once per second after queue completion; it does not read particle state.
 `measureQueueCompletionMs()` measures how long the submitted GPU queue takes
 to complete; it is not a GPU-only execution-time measurement.
-`measureMaximumParticleSpeed()` asynchronously reads one GPU-reduced float, the
-completed-microstep counter, and the small numerical status (40 bytes total),
-not the particle array.
+`measureMaximumParticleSpeed()` asynchronously reads the GPU-reduced maximum
+speed, the completed-microstep counter, the small numerical status, and the
+GPU-reduced maximum material wave speed (44 bytes total), not the particle array.
 Positions, grid spacing, time, gravity, mass, volume, and material parameters use
 the same units and conventions as `reference/README.md`.
 The solver owns the canvas context and device obtained from the shared WebGPU
@@ -41,8 +44,8 @@ plan or a CFL-certified finer refinement, rejects a total microstep count
 above the caller's cap, and submits
 `macroStepCount * plan.stepCount` full steps at `plan.microDt`. It accepts the
 velocity envelope for the whole batch to choose the microstep count. The
-runtime guard checks each particle's actual speed against the maximum speed
-allowed by that float32 microstep after reserving the derived wave-speed bound.
+runtime guard checks each particle's summed speed and wave speed against the
+total speed allowed by that float32 microstep.
 Every numerical microstep completes the entire solver stage sequence and
 particle-buffer ping-pong before the next begins. With bonded triangles and
 fracture bonds, that sequence includes clear grid, prepare particles, build
@@ -63,7 +66,13 @@ least twice as many microsteps and updates velocity and wave-speed envelopes
 from the failed trial. Retries share the caller's total microstep budget,
 including work from rejected attempts; there is no separate retry-count cap.
 The result reports
-`simulatedDuration`, `remainingDuration`, and a `recommendedVelocityBound`.
+`simulatedDuration`, `remainingDuration`, a `recommendedVelocityBound`, and
+`rejectedAttempts` (status flags, attempted/completed microsteps and CFL
+details for each rolled-back trial). After a batch completes without any
+rejection, the planning wave-speed bound follows the measured maximum:
+`max(bound certified at creation, 1.1 × measured wave speed)`. A batch with a
+rejection keeps its raised recovery bound for the next batch, so compression
+spikes do not permanently ratchet the microstep count upward.
 When a safe retry or continuation does not fit the remaining budget, the solver
 preserves committed progress and returns the unprocessed duration for the
 caller to schedule later; it never advances through an unvalidated step or
@@ -241,12 +250,51 @@ The surface and particle-marker renderers apply an additional 2× display-area
 scale independently of physical particle area. The 1,600-unit reference area
 makes the marker radius 2× larger than in the preceding area-400 MPM tuning;
 the display multiplier remains unchanged.
+`particleMarkerReferenceArea` can normalize marker size for scenes using a
+different unit scale without changing physical particle volumes; the SI lab
+sets it to the particle's cross-sectional area so the particle diagnostic view
+remains visible in meter-based coordinates.
 Surface pixels use the
 dominant water/oil phase color with a narrow interface highlight; this is a
 visual cue, not a guarantee of physical separation. The sinusoidal horizontal
 acceleration averages over each batch's simulation-time interval; the
 performance panel reports asynchronous scalar-readback latency separately from
 queue completion time.
+
+The `fluid` render mode decouples the liquid surface from the simulation grid.
+Each water/oil particle additively splats its current area `V₀J` into a
+canvas-sized `rgba16float` target with the normalized kernel
+`(4/πR²)(1−r²/R²)³`, where `R` is twice the reference particle spacing
+(`2·sqrt(particleMarkerReferenceArea)`). A composite pass draws the 0.5 density
+level unioned with area-equivalent droplet discs, so isolated particles below
+the kernel threshold remain visible. Every particle is drawn as four instances
+(itself and its x-, y-, and corner-wall mirror ghosts); ghosts contribute only
+within one kernel radius of a wall, which removes the half-density band along
+the box walls. The splat cost is independent of the simulation grid.
+
+`createExperimentalMpmMlsAtomicGpuSolver` also accepts three opt-in liquid
+distribution corrections (all disabled by default; disabled results are
+bitwise unchanged). They pack into `SimulationParams.liquidCorrection`:
+- `liquidSeparationDistance` runs one Jacobi pass after each fused batch
+  (`clearSurfaceOccupancy` → `buildBuckets` → `separateLiquidParticles`). Liquid
+  pairs closer than this fraction of their spacing are pushed apart, with wall
+  mirror images and APIC velocity correction `v + C·d`. Neighbors come from the
+  nearest node's stencil list, which contains every particle within one cell.
+  Where the wall-mirrored grid fill is below 0.9, the outward component is removed.
+  Particles above the liquid share grid nodes with it, and those node velocities hold
+  them up (numerical adhesion). Where the fill is below 0.4 and the liquid lies along
+  gravity, such particles also fall `g t² / 2` over the batch
+  (`SimulationParams.liquidSeparation.x` = batch seconds).
+  The pass writes nothing after a failed microstep, so parity rollback still
+  applies. The sum order follows the linked list, so results are not bitwise
+  reproducible while it is enabled.
+- `liquidFillRelaxationSeconds` relaxes J toward `J / fill` in G2P. Here `fill` is
+  the grid-measured occupancy `Σ w V₀J / h²`. Deviations inside ±3% are ignored.
+  Near free surfaces and walls only crowding is corrected. Without the dead band,
+  sub-cell J differences random-walk and break hydrostatics.
+- `liquidJSmoothingSeconds` relaxes J toward the grid-averaged J
+  (`ρ₀ × node volume / node mass`), assuming a single rest density.
+The measurements and remaining issues are in `docs/LEDGER-POWDER-PLAY.md`.
 
 ## Interaction and capacity
 
@@ -256,7 +304,13 @@ the current active count, `allocatedParticleCount` reports used slots, and
 `particleCapacity` reports the fixed allocation. `appendParticles()` writes
 validated accepted particles to both ping-pong buffers, then returns requested,
 accepted, refused, dropped, active, allocated, and capacity counts. Capacity
-exhaustion never grows buffers or reports a dropped particle as accepted.
+exhaustion never grows particle/object buffers or reports a dropped particle as
+accepted. When an accepted emitter introduces a previously unseen material,
+the shared material table grows geometrically and dependent bind groups are
+refreshed; old buffers remain alive until solver disposal so queued work stays
+valid. Growth is bounded by the reserved particle slots plus the default
+material and the device's storage-buffer limits; a batch that cannot fit is
+explicitly refused.
 `removeParticlesInOutlet()` marks water/oil particles with a removed sentinel on
 the GPU and reads back only the removed count; removed slots remain allocated
 and are not reused. Cloning never reallocates buffers; it appends a GPU-side
@@ -264,10 +318,16 @@ copy of a selected contiguous `objectId` range and returns `false` when the
 capacity is full, a removal has occurred, or the object has fracture bonds.
 `objectId` is optional on input particles and defaults to `0`; an object's
 particles must be contiguous in the initial array. Each particle carries its
-constitutive model and material parameters through GPU stepping, readback, and
-cloning. The GPU state also preserves liquid density, particle volume, powder
-friction, Neo-Hookean fracture damage, and the Snow model's plastic-volume
-history.
+constitutive-model and material-table indices in a packed tag; shared
+float32-canonical material definitions live once in a GPU storage table, with
+four-float entries for `lambda`, `mu`, liquid density, and model-specific
+friction/EOS exponent.
+Particle-specific state remains in the 64-byte particle record: deformation,
+affine velocity, Snow plastic-volume history, optional reference-volume
+override, and Neo-Hookean fracture damage. Default particle volume is read from
+the simulation parameters instead of duplicated in every record. Readback
+reconstructs the public particle/material shape, and GPU cloning copies the
+compact record without CPU round trips.
 
 `pick()` runs a GPU nearest-particle search and reads back only a 16-byte
 selection result. `beginDrag()`, `updateDrag()`, and `endDrag()` update a small
@@ -288,18 +348,22 @@ remains a separate dispatch so a failure rolls back every particle.
 Constitutive stress and affine momentum are evaluated once per active particle
 in `prepareAndBuildBuckets`, rather than up to nine times in P2G.
 A 16-byte-per-capacity affine scratch buffer is recomputed each step; cached
-values never survive into the next step without preparation. P2G requires seven
-storage bindings, checked against device limits. Every particle inserts its nine
+values never survive into the next step without preparation. The material
+table adds a storage binding to P2G, for eight bindings total; the count is
+checked against device limits. Every particle inserts its nine
 quadratic B-spline stencil entries into per-node linked lists using integer
 atomics; one invocation gathers each node's list, so no floating-point atomics
 or global grid-by-particle scan is used. Grid storage adds one halo node beyond
 each side of the physical `[0, cellsX] × [0, cellsY]` node range. Outward grid
-velocity tapers across up to eight cells at each wall (scaled down on small
-grids) before post-G2P particle clipping; this cushions impacts and matches the
-CPU reference.
+velocity tapers across `wallBoundaryCells` cells at each wall (default eight,
+scaled down on small grids) before post-G2P particle clipping; this cushions
+impacts and matches the CPU reference. The taper multiplies velocities every
+microstep, so its damping grows with the microstep count; the SI water scene
+therefore uses one cell, which only constrains the wall nodes.
 
-`createExperimentalMpmMlsAtomicGpuSolver` is an opt-in P2G comparison path, not
-the default solver. It prepares each particle and scatters 11 solid/water/oil
+`createExperimentalMpmMlsAtomicGpuSolver` is the fixed-point P2G path. The SI
+water lab uses it by default; the Gate 4 lab keeps the gather solver. It
+prepares each particle and scatters 11 solid/water/oil
 mass, momentum and liquid-area components using signed integer atomics.
 Contributions are normalized by the configured reference particle mass/area
 and rounded at scale `2^24`; momentum normalization retains world-units/second.
@@ -308,11 +372,26 @@ Overflow sets persistent status bit `65536` and rolls back the complete step;
 there is no saturation or automatic fallback. The range is roughly ±128
 reference units per node/component, not an arbitrary-density/velocity guarantee.
 Gathering decodes and clears the accumulators for the next step.
-This adds 44 bytes per halo node (81,356 bytes for the SI 40×40 grid).
+Two accumulators add 88 bytes per halo node (162,712 bytes for the SI 40×40 grid).
+
+For CFL batches without bonded bodies or fracture bonds, the atomic solver
+fuses each microstep into two dispatches (`fusedMicrosteps`, default true):
+`g2pAndScatter` performs G2P for step k and the prepare/scatter for step k + 1
+into the other accumulator, and `decodeAndUpdateGrid` decodes one accumulator,
+clears the other and applies the grid update. Neighbour phase volumes for
+water/oil contact are read from the completed accumulator, because neighbouring
+nodes may not have written `gridNodes` yet. There is no per-step commit pass:
+the committed-microstep counter is advanced by each grid update that starts
+without an error and by a final `commitFusedProgress`, and after a GPU error the
+solver selects the failed step's input buffer by parity. Fused G2P dispatches
+that start after a failure return before G2P's rollback copy, so that buffer is
+never overwritten. The fused and unfused fixed-point paths produce bit-identical
+states, including batches with CFL rejection and retry.
 Existing bucket buffers remain allocated for surface rendering. The EOS, CFL
 guard and timestep selection are unchanged, but quantization changes summation
 error. Performance, acceptance limits and reproduction commands are in the
-[prototype comparison report](../../../../docs/REPORT-FLUID-SOLVER-PROTOTYPES.md#7-2026-10-21-実装と実測).
+[prototype comparison report](../../../../docs/REPORT-FLUID-SOLVER-PROTOTYPES.md#7-2026-10-21-実装と実測)
+and the [ledger](../../../../docs/LEDGER-POWDER-PLAY.md).
 
 The solver supports per-particle compressible 2D Neo-Hookean elasticity,
 Snow-style corotated plasticity, and separate water, oil, and powder models.
@@ -350,7 +429,10 @@ to 64 substeps; P2G and grid-velocity update remain explicit.
 ## Numerical and runtime limits
 
 - GPU numerical particle and grid state is `f32`; the per-particle material
-  selector is `u32`. The CPU oracle uses JavaScript double-precision numbers.
+  selector, material-table index, and bonded-triangle marker share one `u32`
+  tag. Material properties are float32-canonicalized once per distinct
+  definition; particles retain only genuinely variable history. The CPU oracle
+  uses JavaScript double-precision numbers.
   P2G summation follows the atomic linked-list
   insertion order, which is not deterministic across GPU executions. Expect
   small CPU/GPU differences, especially in dense cells or after many steps.
@@ -386,15 +468,21 @@ to 64 substeps; P2G and grid-velocity update remain explicit.
   radius with the square root of reference area in addition to the base
   `cellSize` radius. The lab route should size the canvas to match the
   configured world aspect ratio.
-- The Gate 4 lab starts with 3,674 mixed-material particles and reserves
-  capacity for 1,000,000. Summing the current fixed buffer layout gives about
-  221.7 MB (211.4 MiB) before an on-demand full-state readback, which can
-  allocate about 84 MB more. This is a layout-derived estimate based on the
-  prior fixed-capacity layout, not a measurement of the retuned scene's
-  adapter/process peak memory. The affine scratch adds 16 MB at this capacity.
-  A scene with bonded triangles also allocates up to 4 MiB for the bounded pair
-  cache, a pair-candidate bitset, and a grid-sized field-candidate bitset. The
-  The historical 14,696-particle benchmark measured 231,196,340 total buffer
+- The `/labs/mpm/kernels` Gate 4 lab uses `GATE4_GRID` (220 × 150) and starts
+with 3,674 mixed-material particles, reserving capacity for 1,000,000.
+Particle state is now 64 bytes instead of 80 bytes, saving 32,000,000 bytes
+across the two fixed-capacity particle buffers. Summing the current layout's
+persistent buffers gives 199,204,948 bytes (199.2 MB / 190.0 MiB), including
+the 16 MB affine scratch and the initial 48-byte table for three materials.
+An explicit full-state readback allocates another 68,000,032-byte buffer.
+The material table can grow to 16,000,016 bytes; because old geometric-growth
+buffers remain alive until disposal, repeated appends that each introduce a
+new material can retain about 41.2 MB of table buffers in total, bringing
+persistent allocation to about 240.4 MB. These sums describe declared GPU
+buffer sizes, not adapter or process peak memory.
+A scene with bonded triangles also allocates up to 4 MiB for the bounded pair
+cache, a pair-candidate bitset, and a grid-sized field-candidate bitset. The
+historical 14,696-particle benchmark measured 231,196,340 total buffer
   bytes with 1,000,000 capacity, 4,236,032 bytes above the pre-cache benchmark
   allocation; the field-candidate bitset used 8,960 bytes in that grid.
   Active particles and allocated slots are reported separately.

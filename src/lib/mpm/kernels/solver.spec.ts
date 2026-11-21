@@ -7,7 +7,18 @@ import {
 	MpmMlsGpuNumericalError
 } from './solver.js';
 import { calculateMpmCflMicrosteps } from './cfl.js';
+import {
+	NUMERICAL_STATUS_BYTES,
+	OBJECT_ID_STRIDE_BYTES,
+	PARTICLE_DAMAGE_WORD,
+	PARTICLE_FLOATS,
+	PARTICLE_MATERIAL_TAG_WORD,
+	PARTICLE_STRIDE_BYTES,
+	PARTICLE_VOLUME_WORD,
+	packMpmMlsGpuParticleTag
+} from './layout.js';
 import { MLS_MPM_COMPUTE_WGSL, MLS_MPM_RENDER_WGSL } from './shaders.js';
+import { MPM_PARTICLE_MARKER_REFERENCE_AREA } from '../materials.js';
 
 vi.mock('../platform/webgpu.js', () => ({
 	createMpmWebGpuSession: vi.fn()
@@ -50,7 +61,7 @@ function setupDevice(maxComputeWorkgroupsPerDimension = 65_535) {
 	};
 	const encoder = {
 		beginComputePass: vi.fn(() => pass),
-		beginRenderPass: vi.fn(() => renderPass),
+		beginRenderPass: vi.fn((_descriptor: GPURenderPassDescriptor) => renderPass),
 		copyBufferToBuffer: vi.fn(),
 		finish: vi.fn(() => ({}))
 	};
@@ -60,9 +71,11 @@ function setupDevice(maxComputeWorkgroupsPerDimension = 65_535) {
 		onSubmittedWorkDone: vi.fn(async () => {})
 	};
 	const getCompilationInfo = vi.fn(async () => ({ messages: [] }));
+	const canvasSize = { width: 64, height: 32 };
 	const context = {
-		getCurrentTexture: vi.fn(() => ({ createView: vi.fn(() => ({})) }))
+		getCurrentTexture: vi.fn(() => ({ ...canvasSize, createView: vi.fn(() => ({})) }))
 	};
+	const textures: { label: string; width: number; height: number; destroy: ReturnType<typeof vi.fn> }[] = [];
 	const device = {
 		limits: {
 			maxBufferSize: 256 * 1024 * 1024,
@@ -99,7 +112,18 @@ function setupDevice(maxComputeWorkgroupsPerDimension = 65_535) {
 			return buffer;
 		}),
 		createBindGroup: vi.fn((descriptor) => descriptor),
-		createCommandEncoder: vi.fn(() => encoder)
+		createCommandEncoder: vi.fn(() => encoder),
+		createTexture: vi.fn(({ label, size }) => {
+			const texture = {
+				label,
+				width: size.width,
+				height: size.height,
+				createView: vi.fn(() => ({ texture: label })),
+				destroy: vi.fn()
+			};
+			textures.push(texture);
+			return texture;
+		})
 	};
 	const dispose = vi.fn();
 	vi.mocked(createMpmWebGpuSession).mockResolvedValue({
@@ -115,6 +139,8 @@ function setupDevice(maxComputeWorkgroupsPerDimension = 65_535) {
 		encoder,
 		pass,
 		renderPass,
+		canvasSize,
+		textures,
 		queue,
 		dispatches,
 		buffers,
@@ -296,10 +322,207 @@ describe('GPU MLS-MPM batch encoding', () => {
 				descriptor.entries.some((entry: GPUBindGroupEntry) => entry.binding === 14)
 		)?.[0];
 		expect(scatter?.entries.map((entry: GPUBindGroupEntry) => entry.binding))
-			.toEqual([0, 1, 29, 6, 14]);
+			.toEqual([0, 1, 29, 6, 14, 30]);
 		solver.dispose();
 		expect(scratch?.destroy).toHaveBeenCalledOnce();
 		expect(new MpmMlsGpuNumericalError(65536).message).toContain('overflow');
+	});
+
+	it('fuses atomic CFL microsteps and rolls back to the failed step input by parity', async () => {
+		const gpu = setupDevice();
+		const cflBounds = { waveSpeedBound: 25, velocityBound: 1 };
+		const solver = await createExperimentalMpmMlsAtomicGpuSolver(
+			CANVAS,
+			[PARTICLE],
+			CONFIG,
+			cflBounds
+		);
+		const plan = calculateMpmCflMicrosteps({
+			macroDt: 0.025,
+			cellSize: CONFIG.grid.cellSize,
+			...cflBounds,
+			maxMicrosteps: 6
+		});
+		expect(plan.stepCount).toBe(3);
+
+		solver.stepCflBatch(1, 0.025, plan, 1, 6, { x: 0, y: 0 });
+
+		expect(gpu.dispatches.map(({ pipeline }) => pipeline)).toEqual(
+			[
+				'clearGridAtomic',
+				'prepareAndScatterParticles',
+				'decodeAndUpdateGridInitial',
+				'g2pAndScatter',
+				'decodeAndUpdateGrid',
+				'g2pAndScatter',
+				'decodeAndUpdateGrid',
+				'g2pFusedFinal',
+				'commitFusedProgress',
+				'measureParticleSpeedPartials',
+				'reduceParticleSpeedPartials'
+			].map((name) => `MLS-MPM ${name} pipeline`)
+		);
+		expect(
+			gpu.dispatches
+				.filter(({ pipeline }) => /g2p/.test(pipeline))
+				.map(({ input }) => input)
+		).toEqual(['MLS-MPM particle state A', 'MLS-MPM particle state B', 'MLS-MPM particle state A']);
+		const bindGroupDescriptors = gpu.device.createBindGroup.mock.calls.map(([descriptor]) => descriptor);
+		const bufferLabel = (descriptor: GPUBindGroupDescriptor, binding: number) =>
+			(
+				[...descriptor.entries].find((entry) => entry.binding === binding)
+					?.resource as GPUBufferBinding | undefined
+			)?.buffer.label;
+		const hasBinding = (descriptor: GPUBindGroupDescriptor, binding: number) =>
+			[...descriptor.entries].some((entry) => entry.binding === binding);
+		const decodeGroups = bindGroupDescriptors.filter(
+			(descriptor) => hasBinding(descriptor, 31) && hasBinding(descriptor, 7)
+		);
+		expect(
+			decodeGroups.map((descriptor) => [
+				bufferLabel(descriptor, 1),
+				bufferLabel(descriptor, 29),
+				bufferLabel(descriptor, 31)
+			])
+		).toEqual(
+			expect.arrayContaining([
+				['MLS-MPM particle state A', 'MLS-MPM experimental fixed-point grid', 'MLS-MPM experimental fixed-point grid (next)'],
+				['MLS-MPM particle state B', 'MLS-MPM experimental fixed-point grid (next)', 'MLS-MPM experimental fixed-point grid']
+			])
+		);
+		// G2P at input parity p scatters into the accumulator decoded at parity 1 - p.
+		const fusedGroups = bindGroupDescriptors.filter(
+			(descriptor) => hasBinding(descriptor, 29) && hasBinding(descriptor, 2)
+		);
+		expect(
+			fusedGroups.map((descriptor) => [bufferLabel(descriptor, 1), bufferLabel(descriptor, 29)])
+		).toEqual([
+			['MLS-MPM particle state A', 'MLS-MPM experimental fixed-point grid (next)'],
+			['MLS-MPM particle state B', 'MLS-MPM experimental fixed-point grid']
+		]);
+
+		// Two committed microsteps leave the last valid state in the starting buffer.
+		const status = new ArrayBuffer(4 + 4 + 32 + 4);
+		const view = new DataView(status);
+		view.setFloat32(0, 50, true);
+		view.setUint32(4, 2, true);
+		view.setUint32(8, 16_384, true);
+		view.setUint32(32, 3, true);
+		view.setFloat32(16, 50, true);
+		view.setFloat32(20, cflBounds.waveSpeedBound, true);
+		view.setFloat32(24, 40, true);
+		view.setFloat32(28, cflBounds.waveSpeedBound, true);
+		gpu.setMappedBytes(status);
+		await expect(solver.measureMaximumParticleSpeed()).rejects.toThrow(
+			/particle exceeded the enforced CFL/
+		);
+		solver.render('particles');
+		const renderedInput = gpu.renderPass.setBindGroup.mock.lastCall?.[1].entries.find(
+			(entry: GPUBindGroupEntry) => entry.binding === 0
+		)?.resource.buffer.label;
+		expect(renderedInput).toBe('MLS-MPM particle state A');
+		for (const entry of ['fn g2pFusedFinal(', 'fn g2pAndScatter(']) {
+			const start = MLS_MPM_COMPUTE_WGSL.indexOf(entry);
+			const body = MLS_MPM_COMPUTE_WGSL.slice(start, MLS_MPM_COMPUTE_WGSL.indexOf('\n}\n', start));
+			// A prior failure must return before G2P's rollback copy can overwrite the valid buffer.
+			expect(body.indexOf('atomicLoad(&stateError[0]) != 0u')).toBeGreaterThan(0);
+			expect(body.indexOf('atomicLoad(&stateError[0]) != 0u')).toBeLessThan(
+				body.indexOf('g2pParticle(')
+			);
+		}
+		solver.dispose();
+	});
+
+	it('keeps the unfused fixed-point sequence when fusion is disabled', async () => {
+		const gpu = setupDevice();
+		const cflBounds = { waveSpeedBound: 25, velocityBound: 1 };
+		const solver = await createExperimentalMpmMlsAtomicGpuSolver(
+			CANVAS,
+			[PARTICLE],
+			CONFIG,
+			cflBounds,
+			{ fusedMicrosteps: false }
+		);
+		const plan = calculateMpmCflMicrosteps({
+			macroDt: 0.025,
+			cellSize: CONFIG.grid.cellSize,
+			...cflBounds,
+			maxMicrosteps: 6
+		});
+		solver.stepCflBatch(1, 0.025, plan, 1, 6, { x: 0, y: 0 });
+		expect(gpu.dispatches.filter(({ pipeline }) => pipeline.includes('commitParticles')))
+			.toHaveLength(3);
+		expect(gpu.dispatches.some(({ pipeline }) => pipeline.includes('g2pAndScatter'))).toBe(false);
+		solver.dispose();
+	});
+
+	it('separates liquid pairs once after fused microsteps and packs the experimental correction', async () => {
+		const gpu = setupDevice();
+		const cflBounds = { waveSpeedBound: 25, velocityBound: 1 };
+		const solver = await createExperimentalMpmMlsAtomicGpuSolver(
+			CANVAS,
+			[PARTICLE],
+			CONFIG,
+			cflBounds,
+			{
+				liquidFillRelaxationSeconds: 0.05,
+				liquidJSmoothingSeconds: 0.05,
+				liquidSeparationDistance: 0.9
+			}
+		);
+		const plan = calculateMpmCflMicrosteps({
+			macroDt: 0.025,
+			cellSize: CONFIG.grid.cellSize,
+			...cflBounds,
+			maxMicrosteps: 6
+		});
+		solver.stepCflBatch(1, 0.025, plan, 1, 6, { x: 0, y: 0 });
+
+		const names = gpu.dispatches.map(({ pipeline }) => pipeline);
+		expect(names.slice(names.indexOf('MLS-MPM commitFusedProgress pipeline'))).toEqual(
+			[
+				'commitFusedProgress',
+				'clearSurfaceOccupancy',
+				'buildBuckets',
+				'separateLiquidParticles',
+				'measureParticleSpeedPartials',
+				'reduceParticleSpeedPartials'
+			].map((name) => `MLS-MPM ${name} pipeline`)
+		);
+		// Three microsteps end in state B; separation writes state A, which becomes current.
+		const inputOf = (name: string) =>
+			gpu.dispatches.find(({ pipeline }) => pipeline.includes(name))?.input;
+		expect(inputOf('separateLiquidParticles')).toBe('MLS-MPM particle state B');
+		expect(inputOf('measureParticleSpeedPartials')).toBe('MLS-MPM particle state A');
+		const simulationParameters = gpu.queue.writeBuffer.mock.calls.findLast(
+			([buffer, offset, data]) =>
+				buffer.label === 'MLS-MPM simulation parameters' &&
+				offset === 0 &&
+				data instanceof ArrayBuffer
+		)?.[2] as ArrayBuffer;
+		const correction = new Float32Array(simulationParameters, 144, 4);
+		expect(correction[0]).toBeCloseTo(plan.microDt / 0.05, 6);
+		expect(correction[1]).toBeCloseTo(0.9, 6);
+		// 0.5 of the overlap per 1/120 s, capped at one full pass for this 25 ms batch.
+		expect(correction[2]).toBe(1);
+		expect(correction[3]).toBeCloseTo(plan.microDt / 0.05, 6);
+		expect(new Float32Array(simulationParameters, 160, 1)[0]).toBeCloseTo(0.025, 6);
+		await expect(
+			createExperimentalMpmMlsAtomicGpuSolver(CANVAS, [PARTICLE], CONFIG, cflBounds, {
+				liquidSeparationDistance: 2
+			})
+		).rejects.toThrow('liquidSeparationDistance');
+		solver.dispose();
+
+		const shader = MLS_MPM_COMPUTE_WGSL;
+		const fill = shader.slice(shader.indexOf('fn liquidFillCorrection('));
+		// Quadrature noise must stay inside the dead band; disabled corrections return exactly 1.
+		expect(fill.indexOf('LIQUID_FILL_DEAD_BAND')).toBeGreaterThan(0);
+		expect(fill.indexOf('if (!(rate > 0.0)) {\n\t\treturn 1.0;')).toBeGreaterThan(0);
+		const separation = shader.slice(shader.indexOf('fn separateLiquidParticles('));
+		expect(separation.indexOf('atomicLoad(&stateError[0]) != 0u')).toBeLessThan(
+			separation.indexOf('particlesOut[particleIndex] = updated;')
+		);
 	});
 
 	it('uses one pass with ordered prepare and physics dispatches and correct ping-pong inputs', async () => {
@@ -585,10 +808,11 @@ describe('GPU MLS-MPM batch encoding', () => {
 
 		await expect(solver.measureMaximumParticleSpeed()).resolves.toEqual({
 			maximumSpeed: 0,
+			maximumWaveSpeed: 0,
 			sequence: 1
 		});
 
-		expect(gpu.encoder.copyBufferToBuffer).toHaveBeenCalledTimes(3);
+		expect(gpu.encoder.copyBufferToBuffer).toHaveBeenCalledTimes(4);
 		expect(gpu.encoder.copyBufferToBuffer).toHaveBeenNthCalledWith(
 			1,
 			expect.objectContaining({ label: 'MLS-MPM CFL maximum-speed scalar' }),
@@ -613,6 +837,14 @@ describe('GPU MLS-MPM batch encoding', () => {
 			8,
 			32
 		);
+		expect(gpu.encoder.copyBufferToBuffer).toHaveBeenNthCalledWith(
+			4,
+			expect.objectContaining({ label: 'MLS-MPM CFL maximum-speed scalar' }),
+			4,
+			expect.objectContaining({ label: 'MLS-MPM compact CFL speed/status readback' }),
+			40,
+			4
+		);
 		expect(
 			gpu.encoder.copyBufferToBuffer.mock.calls.some(([source]) =>
 				String(source.label).includes('particle state')
@@ -635,7 +867,7 @@ describe('GPU MLS-MPM batch encoding', () => {
 		});
 		solver.stepCflBatch(1, 0.001, plan, velocityBound, 1, { x: 0, y: 0 });
 
-		const status = new ArrayBuffer(4 + 4 + 32);
+		const status = new ArrayBuffer(4 + 4 + 32 + 4);
 		const view = new DataView(status);
 		view.setFloat32(0, 50, true);
 		view.setUint32(4, 0, true);
@@ -668,7 +900,7 @@ describe('GPU MLS-MPM batch encoding', () => {
 		});
 		let readbackCount = 0;
 		gpu.setMappedBytes(() => {
-			const snapshot = new ArrayBuffer(4 + 4 + 32);
+			const snapshot = new ArrayBuffer(4 + 4 + 32 + 4);
 			const view = new DataView(snapshot);
 			view.setFloat32(0, 50, true);
 			const currentReadback = readbackCount++;
@@ -704,6 +936,16 @@ describe('GPU MLS-MPM batch encoding', () => {
 			attemptedMicroStepCount: 7,
 			retryCount: 1
 		});
+		expect(measurement.rejectedAttempts).toMatchObject([
+			{
+				flags: 16_384,
+				completedMicrosteps: 1,
+				measuredMaximumSpeed: 50,
+				cflDetails: { particleSpeed: 50, velocityLimit: 40 }
+			}
+		]);
+		// A batch with a rejection keeps the recovery bound instead of relaxing it.
+		expect(solver.cflBounds?.waveSpeedBound).toBeCloseTo(bounds.waveSpeedBound * 1.25, 5);
 		expect(gpu.dispatches.filter(({ pipeline }) => pipeline.includes('commitParticles'))).toHaveLength(
 			7
 		);
@@ -718,6 +960,49 @@ describe('GPU MLS-MPM batch encoding', () => {
 		solver.dispose();
 	});
 
+	it('tracks the measured wave speed with headroom after clean CFL batches', async () => {
+		const gpu = setupDevice();
+		const bounds = { waveSpeedBound: 25, velocityBound: 1 };
+		const solver = await createMpmMlsGpuSolver(CANVAS, [PARTICLE], CONFIG, bounds);
+		let measuredWaveSpeed = 30;
+		gpu.setMappedBytes(() => {
+			const snapshot = new ArrayBuffer(4 + 4 + 32 + 4);
+			const view = new DataView(snapshot);
+			view.setFloat32(0, 0.5, true);
+			view.setFloat32(40, measuredWaveSpeed, true);
+			return snapshot;
+		});
+		const stepOnce = () => {
+			const plan = calculateMpmCflMicrosteps({
+				macroDt: 0.001,
+				cellSize: CONFIG.grid.cellSize,
+				waveSpeedBound: solver.cflBounds!.waveSpeedBound,
+				velocityBound: 1,
+				maxMicrosteps: 64
+			});
+			return solver.stepCflBatchAdaptive(1, 0.001, plan, 1, 64, { x: 0, y: 0 });
+		};
+
+		await expect(stepOnce()).resolves.toMatchObject({ maximumWaveSpeed: 30, retryCount: 0 });
+		expect(solver.cflBounds?.waveSpeedBound).toBeCloseTo(33, 5);
+
+		measuredWaveSpeed = 10;
+		await expect(stepOnce()).resolves.toMatchObject({ maximumWaveSpeed: 10 });
+		// Relaxation never drops below the bound certified when the solver was created.
+		expect(solver.cflBounds?.waveSpeedBound).toBe(25);
+		solver.dispose();
+	});
+
+	it('enforces the summed CFL speed rather than separate speed and wave limits', () => {
+		const start = MLS_MPM_COMPUTE_WGSL.indexOf('fn validateCflParticle(');
+		const end = MLS_MPM_COMPUTE_WGSL.indexOf('fn validateCflParticles(', start);
+		const guard = MLS_MPM_COMPUTE_WGSL.slice(start, end);
+		expect(guard).toContain('speed + waveSpeed > params.cflBounds.x + params.cflBounds.y');
+		expect(guard).not.toContain('speed > params.cflBounds.y');
+		expect(guard).not.toMatch(/\|\|\s*waveSpeed > params\.cflBounds\.x/);
+		expect(MLS_MPM_COMPUTE_WGSL).toContain('cflMaximumSpeed[1] = cflWaveSpeedReduction[0];');
+	});
+
 	it('continues CFL recovery beyond four retries while microstep budget remains', async () => {
 		const gpu = setupDevice();
 		const bounds = { waveSpeedBound: 25, velocityBound: 1 };
@@ -730,7 +1015,7 @@ describe('GPU MLS-MPM batch encoding', () => {
 		});
 		let readbackCount = 0;
 		gpu.setMappedBytes(() => {
-			const snapshot = new ArrayBuffer(4 + 4 + 32);
+			const snapshot = new ArrayBuffer(4 + 4 + 32 + 4);
 			const view = new DataView(snapshot);
 			view.setFloat32(0, 50, true);
 			if (readbackCount++ < 5) {
@@ -770,7 +1055,7 @@ describe('GPU MLS-MPM batch encoding', () => {
 		});
 		let readbackCount = 0;
 		gpu.setMappedBytes(() => {
-			const snapshot = new ArrayBuffer(4 + 4 + 32);
+			const snapshot = new ArrayBuffer(4 + 4 + 32 + 4);
 			const view = new DataView(snapshot);
 			const currentReadback = readbackCount++;
 			if (currentReadback === 0) {
@@ -807,6 +1092,9 @@ describe('GPU MLS-MPM batch encoding', () => {
 			simulatedDuration: 0.001,
 			remainingDuration: 0.002
 		});
+		expect(partial.rejectedAttempts).toMatchObject([
+			{ flags: 16_384, attemptedMicrosteps: 3, completedMicrosteps: 1 }
+		]);
 
 		const continuationVelocityBound = partial.recommendedVelocityBound;
 		const continuationPlan = calculateMpmCflMicrosteps({
@@ -1145,7 +1433,7 @@ describe('GPU MLS-MPM batch encoding', () => {
 		const applyEnd = MLS_MPM_COMPUTE_WGSL.indexOf('\n@compute', applyStart);
 		const applyShader = MLS_MPM_COMPUTE_WGSL.slice(applyStart, applyEnd);
 		const ownBodyValidation = applyShader.indexOf(
-			'particlesOut[bodyStart].bondedTriangleVertex != 1u'
+			'bondedTriangleVertexMarker(particlesOut[bodyStart]) != 1u'
 		);
 		const zeroDegreeFastPath = applyShader.indexOf(
 			'if (bodyContactCount == 0u) {'
@@ -1302,6 +1590,57 @@ describe('GPU MLS-MPM batch encoding', () => {
 			expect(() => solver.render('unsupported' as 'surface')).toThrow(/render mode/);
 			solver.dispose();
 		});
+
+		it('splats liquid particles into a canvas-sized density target before compositing', async () => {
+			const gpu = setupDevice();
+			const solver = await createMpmMlsGpuSolver(
+				CANVAS,
+				[WATER_PARTICLE, OIL_PARTICLE],
+				CONFIG
+			);
+			solver.stepBatch(1, 0.001, { x: 0, y: 0 });
+			gpu.dispatches.length = 0;
+			solver.render('fluid');
+
+			expect(gpu.dispatches).toEqual([]);
+			expect(gpu.encoder.beginRenderPass).toHaveBeenCalledTimes(2);
+			const splatDescriptor = gpu.encoder.beginRenderPass.mock.calls[0]?.[0];
+			expect(splatDescriptor && [...splatDescriptor.colorAttachments][0]).toMatchObject({
+				view: { texture: 'MLS-MPM fluid density target' },
+				clearValue: { r: 0, g: 0, b: 0, a: 0 }
+			});
+			expect(gpu.renderPass.setPipeline.mock.calls.map(([pipeline]) => pipeline.label)).toEqual([
+				'MLS-MPM fluid density splat pipeline',
+				'MLS-MPM fluid surface composite pipeline',
+				'MLS-MPM particle render pipeline'
+			]);
+			expect(gpu.renderPass.draw.mock.calls).toEqual([[6, 8], [3, 1], [6, 2]]);
+			const splatGroup = gpu.renderPass.setBindGroup.mock.calls[0][1];
+			expect(
+				splatGroup.entries.find((entry: GPUBindGroupEntry) => entry.binding === 0)
+					?.resource.buffer.label
+			).toBe('MLS-MPM particle state B');
+			expect(gpu.textures).toHaveLength(1);
+			expect(gpu.textures[0]).toMatchObject({ width: 64, height: 32 });
+			const renderParameters = gpu.queue.writeBuffer.mock.calls.findLast(
+				([buffer]) => buffer.label === 'MLS-MPM render parameters'
+			)?.[2] as Float32Array;
+			// Liquid markers stay hidden; the splat kernel spans two reference spacings.
+			expect(renderParameters[3]).toBe(1);
+			expect(renderParameters[5]).toBeCloseTo(
+				2 * Math.sqrt(MPM_PARTICLE_MARKER_REFERENCE_AREA),
+				5
+			);
+
+			solver.render('fluid');
+			expect(gpu.textures).toHaveLength(1);
+			gpu.canvasSize.width = 128;
+			solver.render('fluid');
+			expect(gpu.textures).toHaveLength(2);
+			expect(gpu.textures[0].destroy).toHaveBeenCalledOnce();
+			solver.dispose();
+			expect(gpu.textures[1].destroy).toHaveBeenCalledOnce();
+		});
 	});
 
 	it('skips zero-workgroup particle dispatches while updating the empty grid', async () => {
@@ -1388,13 +1727,14 @@ describe('GPU MLS-MPM batch encoding', () => {
 		});
 		expect(appended.velocityBound).toBeCloseTo(5, 4);
 		const stateWrites = gpu.queue.writeBuffer.mock.calls.filter(([buffer, offset]) =>
-			String(buffer.label).includes('particle state') && offset === 2 * 80
+			String(buffer.label).includes('particle state') &&
+			offset === 2 * PARTICLE_STRIDE_BYTES
 		);
 		expect(stateWrites).toHaveLength(2);
 		for (const [buffer, offset, data] of stateWrites) {
-			expect(offset).toBe(2 * 80);
+			expect(offset).toBe(2 * PARTICLE_STRIDE_BYTES);
 			expect(offset + data.byteLength).toBeLessThanOrEqual(buffer.size);
-			expect(data.byteLength).toBe(2 * 80);
+			expect(data.byteLength).toBe(2 * PARTICLE_STRIDE_BYTES);
 		}
 
 		const writesBeforeFullCapacityAttempt = gpu.queue.writeBuffer.mock.calls.length;
@@ -1409,6 +1749,153 @@ describe('GPU MLS-MPM batch encoding', () => {
 			capacity: 4
 		});
 		expect(gpu.queue.writeBuffer.mock.calls).toHaveLength(writesBeforeFullCapacityAttempt);
+		solver.dispose();
+	});
+
+	it('grows the shared material table when an appended particle adds a new material', async () => {
+		const gpu = setupDevice();
+		const solver = await createMpmMlsGpuSolver(CANVAS, [PARTICLE], CONFIG);
+		const materialBuffersBefore = gpu.buffers.filter(({ label }) =>
+			label.includes('shared material parameters')
+		);
+		expect(materialBuffersBefore.map(({ size }) => size)).toEqual([16]);
+
+		const appended = solver.appendParticles([
+			{
+				...PARTICLE,
+				position: { x: 9, y: 4 },
+				material: {
+					lambda: 30,
+					mu: 12,
+					model: 'neo-hookean'
+				}
+			}
+		]);
+		expect(appended).toMatchObject({ accepted: 1, activeParticleCount: 2 });
+
+		const materialBuffersAfter = gpu.buffers.filter(({ label }) =>
+			label.includes('shared material parameters') ||
+			label.includes('expanded shared material parameters')
+		);
+		expect(materialBuffersAfter.map(({ size }) => size)).toEqual([16, 32]);
+		const originalBuffer = materialBuffersAfter[0];
+		const expandedBuffer = materialBuffersAfter[1];
+		expect(originalBuffer.destroy).not.toHaveBeenCalled();
+		const tableWrite = gpu.queue.writeBuffer.mock.calls.find(
+			([buffer]) => buffer === expandedBuffer
+		);
+		expect(tableWrite?.[1]).toBe(0);
+		expect(Array.from(tableWrite?.[2] as Float32Array)).toEqual([
+			20, 10, 0, 0,
+			30, 12, 0, 0
+		]);
+		expect(
+			gpu.device.createBindGroup.mock.calls.some(([descriptor]) =>
+				descriptor.entries.some(
+					(entry: GPUBindGroupEntry) =>
+						entry.binding === 30 &&
+						'buffer' in entry.resource &&
+						entry.resource.buffer.label === expandedBuffer.label
+				)
+			)
+		).toBe(true);
+		gpu.pass.setBindGroup.mockClear();
+		solver.step(0.001, { x: 0, y: 0 });
+		expect(
+			gpu.pass.setBindGroup.mock.calls.some(([, group]) =>
+				group.entries.some(
+					(entry: GPUBindGroupEntry) =>
+						entry.binding === 30 &&
+						'buffer' in entry.resource &&
+						entry.resource.buffer.label === expandedBuffer.label
+				)
+			)
+		).toBe(true);
+
+		const tableWritesBeforeRepeat = gpu.queue.writeBuffer.mock.calls.filter(
+			([buffer]) => String(buffer.label).includes('material parameters')
+		).length;
+		const repeatedMaterial = solver.appendParticles([
+			{
+				...PARTICLE,
+				position: { x: 10, y: 4 },
+				material: {
+					lambda: 30,
+					mu: 12,
+					model: 'neo-hookean'
+				}
+			}
+		]);
+		expect(repeatedMaterial.accepted).toBe(1);
+		expect(
+			gpu.queue.writeBuffer.mock.calls.filter(([buffer]) =>
+				String(buffer.label).includes('material parameters')
+			)
+		).toHaveLength(tableWritesBeforeRepeat);
+
+		solver.dispose();
+		expect(originalBuffer.destroy).toHaveBeenCalledOnce();
+		expect(expandedBuffer.destroy).toHaveBeenCalledOnce();
+	});
+
+	it('reconstructs shared material and default particle volume from packed readback state', async () => {
+		const gpu = setupDevice();
+		const solver = await createMpmMlsGpuSolver(
+			CANVAS,
+			[{ ...PARTICLE, damage: 0.25 }, WATER_PARTICLE],
+			CONFIG
+		);
+		const particleStateBytes = 2 * PARTICLE_STRIDE_BYTES;
+		const objectIdOffset = particleStateBytes;
+		const statusOffset = objectIdOffset + 2 * OBJECT_ID_STRIDE_BYTES;
+		const readbackBytes =
+			CONFIG.capacity * PARTICLE_STRIDE_BYTES +
+			CONFIG.capacity * OBJECT_ID_STRIDE_BYTES +
+			NUMERICAL_STATUS_BYTES;
+		const snapshot = new ArrayBuffer(readbackBytes);
+		const values = new Float32Array(snapshot, 0, 2 * PARTICLE_FLOATS);
+		const words = new Uint32Array(snapshot, 0, 2 * PARTICLE_FLOATS);
+		for (const offset of [0, PARTICLE_FLOATS]) {
+			values[offset] = offset === 0 ? 8 : 9;
+			values[offset + 1] = 4;
+			values[offset + 8] = 1;
+			values[offset + 11] = 1;
+			values[offset + 12] = 1;
+		}
+		words[PARTICLE_MATERIAL_TAG_WORD] = packMpmMlsGpuParticleTag(0, 0, 0);
+		words[PARTICLE_FLOATS + PARTICLE_MATERIAL_TAG_WORD] =
+			packMpmMlsGpuParticleTag(2, 1, 0);
+		values[PARTICLE_FLOATS + PARTICLE_VOLUME_WORD] = 25;
+		values[PARTICLE_DAMAGE_WORD] = 0.25;
+		new Uint32Array(snapshot, objectIdOffset, 2).set([0, 0]);
+		new Uint32Array(snapshot, statusOffset, NUMERICAL_STATUS_BYTES / 4).set([
+			0,
+			0xffff_ffff,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0
+		]);
+		gpu.setMappedBytes(snapshot);
+
+		const particles = await solver.readParticles();
+		expect(particles).toHaveLength(2);
+		expect(particles[0]).toMatchObject({
+			volume: Math.fround(CONFIG.particleVolume),
+			damage: 0.25,
+			material: { model: 'neo-hookean', lambda: 20, mu: 10 }
+		});
+		expect(particles[1]).toMatchObject({
+			volume: 25,
+			material: {
+				model: 'water',
+				lambda: 8,
+				mu: 0,
+				density: Math.fround(0.02)
+			}
+		});
 		solver.dispose();
 	});
 
@@ -1444,7 +1931,8 @@ describe('GPU MLS-MPM batch encoding', () => {
 		});
 		const appendedStateWrites = gpu.queue.writeBuffer.mock.calls.filter(
 			([buffer, offset]) =>
-				String(buffer.label).includes('particle state') && offset === 3 * 80
+				String(buffer.label).includes('particle state') &&
+				offset === 3 * PARTICLE_STRIDE_BYTES
 		);
 		expect(appendedStateWrites).toHaveLength(2);
 		solver.dispose();

@@ -95,13 +95,12 @@ powder-play は「書き込みを gather に変える」ことで、この衝突
 弾性・バネは `b2ParticlePair`/`b2ParticleTriad` の別配列で保持する。
 材料ごとの連続体構成則ではなく、フラグと solver の組み合わせで振る舞いを変える。
 
-**確認済み（powder-play）**: 粒子は 80 byte の AoS（Array of Structures）で、
-`position`、`velocity`、`c`、`f`、`plasticVolume`、`materialModel`、
-`lambda`、`mu`、`density`、`volume`、`frictionCoefficient`、
-`bondedTriangleVertex` を 1 レコードに詰める。Neo-Hookean 粒子の damage は
-`frictionCoefficient` の slot を再利用し、powder の摩擦係数と材料 model によって
-意味を分けるため、stride は増やさない。構造体サイズは `layout.ts` の
-`PARTICLE_STRIDE_BYTES`（80 byte）と一致する。格子節点は 80 byte で、
+**確認済み（powder-play）**: 粒子は 64 byte の AoS（Array of Structures）で、
+`position`、`velocity`、`c`、`f`、`plasticVolume`、packed material/model/triangle tag、
+optional volume override、particle-specific `damage` を保持する。`lambda`、`mu`、
+液体密度、powder friction、液体 EOS exponent は float32-canonicalized material table
+に共有格納し、tag の material index で参照する。構造体サイズは `layout.ts` の
+`PARTICLE_STRIDE_BYTES`（64 byte）と一致する。格子節点は 80 byte で、
 水・油ごとの質量、運動量、速度、体積を持つ。WGSL の alignment（`vec2` は 8 byte、
 `vec4` は 16 byte）から算出した値とも一致する。
 
@@ -386,8 +385,8 @@ transfer ledger で照合する。enthalpy は specific enthalpy×mass で積算
 含む `h(T, phaseFraction)` の単調な関係を明示する。温度による体積変化は density/volume law
 から導き、mass を変更して体積変化を偽装しない。GPU の parallel flux は同じ face/node
 で equal-and-opposite に計算し、mass/energy diagnostics は GPU reduction と小さな readback
-を使う。今の 80-byte particle slot の `frictionCoefficient` や `damage` slot に thermal state
-を上書きしてはならない。
+を使う。64-byte particle record の packed tag、particle-specific damage、
+plastic history、共有 material table を thermal state で上書きしてはならない。
 
 ### Stage 5 の solver choices（未決定）
 

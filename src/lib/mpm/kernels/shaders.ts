@@ -2,6 +2,7 @@ import {
 	MPM_LIQUID_CONTACT_APPROACH_SPEED_MULTIPLIER,
 	MPM_LIQUID_CONTACT_RELAXATION_SECONDS,
 	MPM_LIQUID_CONTACT_SEPARATION_FRACTION,
+	MPM_PARTICLE_MARKER_REFERENCE_AREA,
 	MPM_LIQUID_STABLE_ORDER_EPSILON,
 	MPM_TRIANGLE_FLUID_TANGENTIAL_DRAG_RATE
 } from '../materials.js';
@@ -13,13 +14,9 @@ struct Particle {
 	c: vec4<f32>,
 	f: vec4<f32>,
 	plasticVolume: f32,
-	materialModel: u32,
-	lambda: f32,
-	mu: f32,
-	density: f32,
+	materialTag: u32,
 	volume: f32,
-	frictionCoefficient: f32,
-	bondedTriangleVertex: u32,
+	damage: f32,
 }
 
 struct GridNode {
@@ -92,6 +89,8 @@ struct SimulationParams {
 	cflBounds: vec4<f32>,
 	fracture: vec4<u32>,
 	wall: vec4<f32>,
+	liquidCorrection: vec4<f32>,
+	liquidSeparation: vec4<f32>,
 }
 
 struct InteractionParams {
@@ -114,7 +113,6 @@ struct OutletParams {
 	bounds: vec4<f32>,
 }
 
-const WALL_CUSHION_CELLS: f32 = 8.0;
 
 @group(0) @binding(0) var<uniform> params: SimulationParams;
 @group(0) @binding(1) var<storage, read> particlesIn: array<Particle>;
@@ -146,8 +144,11 @@ const WALL_CUSHION_CELLS: f32 = 8.0;
 @group(0) @binding(27) var<storage, read_write> trianglePairContactCandidates: array<atomic<u32>>;
 @group(0) @binding(28) var<storage, read_write> triangleFieldCandidates: array<u32>;
 @group(0) @binding(29) var<storage, read_write> atomicGrid: array<atomic<i32>>;
+@group(0) @binding(30) var<storage, read> materialParameters: array<vec4<f32>>;
+@group(0) @binding(31) var<storage, read_write> atomicGridNext: array<atomic<i32>>;
 
 var<workgroup> cflSpeedReduction: array<f32, 64>;
+var<workgroup> cflWaveSpeedReduction: array<f32, 64>;
 var<workgroup> triangleFieldBodyCache: array<TriangleFieldBody, 64>;
 var<workgroup> triangleContactImpulseBody: TriangleContactImpulseBody;
 var<workgroup> triangleContactImpulseFirst: array<vec2<f32>, 64>;
@@ -192,7 +193,26 @@ const MODEL_SNOW: u32 = 1u;
 const MODEL_WATER: u32 = 2u;
 const MODEL_OIL: u32 = 3u;
 const MODEL_POWDER: u32 = 4u;
-const MODEL_REMOVED: u32 = 0xffffffffu;
+const MODEL_REMOVED: u32 = 7u;
+const PARTICLE_MODEL_MASK: u32 = 7u;
+const PARTICLE_BONDED_VERTEX_SHIFT: u32 = 3u;
+const PARTICLE_MATERIAL_ID_SHIFT: u32 = 5u;
+
+fn particleMaterialModel(particle: Particle) -> u32 {
+	return particle.materialTag & PARTICLE_MODEL_MASK;
+}
+
+fn particleMaterialParameters(particle: Particle) -> vec4<f32> {
+	return materialParameters[particle.materialTag >> PARTICLE_MATERIAL_ID_SHIFT];
+}
+
+fn bondedTriangleVertexMarker(particle: Particle) -> u32 {
+	return (particle.materialTag >> PARTICLE_BONDED_VERTEX_SHIFT) & 3u;
+}
+
+fn particleReferenceVolume(particle: Particle) -> f32 {
+	return select(params.physical.z, particle.volume, particle.volume > 0.0);
+}
 const SNOW_COMPRESSION_YIELD: f32 = 0.025;
 const SNOW_STRETCH_YIELD: f32 = 0.0075;
 const SNOW_HARDENING: f32 = 10.0;
@@ -201,6 +221,12 @@ const SNOW_MAX_PLASTIC_VOLUME: f32 = 20.0;
 const SNOW_MAX_HARDENING_EXPONENT: f32 = 20.0;
 const MIN_LIQUID_DETERMINANT: f32 = 0.5;
 const MAX_LIQUID_DETERMINANT: f32 = 2.0;
+const LIQUID_FILL_INTERIOR_THRESHOLD: f32 = 0.6;
+const LIQUID_FILL_DEAD_BAND: f32 = 0.03;
+const LIQUID_FILL_MAX_STEP_RATIO: f32 = 1.05;
+const LIQUID_SEPARATION_MAX_STEP: f32 = 0.25;
+const LIQUID_SEPARATION_INTERIOR_FILL: f32 = 0.9;
+const LIQUID_SPRAY_FILL: f32 = 0.4;
 const MIN_POWDER_DETERMINANT: f32 = 0.5;
 const MIN_NEO_HOOKEAN_STRETCH: f32 = 0.05;
 const MAX_NEO_HOOKEAN_STRETCH: f32 = 20.0;
@@ -266,51 +292,53 @@ fn determinant2x2(matrix: vec4<f32>) -> f32 {
 }
 
 fn particleWaveSpeedBound(particle: Particle) -> f32 {
+	let model = particleMaterialModel(particle);
+	let material = particleMaterialParameters(particle);
 	if (
-		particle.materialModel == MODEL_WATER ||
-		particle.materialModel == MODEL_OIL
+		model == MODEL_WATER ||
+		model == MODEL_OIL
 	) {
 		if (
-			!finiteFloat(particle.lambda) ||
-			!finiteFloat(particle.density) ||
-			particle.lambda <= 0.0 ||
-			particle.density <= 0.0
+			!finiteFloat(material.x) ||
+			!finiteFloat(material.z) ||
+			material.x <= 0.0 ||
+			material.z <= 0.0
 		) {
 			return 3.402823466e38;
 		}
-		var waveSpeedSquared = particle.lambda / particle.density;
-		if (particle.frictionCoefficient > 0.0) {
+		var waveSpeedSquared = material.x / material.z;
+		if (material.w > 0.0) {
 			let determinant = determinant2x2(particle.f);
 			if (
-				!finiteFloat(particle.frictionCoefficient) ||
-				particle.frictionCoefficient <= 0.0 ||
+				!finiteFloat(material.w) ||
+				material.w <= 0.0 ||
 				!finiteFloat(determinant) ||
 				determinant <= 0.0
 			) {
 				return 3.402823466e38;
 			}
 			waveSpeedSquared =
-				particle.frictionCoefficient *
+				material.w *
 				waveSpeedSquared *
-				pow(1.0 / determinant, particle.frictionCoefficient - 1.0);
+				pow(1.0 / determinant, material.w - 1.0);
 		}
 		if (!finiteFloat(waveSpeedSquared) || waveSpeedSquared < 0.0) {
 			return 3.402823466e38;
 		}
 		return sqrt(waveSpeedSquared);
 	}
-	if (particle.materialModel != MODEL_NEO_HOOKEAN) {
+	if (model != MODEL_NEO_HOOKEAN) {
 		return 3.402823466e38;
 	}
-	if (!finiteFloat(particle.frictionCoefficient)) {
+	if (!finiteFloat(particle.damage)) {
 		return 3.402823466e38;
 	}
-	let remainingStrength = 1.0 - clamp(particle.frictionCoefficient, 0.0, 1.0);
+	let remainingStrength = 1.0 - clamp(particle.damage, 0.0, 1.0);
 	if (remainingStrength <= 0.0) {
 		return 0.0;
 	}
-	let lambda = particle.lambda * remainingStrength;
-	let mu = particle.mu * remainingStrength;
+	let lambda = material.x * remainingStrength;
+	let mu = material.y * remainingStrength;
 
 	let determinant = determinant2x2(particle.f);
 	let deformationTrace =
@@ -337,7 +365,7 @@ fn particleWaveSpeedBound(particle: Particle) -> f32 {
 	let volumetricTangent = abs(
 		lambda + mu - lambda * log(determinant),
 	);
-	let referenceDensity = params.physical.y / particle.volume;
+	let referenceDensity = params.physical.y / particleReferenceVolume(particle);
 	let waveSpeedSquared =
 		(mu * maximumStretchSquared + volumetricTangent) /
 		referenceDensity;
@@ -469,6 +497,53 @@ fn projectGranularDeformation(
 		meanLogStretch - projectedDeviatoricLogStretch,
 	));
 	return reconstructDeformation(decomposition, projectedSigma);
+}
+
+// Experimental: relax liquid J toward the grid-measured occupancy (J / fill).
+// Free-surface and wall particles (a nearly empty stencil node) are only corrected when crowded.
+fn liquidFillCorrection(phaseVolume: f32, minimumNodePhaseVolume: f32) -> f32 {
+	let rate = params.liquidCorrection.x;
+	if (!(rate > 0.0)) {
+		return 1.0;
+	}
+	let cellArea = params.physical.x * params.physical.x;
+	let fill = phaseVolume / cellArea;
+	let interior = minimumNodePhaseVolume >= LIQUID_FILL_INTERIOR_THRESHOLD * cellArea;
+	if (!finiteFloat(fill) || fill <= 0.0) {
+		return 1.0;
+	}
+	// Quadrature noise stays inside the dead band; only the excess beyond it is corrected.
+	var excess = 1.0;
+	if (fill > 1.0 + LIQUID_FILL_DEAD_BAND) {
+		excess = fill / (1.0 + LIQUID_FILL_DEAD_BAND);
+	} else if (interior && fill < 1.0 - LIQUID_FILL_DEAD_BAND) {
+		excess = fill / (1.0 - LIQUID_FILL_DEAD_BAND);
+	} else {
+		return 1.0;
+	}
+	return clamp(
+		pow(excess, -rate),
+		1.0 / LIQUID_FILL_MAX_STEP_RATIO,
+		LIQUID_FILL_MAX_STEP_RATIO,
+	);
+}
+
+// Experimental: relax liquid J toward the grid-averaged J (rest density / local density).
+// Sub-cell J differences exert no grid force, so without this they never decay.
+fn liquidJSmoothing(restDensity: f32, phaseMass: f32, phaseVolume: f32, determinant: f32) -> f32 {
+	let rate = params.liquidCorrection.w;
+	if (!(rate > 0.0)) {
+		return 1.0;
+	}
+	let gridDeterminant = restDensity * phaseVolume / phaseMass;
+	if (!finiteFloat(gridDeterminant) || gridDeterminant <= 0.0 || !(determinant > 0.0)) {
+		return 1.0;
+	}
+	return clamp(
+		pow(gridDeterminant / determinant, rate),
+		1.0 / LIQUID_FILL_MAX_STEP_RATIO,
+		LIQUID_FILL_MAX_STEP_RATIO,
+	);
 }
 
 fn projectLiquidDeformation(matrix: vec4<f32>) -> vec4<f32> {
@@ -651,6 +726,7 @@ fn clearGridAtomic(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	clearGridNode(nodeIndex);
 	for (var field = 0u; field < ATOMIC_GRID_WORDS; field = field + 1u) {
 		atomicStore(&atomicGrid[nodeIndex * ATOMIC_GRID_WORDS + field], 0);
+		atomicStore(&atomicGridNext[nodeIndex * ATOMIC_GRID_WORDS + field], 0);
 	}
 }
 
@@ -663,7 +739,7 @@ fn insertParticleBucket(particleIndex: u32) {
 	}
 
 	let particle = particlesIn[particleIndex];
-	if (particle.materialModel == MODEL_REMOVED) {
+	if (particleMaterialModel(particle) == MODEL_REMOVED) {
 		return;
 	}
 	let gridPosition = particle.position / params.physical.x;
@@ -746,9 +822,10 @@ fn gatherSurfaceOccupancy(@builtin(global_invocation_id) invocation: vec3<u32>) 
 		let ox = supportIndex % 3u;
 		let oy = supportIndex / 3u;
 		let particle = particlesIn[particleIndex];
+		let model = particleMaterialModel(particle);
 		if (
-			particle.materialModel == MODEL_WATER ||
-			particle.materialModel == MODEL_OIL
+			model == MODEL_WATER ||
+			model == MODEL_OIL
 		) {
 			let gridPosition = particle.position / params.physical.x;
 			if (!finiteVec2(gridPosition)) {
@@ -767,15 +844,16 @@ fn gatherSurfaceOccupancy(@builtin(global_invocation_id) invocation: vec3<u32>) 
 			}
 
 			let determinant = determinant2x2(particle.f);
-			let currentArea = particle.volume * determinant;
+			let referenceVolume = particleReferenceVolume(particle);
+			let currentArea = referenceVolume * determinant;
 			let displayArea = currentArea * 2.0;
 			let normalizedArea = displayArea * weight /
 				(params.physical.x * params.physical.x);
 			if (
 				!finiteFloat(determinant) ||
 				determinant <= 0.0 ||
-				!finiteFloat(particle.volume) ||
-				particle.volume <= 0.0 ||
+				!finiteFloat(referenceVolume) ||
+				referenceVolume <= 0.0 ||
 				!finiteFloat(currentArea) ||
 				currentArea <= 0.0 ||
 				!finiteFloat(weight) ||
@@ -787,7 +865,7 @@ fn gatherSurfaceOccupancy(@builtin(global_invocation_id) invocation: vec3<u32>) 
 				return;
 			}
 
-			if (particle.materialModel == MODEL_WATER) {
+			if (model == MODEL_WATER) {
 				waterArea = waterArea + normalizedArea;
 			} else {
 				oilArea = oilArea + normalizedArea;
@@ -812,28 +890,34 @@ fn prepareParticle(particleIndex: u32) {
 	if (atomicLoad(&stateError[0]) != 0u) {
 		return;
 	}
-	let particle = particlesIn[particleIndex];
-	if (particle.materialModel == MODEL_REMOVED) {
+	prepareParticleState(particlesIn[particleIndex], particleIndex);
+}
+
+fn prepareParticleState(particle: Particle, particleIndex: u32) {
+	let model = particleMaterialModel(particle);
+	if (model == MODEL_REMOVED) {
 		preparedAffines[particleIndex] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
 		return;
 	}
+	let material = particleMaterialParameters(particle);
+	let referenceVolume = particleReferenceVolume(particle);
 
 		let determinant = determinant2x2(particle.f);
 		if (
 			!finiteFloat(determinant) ||
 			determinant <= 0.0 ||
-			!finiteFloat(particle.volume) ||
-			particle.volume <= 0.0
+			!finiteFloat(referenceVolume) ||
+			referenceVolume <= 0.0
 		) {
 			atomicOr(&stateError[0], ERROR_DEFORMATION);
 			return;
 		}
 		var stressTimesFt = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-		if (particle.materialModel == MODEL_NEO_HOOKEAN) {
+		if (model == MODEL_NEO_HOOKEAN) {
 			if (
-				!finiteFloat(particle.frictionCoefficient) ||
-				particle.frictionCoefficient < 0.0 ||
-				particle.frictionCoefficient > 1.0
+				!finiteFloat(particle.damage) ||
+				particle.damage < 0.0 ||
+				particle.damage > 1.0
 			) {
 				atomicMin(&stateError[1], particleIndex);
 				atomicOr(&stateError[0], ERROR_P2G | ERROR_P2G_INVALID_MATERIAL);
@@ -842,9 +926,9 @@ fn prepareParticle(particleIndex: u32) {
 			let inverseTranspose =
 				vec4<f32>(particle.f.w, -particle.f.z, -particle.f.y, particle.f.x) /
 				determinant;
-			let pressure = particle.lambda * log(determinant);
+			let pressure = material.x * log(determinant);
 			let firstPiola =
-				particle.mu * (particle.f - inverseTranspose) +
+				material.y * (particle.f - inverseTranspose) +
 				pressure * inverseTranspose;
 			stressTimesFt = vec4<f32>(
 				firstPiola.x * particle.f.x + firstPiola.y * particle.f.y,
@@ -853,8 +937,8 @@ fn prepareParticle(particleIndex: u32) {
 				firstPiola.z * particle.f.z + firstPiola.w * particle.f.w,
 			);
 			stressTimesFt =
-				stressTimesFt * (1.0 - clamp(particle.frictionCoefficient, 0.0, 1.0));
-		} else if (particle.materialModel == MODEL_SNOW) {
+				stressTimesFt * (1.0 - clamp(particle.damage, 0.0, 1.0));
+		} else if (model == MODEL_SNOW) {
 			if (
 				!finiteFloat(particle.plasticVolume) ||
 				particle.plasticVolume < SNOW_MIN_PLASTIC_VOLUME ||
@@ -880,8 +964,8 @@ fn prepareParticle(particleIndex: u32) {
 				SNOW_MAX_HARDENING_EXPONENT,
 			);
 			let hardening = exp(hardeningExponent);
-			let mu = particle.mu * hardening;
-			let lambda = particle.lambda * hardening;
+			let mu = material.y * hardening;
+			let lambda = material.x * hardening;
 			let difference = particle.f - rotation;
 			let shear = 2.0 * mu;
 			let volumetric = lambda * determinant * (determinant - 1.0);
@@ -894,38 +978,37 @@ fn prepareParticle(particleIndex: u32) {
 					volumetric,
 			);
 		} else if (
-			particle.materialModel == MODEL_WATER ||
-			particle.materialModel == MODEL_OIL
+			model == MODEL_WATER ||
+			model == MODEL_OIL
 		) {
 			if (
-				!finiteFloat(particle.density) ||
-				particle.density <= 0.0 ||
-				!finiteFloat(particle.lambda) ||
-				particle.lambda <= 0.0 ||
-				!finiteFloat(particle.frictionCoefficient) ||
-				particle.frictionCoefficient < 0.0
+				!finiteFloat(material.z) ||
+				material.z <= 0.0 ||
+				!finiteFloat(material.x) ||
+				material.x <= 0.0 ||
+				!finiteFloat(material.w) ||
+				material.w < 0.0
 			) {
 				atomicMin(&stateError[1], particleIndex);
 				atomicOr(&stateError[0], ERROR_P2G | ERROR_P2G_INVALID_MATERIAL);
 				return;
 			}
-			if (particle.frictionCoefficient > 0.0) {
+			if (material.w > 0.0) {
 				let pressure =
-					particle.lambda *
-					(pow(1.0 / determinant, particle.frictionCoefficient) - 1.0);
+					material.x * (pow(1.0 / determinant, material.w) - 1.0);
 				let stress = -determinant * pressure;
 				stressTimesFt = vec4<f32>(stress, 0.0, 0.0, stress);
 			} else {
-				let pressure = particle.lambda * min(determinant - 1.0, 0.0);
+				let pressure = material.x * min(determinant - 1.0, 0.0);
 				stressTimesFt = vec4<f32>(pressure, 0.0, 0.0, pressure);
 			}
-		} else if (particle.materialModel == MODEL_POWDER) {
+		} else if (model == MODEL_POWDER) {
 			if (
-				!finiteFloat(particle.lambda) ||
-				!finiteFloat(particle.mu) ||
-				particle.mu <= 0.0 ||
-				!finiteFloat(particle.frictionCoefficient) ||
-				particle.frictionCoefficient < 0.0
+				!finiteFloat(material.x) ||
+				!finiteFloat(material.y) ||
+				material.y <= 0.0 ||
+				!finiteFloat(material.w) ||
+				material.w < 0.0
 			) {
 				atomicMin(&stateError[1], particleIndex);
 				atomicOr(&stateError[0], ERROR_P2G | ERROR_P2G_INVALID_MATERIAL);
@@ -933,9 +1016,9 @@ fn prepareParticle(particleIndex: u32) {
 			}
 			stressTimesFt = granularStressTimesFt(
 				particle.f,
-				particle.lambda,
-				particle.mu,
-				particle.frictionCoefficient,
+				material.x,
+				material.y,
+				material.w,
 			);
 		} else {
 			atomicMin(&stateError[1], particleIndex);
@@ -944,13 +1027,13 @@ fn prepareParticle(particleIndex: u32) {
 		}
 		var particleMass = params.physical.y;
 		if (
-			particle.materialModel == MODEL_WATER ||
-			particle.materialModel == MODEL_OIL
+			model == MODEL_WATER ||
+			model == MODEL_OIL
 		) {
-			particleMass = particle.density * particle.volume;
+			particleMass = material.z * referenceVolume;
 		}
 		let particleStressScale =
-			-params.physical.w * particle.volume * params.material.w;
+			-params.physical.w * referenceVolume * params.material.w;
 		let affine =
 			particleMass * particle.c +
 			particleStressScale * stressTimesFt;
@@ -991,10 +1074,16 @@ fn prepareAndScatterParticles(@builtin(global_invocation_id) invocation: vec3<u3
 	if (particleIndex >= params.counts.x || atomicLoad(&stateError[0]) != 0u) {
 		return;
 	}
-	let particle = particlesIn[particleIndex];
-	if (particle.materialModel == MODEL_REMOVED) {
+	scatterParticleState(particlesIn[particleIndex], particleIndex);
+}
+
+fn scatterParticleState(particle: Particle, particleIndex: u32) {
+	let model = particleMaterialModel(particle);
+	if (model == MODEL_REMOVED) {
 		return;
 	}
+	let material = particleMaterialParameters(particle);
+	let referenceVolume = particleReferenceVolume(particle);
 	let gridPosition = particle.position / params.physical.x;
 	if (!finiteVec2(gridPosition)) {
 		atomicOr(&stateError[0], ERROR_STENCIL);
@@ -1009,9 +1098,13 @@ fn prepareAndScatterParticles(@builtin(global_invocation_id) invocation: vec3<u3
 	let weightsX = quadraticWeights(fraction.x);
 	let weightsY = quadraticWeights(fraction.y);
 	let affine = preparedAffines[particleIndex];
-	let isLiquid = particle.materialModel == MODEL_WATER || particle.materialModel == MODEL_OIL;
-	let mass = select(params.physical.y, particle.density * particle.volume, isLiquid);
-	let volume = particle.volume * determinant2x2(particle.f);
+	let isLiquid = model == MODEL_WATER || model == MODEL_OIL;
+	let mass = select(
+		params.physical.y,
+		material.z * referenceVolume,
+		isLiquid,
+	);
+	let volume = referenceVolume * determinant2x2(particle.f);
 	for (var oy = 0u; oy < 3u; oy = oy + 1u) {
 		for (var ox = 0u; ox < 3u; ox = ox + 1u) {
 			let weight = weightsX[ox] * weightsY[oy];
@@ -1027,9 +1120,9 @@ fn prepareAndScatterParticles(@builtin(global_invocation_id) invocation: vec3<u3
 			}
 			let node = gridIndex(base + vec2<i32>(i32(ox), i32(oy)));
 			var field = node * ATOMIC_GRID_WORDS;
-			if (particle.materialModel == MODEL_WATER) {
+			if (model == MODEL_WATER) {
 				field = field + 3u;
-			} else if (particle.materialModel == MODEL_OIL) {
+			} else if (model == MODEL_OIL) {
 				field = field + 7u;
 			}
 			addFixedPoint(field, weight * mass / params.physical.y);
@@ -1131,12 +1224,15 @@ fn p2g(@builtin(global_invocation_id) invocation: vec3<u32>) {
 			atomicOr(&stateError[0], ERROR_STENCIL);
 			return;
 		}
+		let model = particleMaterialModel(particle);
+		let material = particleMaterialParameters(particle);
+		let referenceVolume = particleReferenceVolume(particle);
 		var particleMass = params.physical.y;
 		if (
-			particle.materialModel == MODEL_WATER ||
-			particle.materialModel == MODEL_OIL
+			model == MODEL_WATER ||
+			model == MODEL_OIL
 		) {
-			particleMass = particle.density * particle.volume;
+			particleMass = material.z * referenceVolume;
 		}
 		let affine = preparedAffines[particleIndex];
 		let dpos =
@@ -1163,16 +1259,16 @@ fn p2g(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
 		let weightedMass = weight * particleMass;
 		let weightedMomentum = weight * particleMomentum;
-		if (particle.materialModel == MODEL_WATER) {
+		if (model == MODEL_WATER) {
 			let determinant = determinant2x2(particle.f);
 			waterMass = waterMass + weightedMass;
 			waterMomentum = waterMomentum + weightedMomentum;
-			waterVolume = waterVolume + weight * particle.volume * determinant;
-		} else if (particle.materialModel == MODEL_OIL) {
+			waterVolume = waterVolume + weight * referenceVolume * determinant;
+		} else if (model == MODEL_OIL) {
 			let determinant = determinant2x2(particle.f);
 			oilMass = oilMass + weightedMass;
 			oilMomentum = oilMomentum + weightedMomentum;
-			oilVolume = oilVolume + weight * particle.volume * determinant;
+			oilVolume = oilVolume + weight * referenceVolume * determinant;
 		} else {
 			solidMass = solidMass + weightedMass;
 			solidMomentum = solidMomentum + weightedMomentum;
@@ -1436,7 +1532,7 @@ fn buildTriangleField(
 }
 
 fn applyWallCushion(velocity: f32, coordinate: i32, extent: i32) -> f32 {
-	let cushionCells = min(WALL_CUSHION_CELLS, f32(extent) / 4.0);
+	let cushionCells = min(params.wall.y, f32(extent) / 4.0);
 	let wallDistance = select(f32(extent - coordinate), f32(coordinate), velocity < 0.0);
 	return velocity * clamp(wallDistance / cushionCells, 0.0, 1.0);
 }
@@ -1451,7 +1547,7 @@ fn applyWallTangentialFriction(
 		return velocity;
 	}
 	let wallDistance = max(0.0, min(f32(coordinate), f32(extent - coordinate)));
-	let cushionCells = min(WALL_CUSHION_CELLS, f32(extent) / 4.0);
+	let cushionCells = min(params.wall.y, f32(extent) / 4.0);
 	let wallInfluence = 1.0 - clamp(wallDistance / cushionCells, 0.0, 1.0);
 	return velocity * (1.0 - friction * wallInfluence);
 }
@@ -1482,16 +1578,23 @@ fn integrateDeformation(
 	return result;
 }
 
-@compute @workgroup_size(64)
-fn updateGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
-	let index = invocation.x;
-	if (index >= params.counts.y) {
-		return;
-	}
-	if (atomicLoad(&stateError[0]) != 0u) {
-		return;
-	}
+struct GridUpdateInput {
+	valid: bool,
+	nodeCoordinate: vec2<i32>,
+	solidVelocity: vec2<f32>,
+	waterVelocity: vec2<f32>,
+	oilVelocity: vec2<f32>,
+	waterMass: f32,
+	waterVolume: f32,
+	oilMass: f32,
+	oilVolume: f32,
+	needsPhaseContact: bool,
+}
 
+// Reads this node only; callers supply neighbour phase-volume gradients when needed.
+fn beginGridUpdate(index: u32) -> GridUpdateInput {
+	var result: GridUpdateInput;
+	result.valid = false;
 	let nodeStorage = vec2<u32>(index % params.grid.z, index / params.grid.z);
 	let nodeCoordinate = vec2<i32>(i32(nodeStorage.x) - 1, i32(nodeStorage.y) - 1);
 	var solidMass = gridNodes[index].mass;
@@ -1518,13 +1621,18 @@ fn updateGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
 		oilVolume < 0.0
 	) {
 		atomicOr(&stateError[0], ERROR_GRID);
-		return;
+		return result;
 	}
 
-	var solidVelocity = finishGridVelocity(solidMass, solidMomentum, nodeCoordinate);
-	var waterVelocity = finishGridVelocity(waterMass, waterMomentum, nodeCoordinate);
-	var oilVelocity = finishGridVelocity(oilMass, oilMomentum, nodeCoordinate);
-	if (
+	result.solidVelocity = finishGridVelocity(solidMass, solidMomentum, nodeCoordinate);
+	result.waterVelocity = finishGridVelocity(waterMass, waterMomentum, nodeCoordinate);
+	result.oilVelocity = finishGridVelocity(oilMass, oilMomentum, nodeCoordinate);
+	result.nodeCoordinate = nodeCoordinate;
+	result.waterMass = waterMass;
+	result.waterVolume = waterVolume;
+	result.oilMass = oilMass;
+	result.oilVolume = oilVolume;
+	result.needsPhaseContact =
 		nodeCoordinate.x >= 0 &&
 		nodeCoordinate.y >= 0 &&
 		nodeCoordinate.x <= i32(params.grid.x) &&
@@ -1532,10 +1640,26 @@ fn updateGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
 		waterMass > 0.0 &&
 		oilMass > 0.0 &&
 		waterVolume > 0.0 &&
-		oilVolume > 0.0
-	) {
-		let waterGradient = phaseVolumeGradient(nodeCoordinate, 0u);
-		let oilGradient = phaseVolumeGradient(nodeCoordinate, 1u);
+		oilVolume > 0.0;
+	result.valid = true;
+	return result;
+}
+
+fn finishGridUpdate(
+	index: u32,
+	input: GridUpdateInput,
+	waterGradient: vec2<f32>,
+	oilGradient: vec2<f32>,
+) {
+	let nodeCoordinate = input.nodeCoordinate;
+	var solidVelocity = input.solidVelocity;
+	var waterVelocity = input.waterVelocity;
+	var oilVelocity = input.oilVelocity;
+	let waterMass = input.waterMass;
+	let waterVolume = input.waterVolume;
+	let oilMass = input.oilMass;
+	let oilVolume = input.oilVolume;
+	if (input.needsPhaseContact) {
 		let separation = oilGradient - waterGradient;
 		let separationLength = length(separation);
 		if (finiteFloat(separationLength) && separationLength > 1e-8) {
@@ -1743,6 +1867,103 @@ fn updateGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	gridNodes[index].waterVelocity = waterVelocity;
 	gridNodes[index].oilVelocity = oilVelocity;
 	triangleFieldNodes[index].impulse = field.impulse;
+}
+
+@compute @workgroup_size(64)
+fn updateGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
+	let index = invocation.x;
+	if (index >= params.counts.y) {
+		return;
+	}
+	if (atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	let input = beginGridUpdate(index);
+	if (!input.valid) {
+		return;
+	}
+	var waterGradient = vec2<f32>(0.0, 0.0);
+	var oilGradient = vec2<f32>(0.0, 0.0);
+	if (input.needsPhaseContact) {
+		waterGradient = phaseVolumeGradient(input.nodeCoordinate, 0u);
+		oilGradient = phaseVolumeGradient(input.nodeCoordinate, 1u);
+	}
+	finishGridUpdate(index, input, waterGradient, oilGradient);
+}
+
+fn accumulatedVolumeAtNode(nodeCoordinate: vec2<i32>, phase: u32) -> f32 {
+	if (
+		nodeCoordinate.x < -1 ||
+		nodeCoordinate.y < -1 ||
+		nodeCoordinate.x > i32(params.grid.x + 1u) ||
+		nodeCoordinate.y > i32(params.grid.y + 1u)
+	) {
+		return 0.0;
+	}
+	let word = gridIndex(nodeCoordinate) * ATOMIC_GRID_WORDS + select(6u, 10u, phase == 1u);
+	return f32(atomicLoad(&atomicGrid[word])) / FIXED_POINT_SCALE * params.physical.z;
+}
+
+fn accumulatedVolumeGradient(nodeCoordinate: vec2<i32>, phase: u32) -> vec2<f32> {
+	return vec2<f32>(
+		accumulatedVolumeAtNode(nodeCoordinate + vec2<i32>(1, 0), phase) -
+			accumulatedVolumeAtNode(nodeCoordinate - vec2<i32>(1, 0), phase),
+		accumulatedVolumeAtNode(nodeCoordinate + vec2<i32>(0, 1), phase) -
+			accumulatedVolumeAtNode(nodeCoordinate - vec2<i32>(0, 1), phase),
+	);
+}
+
+// Decodes the completed accumulator for this step and clears the other one for the next
+// step's scatter. Neighbour volumes come from the accumulator because neighbouring nodes may
+// not have written gridNodes yet within this dispatch.
+fn decodeAndUpdateGridNode(nodeIndex: u32) {
+	var values: array<f32, 11>;
+	for (var field = 0u; field < ATOMIC_GRID_WORDS; field = field + 1u) {
+		let index = nodeIndex * ATOMIC_GRID_WORDS + field;
+		atomicStore(&atomicGridNext[index], 0);
+		values[field] = f32(atomicLoad(&atomicGrid[index])) / FIXED_POINT_SCALE;
+	}
+	gridNodes[nodeIndex].mass = values[0] * params.physical.y;
+	gridNodes[nodeIndex].momentum = vec2<f32>(values[1], values[2]) * params.physical.y;
+	gridNodes[nodeIndex].waterMass = values[3] * params.physical.y;
+	gridNodes[nodeIndex].waterMomentum = vec2<f32>(values[4], values[5]) * params.physical.y;
+	gridNodes[nodeIndex].waterVolume = values[6] * params.physical.z;
+	gridNodes[nodeIndex].oilMass = values[7] * params.physical.y;
+	gridNodes[nodeIndex].oilMomentum = vec2<f32>(values[8], values[9]) * params.physical.y;
+	gridNodes[nodeIndex].oilVolume = values[10] * params.physical.z;
+	let input = beginGridUpdate(nodeIndex);
+	if (!input.valid) {
+		return;
+	}
+	var waterGradient = vec2<f32>(0.0, 0.0);
+	var oilGradient = vec2<f32>(0.0, 0.0);
+	if (input.needsPhaseContact) {
+		waterGradient = accumulatedVolumeGradient(input.nodeCoordinate, 0u);
+		oilGradient = accumulatedVolumeGradient(input.nodeCoordinate, 1u);
+	}
+	finishGridUpdate(nodeIndex, input, waterGradient, oilGradient);
+}
+
+@compute @workgroup_size(64)
+fn decodeAndUpdateGridInitial(@builtin(global_invocation_id) invocation: vec3<u32>) {
+	let nodeIndex = invocation.x;
+	if (nodeIndex >= params.counts.y || atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	decodeAndUpdateGridNode(nodeIndex);
+}
+
+// Reaching this pass without an error means the previous microstep's G2P completed.
+@compute @workgroup_size(64)
+fn decodeAndUpdateGrid(@builtin(global_invocation_id) invocation: vec3<u32>) {
+	let nodeIndex = invocation.x;
+	if (nodeIndex >= params.counts.y || atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	if (nodeIndex == 0u && params.cflBounds.z >= 0.5) {
+		atomicAdd(&cflStepProgress[0], 1u);
+	}
+	decodeAndUpdateGridNode(nodeIndex);
 }
 
 fn finishGridVelocity(
@@ -2052,9 +2273,9 @@ fn gatherTriangleContactStates(
 	let bodyStart = bondedBodyStarts[bodyIndex];
 	if (
 		bodyStart + 2u >= params.counts.x ||
-		particlesIn[bodyStart].bondedTriangleVertex != 1u ||
-		particlesIn[bodyStart + 1u].bondedTriangleVertex != 2u ||
-		particlesIn[bodyStart + 2u].bondedTriangleVertex != 3u
+		bondedTriangleVertexMarker(particlesIn[bodyStart]) != 1u ||
+		bondedTriangleVertexMarker(particlesIn[bodyStart + 1u]) != 2u ||
+		bondedTriangleVertexMarker(particlesIn[bodyStart + 2u]) != 3u
 	) {
 		atomicMin(&stateError[1], bodyStart);
 		atomicOr(&stateError[0], ERROR_TRIANGLE_BOND);
@@ -2070,9 +2291,9 @@ fn gatherTriangleContactStates(
 			let otherStart = bondedBodyStarts[otherIndex];
 			if (
 				otherStart + 2u >= params.counts.x ||
-				particlesIn[otherStart].bondedTriangleVertex != 1u ||
-				particlesIn[otherStart + 1u].bondedTriangleVertex != 2u ||
-				particlesIn[otherStart + 2u].bondedTriangleVertex != 3u
+				bondedTriangleVertexMarker(particlesIn[otherStart]) != 1u ||
+				bondedTriangleVertexMarker(particlesIn[otherStart + 1u]) != 2u ||
+				bondedTriangleVertexMarker(particlesIn[otherStart + 2u]) != 3u
 			) {
 				atomicMin(&stateError[1], otherStart);
 				atomicOr(&stateError[0], ERROR_TRIANGLE_BOND);
@@ -2113,12 +2334,45 @@ fn gatherTriangleContactStates(
 
 @compute @workgroup_size(64)
 fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
+	g2pParticle(invocation.x);
+}
+
+// Fused batches roll back by buffer parity instead of commit copies. A dispatch that starts
+// after a failure must not run G2P's rollback copy, which would overwrite the last valid buffer.
+@compute @workgroup_size(64)
+fn g2pFusedFinal(@builtin(global_invocation_id) invocation: vec3<u32>) {
+	if (atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	g2pParticle(invocation.x);
+}
+
+// G2P for step k followed by this particle's prepare and P2G scatter for step k + 1.
+@compute @workgroup_size(64)
+fn g2pAndScatter(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	let particleIndex = invocation.x;
+	if (atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	g2pParticle(particleIndex);
+	if (particleIndex >= params.counts.x || atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	let updatedParticle = particlesOut[particleIndex];
+	prepareParticleState(updatedParticle, particleIndex);
+	if (atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	scatterParticleState(updatedParticle, particleIndex);
+}
+
+fn g2pParticle(particleIndex: u32) {
 	if (particleIndex >= params.counts.x) {
 		return;
 	}
 	let particle = particlesIn[particleIndex];
-	if (particle.materialModel == MODEL_REMOVED) {
+	let model = particleMaterialModel(particle);
+	if (model == MODEL_REMOVED) {
 		particlesOut[particleIndex] = particle;
 		return;
 	}
@@ -2126,6 +2380,8 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 		particlesOut[particleIndex] = particle;
 		return;
 	}
+	let material = particleMaterialParameters(particle);
+	let referenceVolume = particleReferenceVolume(particle);
 
 	let gridPosition = particle.position / params.physical.x;
 	if (!finiteVec2(gridPosition)) {
@@ -2140,13 +2396,14 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	let fraction = gridPosition - vec2<f32>(base);
 	let weightsX = quadraticWeights(fraction.x);
 	let weightsY = quadraticWeights(fraction.y);
-	let isWaterParticle = particle.materialModel == MODEL_WATER;
-	let isOilParticle = particle.materialModel == MODEL_OIL;
+	let isWaterParticle = model == MODEL_WATER;
+	let isOilParticle = model == MODEL_OIL;
 	let isLiquidParticle = isWaterParticle || isOilParticle;
 	var velocity = vec2<f32>(0.0, 0.0);
 	var affine = vec4<f32>(0.0, 0.0, 0.0, 0.0);
 	var phaseMass = 0.0;
 	var phaseVolume = 0.0;
+	var minimumNodePhaseVolume = 3.0e38;
 
 	for (var oy = 0u; oy < 3u; oy = oy + 1u) {
 		for (var ox = 0u; ox < 3u; ox = ox + 1u) {
@@ -2192,6 +2449,7 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 				}
 				phaseMass = phaseMass + weight * nodePhaseMass;
 				phaseVolume = phaseVolume + weight * nodePhaseVolume;
+				minimumNodePhaseVolume = min(minimumNodePhaseVolume, nodePhaseVolume);
 			}
 			affine = affine + vec4<f32>(
 				weight * gridVelocity.x * dpos.x,
@@ -2216,7 +2474,7 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 			atomicOr(&stateError[0], ERROR_G2P);
 			return;
 		}
-		let particleDensity = particle.density / particleDeterminant;
+		let particleDensity = material.z / particleDeterminant;
 		let localDensity = phaseMass / phaseVolume;
 		let relativeDensity = (particleDensity - localDensity) / particleDensity;
 		let separationAcceleration = relativeDensity * params.gravityAndDomain.xy;
@@ -2296,7 +2554,7 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 		atomicOr(&stateError[0], ERROR_DEFORMATION);
 		return;
 	}
-	if (particle.materialModel == MODEL_SNOW) {
+	if (model == MODEL_SNOW) {
 		let decomposition = decompose2x2(trialF);
 		if (
 			!finiteVec2(decomposition.sigma) ||
@@ -2319,29 +2577,36 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 			SNOW_MAX_PLASTIC_VOLUME,
 		);
 		updatedF = reconstructDeformation(decomposition, projectedSigma);
-	} else if (particle.materialModel == MODEL_POWDER) {
+	} else if (model == MODEL_POWDER) {
 		if (
-			!finiteFloat(particle.lambda) ||
-			!finiteFloat(particle.mu) ||
-			particle.mu <= 0.0 ||
-			!finiteFloat(particle.frictionCoefficient) ||
-			particle.frictionCoefficient < 0.0
+			!finiteFloat(material.x) ||
+			!finiteFloat(material.y) ||
+			material.y <= 0.0 ||
+			!finiteFloat(material.w) ||
+			material.w < 0.0
 		) {
 			atomicOr(&stateError[0], ERROR_G2P);
 			return;
 		}
 		updatedF = projectGranularDeformation(
 			trialF,
-			particle.lambda,
-			particle.mu,
-			particle.frictionCoefficient,
+			material.x,
+			material.y,
+			material.w,
 		);
 	} else if (
-		particle.materialModel == MODEL_WATER ||
-		particle.materialModel == MODEL_OIL
+		model == MODEL_WATER ||
+		model == MODEL_OIL
 	) {
-		updatedF = projectLiquidDeformation(trialF);
-	} else if (particle.materialModel == MODEL_NEO_HOOKEAN) {
+		let fillCorrection =
+			liquidFillCorrection(phaseVolume, minimumNodePhaseVolume) *
+			liquidJSmoothing(material.z, phaseMass, phaseVolume, trialDeterminant);
+		var correctedF = trialF;
+		if (fillCorrection != 1.0) {
+			correctedF = trialF * sqrt(fillCorrection);
+		}
+		updatedF = projectLiquidDeformation(correctedF);
+	} else if (model == MODEL_NEO_HOOKEAN) {
 		let stretchTrace = dot(trialF, trialF);
 		if (!finiteFloat(stretchTrace)) {
 			atomicOr(&stateError[0], ERROR_G2P);
@@ -2355,9 +2620,9 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 			updatedF = projectNeoHookeanDeformation(trialF);
 		}
 	} else if (
-		particle.materialModel != MODEL_NEO_HOOKEAN &&
-		particle.materialModel != MODEL_WATER &&
-		particle.materialModel != MODEL_OIL
+		model != MODEL_NEO_HOOKEAN &&
+		model != MODEL_WATER &&
+		model != MODEL_OIL
 	) {
 		atomicOr(&stateError[0], ERROR_G2P);
 		return;
@@ -2390,7 +2655,7 @@ fn g2p(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	);
 	var projectedPosition = vec2<f32>(boundedX.x, boundedY.x);
 	if (isLiquidParticle) {
-		let particleRadius = sqrt(particle.volume * updatedDeterminant / 3.14159265359);
+		let particleRadius = sqrt(referenceVolume * updatedDeterminant / 3.14159265359);
 		if (!finiteFloat(particleRadius)) {
 			atomicMin(&stateError[1], particleIndex);
 			atomicOr(&stateError[0], ERROR_G2P);
@@ -2429,17 +2694,18 @@ fn validateCflParticle(particle: Particle, particleIndex: u32) {
 		return;
 	}
 
-	if (particle.materialModel == MODEL_REMOVED) {
+	if (particleMaterialModel(particle) == MODEL_REMOVED) {
 		return;
 	}
 	let speed = length(particle.velocity);
 	let waveSpeed = particleWaveSpeedBound(particle);
+	// The plan certifies (waveSpeedBound + velocityLimit) * microDt <= courant * h.
+	// Checking the sum enforces that CFL condition without rejecting slack trades.
 	if (
 		!finiteVec2(particle.velocity) ||
 		!finiteFloat(speed) ||
 		!finiteFloat(waveSpeed) ||
-		speed > params.cflBounds.y ||
-		waveSpeed > params.cflBounds.x
+		speed + waveSpeed > params.cflBounds.x + params.cflBounds.y
 	) {
 		let previousClaim = atomicOr(&stateError[6], 3u);
 		if (previousClaim == 0u) {
@@ -2467,14 +2733,18 @@ fn measureParticleSpeedPartials(
 ) {
 	let particleIndex = workgroup.x * 64u + local.x;
 	var maximumSpeed = 0.0;
+	var maximumWaveSpeed = 0.0;
 	if (particleIndex < params.counts.x) {
 		let particle = particlesIn[particleIndex];
-		if (particle.materialModel != MODEL_REMOVED) {
+		if (particleMaterialModel(particle) != MODEL_REMOVED) {
 			let speed = length(particle.velocity);
 			maximumSpeed = select(3.402823466e38, speed, finiteFloat(speed));
+			let waveSpeed = particleWaveSpeedBound(particle);
+			maximumWaveSpeed = select(3.402823466e38, waveSpeed, finiteFloat(waveSpeed));
 		}
 	}
 	cflSpeedReduction[local.x] = maximumSpeed;
+	cflWaveSpeedReduction[local.x] = maximumWaveSpeed;
 	workgroupBarrier();
 
 	var stride = 32u;
@@ -2487,12 +2757,19 @@ fn measureParticleSpeedPartials(
 				cflSpeedReduction[local.x],
 				cflSpeedReduction[local.x + stride],
 			);
+			cflWaveSpeedReduction[local.x] = max(
+				cflWaveSpeedReduction[local.x],
+				cflWaveSpeedReduction[local.x + stride],
+			);
 		}
 		workgroupBarrier();
 		stride = stride / 2u;
 	}
 	if (local.x == 0u) {
+		// Speed partials occupy the first half and wave-speed partials the second half.
+		let waveOffset = arrayLength(&cflSpeedPartials) / 2u;
 		cflSpeedPartials[workgroup.x] = cflSpeedReduction[0];
+		cflSpeedPartials[waveOffset + workgroup.x] = cflWaveSpeedReduction[0];
 	}
 }
 
@@ -2501,16 +2778,20 @@ fn reduceParticleSpeedPartials(
 	@builtin(local_invocation_id) local: vec3<u32>,
 ) {
 	let partialCount = (params.counts.x + 63u) / 64u;
+	let waveOffset = arrayLength(&cflSpeedPartials) / 2u;
 	var maximumSpeed = 0.0;
+	var maximumWaveSpeed = 0.0;
 	var partialIndex = local.x;
 	loop {
 		if (partialIndex >= partialCount) {
 			break;
 		}
 		maximumSpeed = max(maximumSpeed, cflSpeedPartials[partialIndex]);
+		maximumWaveSpeed = max(maximumWaveSpeed, cflSpeedPartials[waveOffset + partialIndex]);
 		partialIndex = partialIndex + 64u;
 	}
 	cflSpeedReduction[local.x] = maximumSpeed;
+	cflWaveSpeedReduction[local.x] = maximumWaveSpeed;
 	workgroupBarrier();
 
 	var stride = 32u;
@@ -2523,12 +2804,17 @@ fn reduceParticleSpeedPartials(
 				cflSpeedReduction[local.x],
 				cflSpeedReduction[local.x + stride],
 			);
+			cflWaveSpeedReduction[local.x] = max(
+				cflWaveSpeedReduction[local.x],
+				cflWaveSpeedReduction[local.x + stride],
+			);
 		}
 		workgroupBarrier();
 		stride = stride / 2u;
 	}
 	if (local.x == 0u) {
 		cflMaximumSpeed[0] = cflSpeedReduction[0];
+		cflMaximumSpeed[1] = cflWaveSpeedReduction[0];
 	}
 }
 
@@ -2555,9 +2841,9 @@ fn applyTriangleContactImpulses(
 				let bodyStart = bondedBodyStarts[bodyIndex];
 				if (
 					bodyStart + 2u >= params.counts.x ||
-					particlesIn[bodyStart].bondedTriangleVertex != 1u ||
-					particlesIn[bodyStart + 1u].bondedTriangleVertex != 2u ||
-					particlesIn[bodyStart + 2u].bondedTriangleVertex != 3u
+					bondedTriangleVertexMarker(particlesIn[bodyStart]) != 1u ||
+					bondedTriangleVertexMarker(particlesIn[bodyStart + 1u]) != 2u ||
+					bondedTriangleVertexMarker(particlesIn[bodyStart + 2u]) != 3u
 				) {
 					atomicMin(&stateError[1], bodyStart);
 					atomicOr(&stateError[0], ERROR_TRIANGLE_BOND);
@@ -2678,9 +2964,9 @@ fn solveBondedTriangles(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	let bodyStart = bondedBodyStarts[bodyIndex];
 	if (
 		bodyStart + 2u >= params.counts.x ||
-		particlesIn[bodyStart].bondedTriangleVertex != 1u ||
-		particlesIn[bodyStart + 1u].bondedTriangleVertex != 2u ||
-		particlesIn[bodyStart + 2u].bondedTriangleVertex != 3u
+		bondedTriangleVertexMarker(particlesIn[bodyStart]) != 1u ||
+		bondedTriangleVertexMarker(particlesIn[bodyStart + 1u]) != 2u ||
+		bondedTriangleVertexMarker(particlesIn[bodyStart + 2u]) != 3u
 	) {
 		atomicMin(&stateError[1], bodyStart);
 		atomicOr(&stateError[0], ERROR_TRIANGLE_BOND);
@@ -2805,9 +3091,9 @@ fn applyTrianglePairContacts(@builtin(global_invocation_id) invocation: vec3<u32
 	let bodyStart = bondedBodyStarts[bodyIndex];
 	if (
 		bodyStart + 2u >= params.counts.x ||
-		particlesOut[bodyStart].bondedTriangleVertex != 1u ||
-		particlesOut[bodyStart + 1u].bondedTriangleVertex != 2u ||
-		particlesOut[bodyStart + 2u].bondedTriangleVertex != 3u
+		bondedTriangleVertexMarker(particlesOut[bodyStart]) != 1u ||
+		bondedTriangleVertexMarker(particlesOut[bodyStart + 1u]) != 2u ||
+		bondedTriangleVertexMarker(particlesOut[bodyStart + 2u]) != 3u
 	) {
 		atomicMin(&stateError[1], bodyStart);
 		atomicOr(&stateError[0], ERROR_TRIANGLE_BOND);
@@ -2881,9 +3167,9 @@ fn applyTrianglePairContacts(@builtin(global_invocation_id) invocation: vec3<u32
 		let otherStart = bondedBodyStarts[otherIndex];
 		if (
 			otherStart + 2u >= params.counts.x ||
-			particlesOut[otherStart].bondedTriangleVertex != 1u ||
-			particlesOut[otherStart + 1u].bondedTriangleVertex != 2u ||
-			particlesOut[otherStart + 2u].bondedTriangleVertex != 3u
+			bondedTriangleVertexMarker(particlesOut[otherStart]) != 1u ||
+			bondedTriangleVertexMarker(particlesOut[otherStart + 1u]) != 2u ||
+			bondedTriangleVertexMarker(particlesOut[otherStart + 2u]) != 3u
 		) {
 			atomicMin(&stateError[1], otherStart);
 			atomicOr(&stateError[0], ERROR_TRIANGLE_BOND);
@@ -3020,10 +3306,10 @@ fn applyFractureParticleDamage(@builtin(global_invocation_id) invocation: vec3<u
 		return;
 	}
 	var particle = particlesOut[particleIndex];
-	if (particle.materialModel != MODEL_NEO_HOOKEAN) {
+	if (particleMaterialModel(particle) != MODEL_NEO_HOOKEAN) {
 		return;
 	}
-	var damage = clamp(particle.frictionCoefficient, 0.0, 1.0);
+	var damage = clamp(particle.damage, 0.0, 1.0);
 	let incidenceBase = params.fracture.x + 1u;
 	for (var incidence = firstOffset; incidence < nextOffset; incidence = incidence + 1u) {
 		let bondIndex = fractureBondTopology[incidenceBase + incidence];
@@ -3034,7 +3320,7 @@ fn applyFractureParticleDamage(@builtin(global_invocation_id) invocation: vec3<u
 		}
 		damage = max(damage, fractureBonds[bondIndex].damage);
 	}
-	particle.frictionCoefficient = damage;
+	particle.damage = damage;
 	particlesOut[particleIndex] = particle;
 }
 
@@ -3045,20 +3331,22 @@ fn removeParticlesInOutlet(@builtin(global_invocation_id) invocation: vec3<u32>)
 		return;
 	}
 	var particle = particlesIn[particleIndex];
-	if (particle.materialModel == MODEL_REMOVED) {
+	let model = particleMaterialModel(particle);
+	if (model == MODEL_REMOVED) {
 		particlesOut[particleIndex] = particle;
 		return;
 	}
 	let position = particle.position;
 	let bounds = outletParams.bounds;
 	if (
-		(particle.materialModel == MODEL_WATER || particle.materialModel == MODEL_OIL) &&
+		(model == MODEL_WATER || model == MODEL_OIL) &&
 		position.x >= bounds.x &&
 		position.y >= bounds.y &&
 		position.x <= bounds.z &&
 		position.y <= bounds.w
 	) {
-		particle.materialModel = MODEL_REMOVED;
+		particle.materialTag =
+			(particle.materialTag & ~PARTICLE_MODEL_MASK) | MODEL_REMOVED;
 		atomicAdd(&outletRemovalCounter[0], 1u);
 	}
 	particlesOut[particleIndex] = particle;
@@ -3079,6 +3367,193 @@ fn commitParticles(@builtin(global_invocation_id) invocation: vec3<u32>) {
 	}
 }
 
+fn mirroredNodeCoordinate(coordinate: i32, extent: i32) -> i32 {
+	if (coordinate < 0) {
+		return -coordinate;
+	}
+	if (coordinate > extent) {
+		return 2 * extent - coordinate;
+	}
+	return coordinate;
+}
+
+// Fraction of a node's quadratic B-spline support that lies inside the box.
+fn nodeSupportFraction(coordinate: i32, extent: i32) -> f32 {
+	if (coordinate == 0 || coordinate == extent) {
+		return 0.5;
+	}
+	if (coordinate == 1 || coordinate == extent - 1) {
+		return 47.0 / 48.0;
+	}
+	return 1.0;
+}
+
+// Grid-scale liquid fill and its gradient (grid units), with walls treated as mirrors so
+// only free surfaces, not walls, read as partially filled.
+fn wallMirroredLiquidFill(position: vec2<f32>) -> vec3<f32> {
+	let gridPosition = position / params.physical.x;
+	let base = vec2<i32>(floor(gridPosition - vec2<f32>(0.5, 0.5)));
+	let fraction = gridPosition - vec2<f32>(base);
+	let weightsX = quadraticWeights(fraction.x);
+	let weightsY = quadraticWeights(fraction.y);
+	let slopesX = vec3<f32>(fraction.x - 1.5, 2.0 - 2.0 * fraction.x, fraction.x - 0.5);
+	let slopesY = vec3<f32>(fraction.y - 1.5, 2.0 - 2.0 * fraction.y, fraction.y - 0.5);
+	let cellArea = params.physical.x * params.physical.x;
+	var result = vec3<f32>(0.0, 0.0, 0.0);
+	for (var oy = 0u; oy < 3u; oy = oy + 1u) {
+		for (var ox = 0u; ox < 3u; ox = ox + 1u) {
+			let node = base + vec2<i32>(i32(ox), i32(oy));
+			let mirrored = vec2<i32>(
+				mirroredNodeCoordinate(node.x, i32(params.grid.x)),
+				mirroredNodeCoordinate(node.y, i32(params.grid.y)),
+			);
+			let nodeIndex = gridIndex(mirrored);
+			let support =
+				nodeSupportFraction(mirrored.x, i32(params.grid.x)) *
+				nodeSupportFraction(mirrored.y, i32(params.grid.y));
+			let nodeFill =
+				(gridNodes[nodeIndex].waterVolume + gridNodes[nodeIndex].oilVolume) /
+				(cellArea * support);
+			result = result + nodeFill * vec3<f32>(
+				weightsX[ox] * weightsY[oy],
+				slopesX[ox] * weightsY[oy],
+				weightsX[ox] * slopesY[oy],
+			);
+		}
+	}
+	return result;
+}
+
+// Experimental sub-cell redistribution, run once per batch after the final microstep.
+// Liquid pairs closer than a fraction of their spacing are pushed apart (Jacobi, no attraction,
+// so free surfaces are not diffused). Wall mirror images keep particles off the walls.
+// Neighbors come from the nearest node's stencil list, which covers every particle within one cell.
+@compute @workgroup_size(64)
+fn separateLiquidParticles(@builtin(global_invocation_id) invocation: vec3<u32>) {
+	let particleIndex = invocation.x;
+	if (particleIndex >= params.counts.x || atomicLoad(&stateError[0]) != 0u) {
+		return;
+	}
+	let particle = particlesIn[particleIndex];
+	var updated = particle;
+	let model = particleMaterialModel(particle);
+	let separation = params.liquidCorrection.y;
+	let strength = params.liquidCorrection.z;
+	if ((model == MODEL_WATER || model == MODEL_OIL) && separation > 0.0 && strength > 0.0) {
+		let ownSpacing = sqrt(
+			particleReferenceVolume(particle) * max(determinant2x2(particle.f), 0.0),
+		);
+		let domain = params.gravityAndDomain.zw;
+		let nearestWall = select(domain, vec2<f32>(0.0, 0.0), particle.position < 0.5 * domain);
+		var sharesGridNodes = false;
+		let node = vec2<i32>(round(particle.position / params.physical.x));
+		if (
+			!finiteFloat(ownSpacing) ||
+			node.x < -1 ||
+			node.y < -1 ||
+			node.x > i32(params.grid.x + 1u) ||
+			node.y > i32(params.grid.y + 1u)
+		) {
+			atomicMin(&stateError[1], particleIndex);
+			atomicOr(&stateError[0], ERROR_STENCIL);
+			return;
+		}
+		var displacement = vec2<f32>(0.0, 0.0);
+		var entry = atomicLoad(&bucketHeads[gridIndex(node)]);
+		var visited = 0u;
+		loop {
+			if (entry == -1) {
+				break;
+			}
+			if (entry < -1 || visited >= params.counts.x || u32(entry) >= params.counts.z) {
+				atomicOr(&stateError[0], ERROR_STENCIL);
+				return;
+			}
+			let pairIndex = u32(entry);
+			let neighborIndex = pairIndex / 9u;
+			let neighbor = particlesIn[neighborIndex];
+			let neighborModel = particleMaterialModel(neighbor);
+			if (neighborModel == MODEL_WATER || neighborModel == MODEL_OIL) {
+				let neighborSpacing = sqrt(
+					particleReferenceVolume(neighbor) * max(determinant2x2(neighbor.f), 0.0),
+				);
+				let restDistance = separation * 0.5 * (ownSpacing + neighborSpacing);
+				for (var mirror = 0u; mirror < 4u; mirror = mirror + 1u) {
+					if (mirror == 0u && neighborIndex == particleIndex) {
+						continue;
+					}
+					let mirrorX = mirror == 1u || mirror == 3u;
+					let mirrorY = mirror == 2u || mirror == 3u;
+					let center = vec2<f32>(
+						select(neighbor.position.x, 2.0 * nearestWall.x - neighbor.position.x, mirrorX),
+						select(neighbor.position.y, 2.0 * nearestWall.y - neighbor.position.y, mirrorY),
+					);
+					let offset = particle.position - center;
+					let distance = length(offset);
+					sharesGridNodes = sharesGridNodes || mirror == 0u;
+					if (distance < restDistance) {
+						var direction = vec2<f32>(
+							select(-1.0, 1.0, particleIndex > neighborIndex),
+							0.0,
+						);
+						if (distance > 1e-6 * restDistance) {
+							direction = offset / distance;
+						}
+						displacement = displacement + 0.5 * (restDistance - distance) * direction;
+					}
+				}
+			}
+			entry = bucketNext[pairIndex];
+			visited = visited + 1u;
+		}
+		var shift = strength * displacement;
+		// Near a free surface, never push outward: the grid cannot pull such particles back.
+		let fill = wallMirroredLiquidFill(particle.position);
+		let fillGradientLength = length(fill.yz);
+		if (fill.x < LIQUID_SEPARATION_INTERIOR_FILL && fillGradientLength > 1e-6) {
+			let outward = -fill.yz / fillGradientLength;
+			let outwardShift = dot(shift, outward);
+			if (outwardShift > 0.0) {
+				shift = shift - outwardShift * outward;
+			}
+		}
+		// Sparse particles above the liquid share grid nodes with it and are held up by those
+		// node velocities (numerical adhesion); let them fall from rest over the batch.
+		let gravity = params.gravityAndDomain.xy;
+		if (sharesGridNodes && fill.x < LIQUID_SPRAY_FILL && dot(fill.yz, gravity) > 0.0) {
+			let batchSeconds = params.liquidSeparation.x;
+			shift = shift + 0.5 * gravity * batchSeconds * batchSeconds;
+		}
+		let maximumShift = LIQUID_SEPARATION_MAX_STEP * ownSpacing;
+		let shiftLength = length(shift);
+		if (shiftLength > maximumShift) {
+			shift = shift * (maximumShift / shiftLength);
+		}
+		let shiftedPosition = clamp(particle.position + shift, vec2<f32>(0.0, 0.0), domain);
+		let applied = shiftedPosition - particle.position;
+		updated.position = shiftedPosition;
+		// Stay on the local APIC velocity field: v(x + d) = v + C d.
+		updated.velocity = particle.velocity + vec2<f32>(
+			particle.c.x * applied.x + particle.c.y * applied.y,
+			particle.c.z * applied.x + particle.c.w * applied.y,
+		);
+		if (!finiteVec2(updated.position) || !finiteVec2(updated.velocity)) {
+			atomicMin(&stateError[1], particleIndex);
+			atomicOr(&stateError[0], ERROR_G2P);
+			return;
+		}
+	}
+	particlesOut[particleIndex] = updated;
+}
+
+// Counts the final fused microstep once its G2P completed without an error.
+@compute @workgroup_size(1)
+fn commitFusedProgress() {
+	if (atomicLoad(&stateError[0]) == 0u && params.cflBounds.z >= 0.5) {
+		atomicAdd(&cflStepProgress[0], 1u);
+	}
+}
+
 @compute @workgroup_size(1)
 fn pickParticle() {
 	let point = pickParams.pointAndRadius.xy;
@@ -3088,7 +3563,7 @@ fn pickParticle() {
 	var closestDistance = radiusSquared;
 
 	for (var index = 0u; index < pickParams.countAndPadding.x; index = index + 1u) {
-		if (particlesIn[index].materialModel == MODEL_REMOVED) {
+		if (particleMaterialModel(particlesIn[index]) == MODEL_REMOVED) {
 			continue;
 		}
 		let position = particlesIn[index].position;
@@ -3154,12 +3629,9 @@ struct Particle {
 	c: vec4<f32>,
 	f: vec4<f32>,
 	plasticVolume: f32,
-	materialModel: u32,
-	lambda: f32,
-	mu: f32,
-	density: f32,
+	materialTag: u32,
 	volume: f32,
-	frictionCoefficient: f32,
+	damage: f32,
 }
 
 const MODEL_NEO_HOOKEAN: u32 = 0u;
@@ -3167,10 +3639,12 @@ const MODEL_SNOW: u32 = 1u;
 const MODEL_WATER: u32 = 2u;
 const MODEL_OIL: u32 = 3u;
 const MODEL_POWDER: u32 = 4u;
-const MODEL_REMOVED: u32 = 0xffffffffu;
+const MODEL_REMOVED: u32 = 7u;
+const PARTICLE_MODEL_MASK: u32 = 7u;
 
 struct RenderParams {
 	domainAndRadius: vec4<f32>,
+	particleVolume: vec4<f32>,
 }
 
 struct SurfaceRenderParams {
@@ -3183,9 +3657,14 @@ struct SurfaceRenderParams {
 @group(0) @binding(2) var<storage, read> surfaceFields: array<vec2<f32>>;
 @group(0) @binding(3) var<uniform> surfaceParams: SurfaceRenderParams;
 @group(0) @binding(4) var<storage, read> bondedBodyStarts: array<u32>;
+@group(0) @binding(5) var fluidDensity: texture_2d<f32>;
 
-const PARTICLE_MARKER_REFERENCE_AREA: f32 = 25.0;
+const PARTICLE_MARKER_REFERENCE_AREA: f32 = ${MPM_PARTICLE_MARKER_REFERENCE_AREA};
 const PARTICLE_MARKER_AREA_SCALE: f32 = 2.0;
+
+fn particleMaterialModel(particle: Particle) -> u32 {
+	return particle.materialTag & PARTICLE_MODEL_MASK;
+}
 
 struct VertexOutput {
 	@builtin(position) position: vec4<f32>,
@@ -3208,7 +3687,8 @@ fn vertexMain(
 	);
 	let local = corners[vertexIndex];
 	let particle = particles[instanceIndex];
-	if (particle.materialModel == MODEL_REMOVED) {
+	let model = particleMaterialModel(particle);
+	if (model == MODEL_REMOVED) {
 		var hidden: VertexOutput;
 		hidden.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
 		hidden.localPosition = local;
@@ -3216,8 +3696,8 @@ fn vertexMain(
 		return hidden;
 	}
 	let isLiquid =
-		particle.materialModel == MODEL_WATER ||
-		particle.materialModel == MODEL_OIL;
+		model == MODEL_WATER ||
+		model == MODEL_OIL;
 	if (params.domainAndRadius.w > 0.5 && isLiquid) {
 		var hidden: VertexOutput;
 		hidden.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
@@ -3230,7 +3710,8 @@ fn vertexMain(
 		local *
 		params.domainAndRadius.z *
 		sqrt(
-			particle.volume * PARTICLE_MARKER_AREA_SCALE /
+			select(params.particleVolume.x, particle.volume, particle.volume > 0.0) *
+				PARTICLE_MARKER_AREA_SCALE /
 				PARTICLE_MARKER_REFERENCE_AREA,
 		);
 	let clipPosition = vec2<f32>(
@@ -3241,20 +3722,20 @@ fn vertexMain(
 	output.position = vec4<f32>(clipPosition, 0.0, 1.0);
 	output.localPosition = local;
 	var materialColor = vec3<f32>(0.28, 0.78, 0.72);
-	if (particle.materialModel == MODEL_SNOW) {
+	if (model == MODEL_SNOW) {
 		materialColor = vec3<f32>(0.98, 0.56, 0.28);
-	} else if (particle.materialModel == MODEL_WATER) {
+	} else if (model == MODEL_WATER) {
 		materialColor = vec3<f32>(0.18, 0.55, 0.95);
-	} else if (particle.materialModel == MODEL_OIL) {
+	} else if (model == MODEL_OIL) {
 		materialColor = vec3<f32>(0.95, 0.75, 0.22);
-	} else if (particle.materialModel == MODEL_POWDER) {
+	} else if (model == MODEL_POWDER) {
 		materialColor = vec3<f32>(0.72, 0.48, 0.3);
 	}
-	if (particle.materialModel == MODEL_NEO_HOOKEAN) {
+	if (model == MODEL_NEO_HOOKEAN) {
 		materialColor = mix(
 			materialColor,
 			vec3<f32>(0.94, 0.16, 0.13),
-			clamp(particle.frictionCoefficient, 0.0, 1.0),
+			clamp(particle.damage, 0.0, 1.0),
 		);
 	}
 	output.materialColor = materialColor;
@@ -3378,5 +3859,136 @@ fn surfaceFragmentMain(input: SurfaceVertexOutput) -> @location(0) vec4<f32> {
 	let opacity = clamp(totalCoverage, 0.0, 1.0);
 	let background = vec3<f32>(0.035, 0.047, 0.063);
 	return vec4<f32>(mix(background, materialColor, opacity), 1.0);
+}
+
+const FLUID_PI: f32 = 3.14159265358979;
+
+struct FluidSplatOutput {
+	@builtin(position) position: vec4<f32>,
+	@location(0) offset: vec2<f32>,
+	@location(1) @interpolate(flat) weights: vec4<f32>,
+}
+
+// Each liquid particle adds its current area through a normalized kernel of radius
+// params.particleVolume.y, so the 0.5 level of the sum sits on the physical free surface.
+// The disc channel keeps isolated droplets visible at their area-equivalent radius.
+// Instances come in groups of four: the particle and its mirror images across the nearest
+// x wall, y wall and corner. Mirrors only add density near walls, where kernels would
+// otherwise be truncated and leave a half-covered band along the container.
+@vertex
+fn fluidSplatVertexMain(
+	@builtin(vertex_index) vertexIndex: u32,
+	@builtin(instance_index) splatIndex: u32,
+) -> FluidSplatOutput {
+	let instanceIndex = splatIndex / 4u;
+	let mirror = splatIndex % 4u;
+	let corners = array<vec2<f32>, 6>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(1.0, -1.0),
+		vec2<f32>(-1.0, 1.0),
+		vec2<f32>(-1.0, 1.0),
+		vec2<f32>(1.0, -1.0),
+		vec2<f32>(1.0, 1.0),
+	);
+	let particle = particles[instanceIndex];
+	let model = particleMaterialModel(particle);
+	var output: FluidSplatOutput;
+	if (model != MODEL_WATER && model != MODEL_OIL) {
+		output.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+		output.offset = vec2<f32>(0.0, 0.0);
+		output.weights = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+		return output;
+	}
+	let kernelRadius = params.particleVolume.y;
+	let domain = params.domainAndRadius.xy;
+	let nearestWall = select(domain, vec2<f32>(0.0, 0.0), particle.position < 0.5 * domain);
+	let wallDistance = abs(particle.position - nearestWall);
+	let mirrorX = mirror == 1u || mirror == 3u;
+	let mirrorY = mirror == 2u || mirror == 3u;
+	if ((mirrorX && wallDistance.x >= kernelRadius) || (mirrorY && wallDistance.y >= kernelRadius)) {
+		output.position = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+		output.offset = vec2<f32>(0.0, 0.0);
+		output.weights = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+		return output;
+	}
+	let center = vec2<f32>(
+		select(particle.position.x, 2.0 * nearestWall.x - particle.position.x, mirrorX),
+		select(particle.position.y, 2.0 * nearestWall.y - particle.position.y, mirrorY),
+	);
+	let referenceVolume = select(params.particleVolume.x, particle.volume, particle.volume > 0.0);
+	let determinant = particle.f.x * particle.f.w - particle.f.y * particle.f.z;
+	let area = referenceVolume * max(determinant, 0.0);
+	let discRadius = select(sqrt(area / FLUID_PI), 0.0, mirror != 0u);
+	let offset = corners[vertexIndex] * max(kernelRadius, discRadius);
+	let worldPosition = center + offset;
+	output.position = vec4<f32>(
+		2.0 * worldPosition.x / params.domainAndRadius.x - 1.0,
+		1.0 - 2.0 * worldPosition.y / params.domainAndRadius.y,
+		0.0,
+		1.0,
+	);
+	output.offset = offset;
+	let areaDensity = area * 4.0 / (FLUID_PI * kernelRadius * kernelRadius);
+	output.weights = vec4<f32>(
+		select(0.0, areaDensity, model == MODEL_WATER),
+		select(0.0, areaDensity, model == MODEL_OIL),
+		discRadius,
+		kernelRadius,
+	);
+	return output;
+}
+
+@fragment
+fn fluidSplatFragmentMain(input: FluidSplatOutput) -> @location(0) vec4<f32> {
+	let distance = length(input.offset);
+	let q = min(distance / input.weights.w, 1.0);
+	let falloff = 1.0 - q * q;
+	let kernel = falloff * falloff * falloff;
+	let pixelWorld = max(fwidth(distance), 1.0e-9);
+	let disc = 1.0 - smoothstep(
+		input.weights.z - 0.5 * pixelWorld,
+		input.weights.z + 0.5 * pixelWorld,
+		distance,
+	);
+	return vec4<f32>(input.weights.x * kernel, input.weights.y * kernel, disc, 0.0);
+}
+
+fn fluidTotalAt(coordinate: vec2<i32>) -> f32 {
+	let size = vec2<i32>(textureDimensions(fluidDensity));
+	let clamped = clamp(coordinate, vec2<i32>(0, 0), size - vec2<i32>(1, 1));
+	let sample = textureLoad(fluidDensity, clamped, 0);
+	return sample.x + sample.y;
+}
+
+@fragment
+fn fluidCompositeFragmentMain(input: SurfaceVertexOutput) -> @location(0) vec4<f32> {
+	let background = vec3<f32>(0.035, 0.047, 0.063);
+	let coordinate = vec2<i32>(input.position.xy);
+	let sample = textureLoad(fluidDensity, coordinate, 0);
+	let total = sample.x + sample.y;
+	let gradient = 0.5 * vec2<f32>(
+		fluidTotalAt(coordinate + vec2<i32>(1, 0)) - fluidTotalAt(coordinate - vec2<i32>(1, 0)),
+		fluidTotalAt(coordinate + vec2<i32>(0, 1)) - fluidTotalAt(coordinate - vec2<i32>(0, 1)),
+	);
+	let gradientPerPixel = max(length(gradient), 1.0e-5);
+	// Signed distance to the 0.5 density level in pixels, positive inside the liquid.
+	let insidePixels = (total - 0.5) / gradientPerPixel;
+	let surfaceCoverage = clamp(insidePixels + 0.5, 0.0, 1.0);
+	let dropletCoverage = clamp(sample.z, 0.0, 1.0);
+	let coverage = max(surfaceCoverage, dropletCoverage);
+	if (coverage <= 1.0e-4) {
+		return vec4<f32>(background, 1.0);
+	}
+	let waterColor = vec3<f32>(0.12, 0.48, 0.88);
+	let oilColor = vec3<f32>(0.91, 0.62, 0.18);
+	let waterShare = sample.x / max(total, 1.0e-6);
+	var color = mix(oilColor, waterColor, smoothstep(0.35, 0.65, waterShare));
+	let interfaceHighlight = (1.0 - smoothstep(0.06, 0.24, abs(waterShare - 0.5))) * 0.18;
+	color = mix(color, vec3<f32>(0.96, 0.89, 0.68), interfaceHighlight);
+	// A thin bright rim along the free surface and lighter spray read as liquid.
+	let rim = (1.0 - smoothstep(0.0, 2.5, insidePixels)) * surfaceCoverage;
+	let spray = max(dropletCoverage - surfaceCoverage, 0.0);
+	color = mix(color, vec3<f32>(0.72, 0.88, 1.0), clamp(0.45 * rim + 0.35 * spray, 0.0, 1.0));
+	return vec4<f32>(mix(background, color, coverage), 1.0);
 }
 `;

@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { MpmParticle } from '../reference/solver.js';
+import { MPM_PARTICLE_MARKER_REFERENCE_AREA } from '../materials.js';
 import {
 	calculateMpmMlsGpuBufferLayout,
+	MAX_PARTICLE_MATERIAL_ID,
+	packMpmMlsGpuParticleTag,
 	packMpmMlsGpuStepParameters,
+	unpackMpmMlsGpuParticleTag,
 	validateMpmMlsGpuInput,
 	type MpmMlsGpuConfig,
 	type MpmMlsGpuDeviceLimits
@@ -80,7 +84,8 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		]);
 		expect(state.packedParticles[12]).toBe(1);
 		expect(new Uint32Array(state.packedParticles.buffer)[13]).toBe(0);
-		expect(Array.from(state.packedParticles.slice(14, 16))).toEqual([20, 10]);
+		expect(Array.from(state.packedParticles.slice(14, 16))).toEqual([0, 0]);
+		expect(Array.from(state.packedMaterialTable)).toEqual([20, 10, 0, 0]);
 		expect(state.particleCount).toBe(2);
 		expect(state.particleCapacity).toBe(2);
 		expect(Array.from(state.packedObjectIds)).toEqual([0, 0]);
@@ -88,6 +93,37 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		expect(state.domainHeight).toBe(8);
 		expect(state.domainWidthF32).toBe(16);
 		expect(state.domainHeightF32).toBe(8);
+	});
+
+	it('packs model, material index, and bonded-vertex marker into one lossless tag', () => {
+		const tag = packMpmMlsGpuParticleTag(4, MAX_PARTICLE_MATERIAL_ID, 3);
+
+		expect(tag).toBe(0xffff_fffc);
+		expect(unpackMpmMlsGpuParticleTag(tag)).toEqual({
+			modelCode: 4,
+			materialId: MAX_PARTICLE_MATERIAL_ID,
+			bondedTriangleVertexMarker: 3
+		});
+		expect(() => packMpmMlsGpuParticleTag(7, 0, 0)).toThrow(/supported/);
+	});
+
+	it('keeps legacy marker sizing by default and supports a physical reference area', () => {
+		const legacy = validateMpmMlsGpuInput([makeParticle()], makeConfig());
+		const referenceArea = 0.0025 ** 2;
+		const si = validateMpmMlsGpuInput(
+			[makeParticle()],
+			makeConfig({ particleMarkerReferenceArea: referenceArea })
+		);
+
+		expect(legacy.particleMarkerReferenceAreaF32).toBe(MPM_PARTICLE_MARKER_REFERENCE_AREA);
+		expect(si.particleMarkerReferenceAreaF32).toBeCloseTo(referenceArea);
+		expect(si.config.particleMarkerReferenceArea).toBe(referenceArea);
+		expect(() =>
+			validateMpmMlsGpuInput(
+				[makeParticle()],
+				makeConfig({ particleMarkerReferenceArea: 0 })
+			)
+		).toThrow('particleMarkerReferenceArea must be greater than zero');
 	});
 
 	it('reserves a one-node halo around the physical grid and sizes all buffers', () => {
@@ -100,8 +136,11 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 			nodeCount: 209,
 			pairCount: 9,
 			particleCapacity: 1,
-			particleStateBytes: 80,
-			particleBufferBytes: 80,
+			particleStateBytes: 64,
+			particleBufferBytes: 64,
+			materialTableBytes: 16,
+			materialTableCapacity: 1,
+			maxMaterialTableBytes: 32,
 			preparedAffineBytes: 16,
 			objectIdBufferBytes: 4,
 			bucketHeadBytes: 836,
@@ -120,7 +159,7 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 			trianglePairContactCandidateBytes: 4,
 			bondedBodyCapacity: 1,
 			surfaceFieldBytes: 1672,
-			readbackBytes: 116
+			readbackBytes: 100
 		});
 	});
 
@@ -130,7 +169,10 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 
 		expect(layout.particleCapacity).toBe(0);
 		expect(layout.particleStateBytes).toBe(0);
-		expect(layout.particleBufferBytes).toBe(80);
+		expect(layout.particleBufferBytes).toBe(64);
+		expect(layout.materialTableBytes).toBe(16);
+		expect(layout.materialTableCapacity).toBe(1);
+		expect(layout.maxMaterialTableBytes).toBe(16);
 		expect(layout.preparedAffineBytes).toBe(16);
 		expect(layout.bucketNextBytes).toBe(4);
 		expect(layout.objectIdBufferBytes).toBe(4);
@@ -161,12 +203,15 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		expect(Array.from(state.packedObjectIds)).toEqual([7, 7]);
 		expect(state.objectRanges).toEqual([{ objectId: 7, start: 0, count: 2 }]);
 		expect(layout.pairCount).toBe(36);
-		expect(layout.particleStateBytes).toBe(160);
-		expect(layout.particleBufferBytes).toBe(320);
+		expect(layout.particleStateBytes).toBe(128);
+		expect(layout.particleBufferBytes).toBe(256);
+		expect(layout.materialTableBytes).toBe(16);
+		expect(layout.materialTableCapacity).toBe(1);
+		expect(layout.maxMaterialTableBytes).toBe(80);
 		expect(layout.preparedAffineBytes).toBe(64);
 		expect(layout.objectIdBufferBytes).toBe(16);
 		expect(layout.bucketNextBytes).toBe(144);
-		expect(layout.readbackBytes).toBe(368);
+		expect(layout.readbackBytes).toBe(304);
 	});
 
 	it('supports a one-million particle capacity within standard desktop buffer limits', () => {
@@ -182,7 +227,10 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		expect(layout.particleCapacity).toBe(1_000_000);
 		expect(layout.nodeCount).toBe(134_469);
 		expect(layout.pairCount).toBe(9_000_000);
-		expect(layout.particleBufferBytes).toBe(80_000_000);
+		expect(layout.particleBufferBytes).toBe(64_000_000);
+		expect(layout.materialTableBytes).toBe(16);
+		expect(layout.materialTableCapacity).toBe(1);
+		expect(layout.maxMaterialTableBytes).toBe(16_000_016);
 		expect(layout.preparedAffineBytes).toBe(16_000_000);
 		expect(layout.objectIdBufferBytes).toBe(4_000_000);
 		expect(layout.bucketNextBytes).toBe(36_000_000);
@@ -199,7 +247,7 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		expect(layout.trianglePairContactCacheBytes).toBe(16);
 		expect(layout.trianglePairContactCandidateBytes).toBe(4);
 		expect(layout.surfaceFieldBytes).toBe(1_075_752);
-		expect(layout.readbackBytes).toBe(84_000_032);
+		expect(layout.readbackBytes).toBe(68_000_032);
 	});
 
 	it('bounds triangle field candidate storage for a maximum-aspect-ratio grid', () => {
@@ -269,7 +317,7 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		}
 	});
 
-	it('packs each particle material and snow plastic history with the GPU layout', () => {
+	it('interns repeated material definitions while preserving particle plastic history', () => {
 		const particles = [
 			makeParticle({
 				objectId: 3,
@@ -286,17 +334,24 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		const words = new Uint32Array(state.packedParticles.buffer);
 
 		expect(state.packedParticles[12]).toBe(Math.fround(0.82));
-		expect(words[13]).toBe(1);
-		expect(Array.from(state.packedParticles.slice(14, 16))).toEqual([36, 18]);
-		expect(state.packedParticles[32]).toBe(1);
-		expect(words[33]).toBe(0);
-		expect(Array.from(state.packedParticles.slice(34, 36))).toEqual([24, 12]);
-		expect(Array.from(state.packedParticles.slice(16, 20))).toEqual([
-			0,
-			Math.fround(0.01),
-			0,
-			0
+		expect(unpackMpmMlsGpuParticleTag(words[13])).toEqual({
+			modelCode: 1,
+			materialId: 1,
+			bondedTriangleVertexMarker: 0
+		});
+		expect(Array.from(state.packedMaterialTable)).toEqual([
+			20, 10, 0, 0,
+			36, 18, 0, 0,
+			24, 12, 0, 0
 		]);
+		expect(state.packedParticles[14]).toBe(0);
+		expect(state.packedParticles[15]).toBe(0);
+		expect(state.packedParticles[28]).toBe(1);
+		expect(unpackMpmMlsGpuParticleTag(words[29])).toEqual({
+			modelCode: 0,
+			materialId: 2,
+			bondedTriangleVertexMarker: 0
+		});
 	});
 
 	it('requires eight storage bindings for cached triangle-pair contact traversal', () => {
@@ -316,7 +371,7 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		expect(() => calculateMpmMlsGpuBufferLayout(state, LIMITS)).not.toThrow();
 	});
 
-	it('packs liquid density, per-particle volume, and powder friction', () => {
+	it('stores liquid density, powder friction, and Tait exponent in the material table', () => {
 		const particles = [
 			makeParticle({
 				material: { lambda: 8, mu: 0, model: 'water', density: 1 },
@@ -339,18 +394,29 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		const state = validateMpmMlsGpuInput(particles, makeConfig());
 		const words = new Uint32Array(state.packedParticles.buffer);
 
-		expect(words[13]).toBe(2);
-		expect(Array.from(state.packedParticles.slice(14, 19))).toEqual([
-			8, 0, 1, Math.fround(0.02), 0
+		expect(unpackMpmMlsGpuParticleTag(words[13])).toMatchObject({
+			modelCode: 2,
+			materialId: 1
+		});
+		expect(state.packedParticles[14]).toBe(Math.fround(0.02));
+		expect(unpackMpmMlsGpuParticleTag(words[29])).toMatchObject({
+			modelCode: 3,
+			materialId: 2
+		});
+		expect(state.packedParticles[30]).toBe(0);
+		expect(unpackMpmMlsGpuParticleTag(words[45])).toMatchObject({
+			modelCode: 4,
+			materialId: 3
+		});
+		expect(Array.from(state.packedMaterialTable)).toEqual([
+			20, 10, 0, 0,
+			8, 0, 1, 0,
+			6, 0, Math.fround(0.8), 0,
+			20, 10, 0, Math.fround(0.55)
 		]);
-		expect(words[33]).toBe(3);
-		expect(state.packedParticles[36]).toBe(Math.fround(0.8));
-		expect(state.packedParticles[37]).toBe(Math.fround(0.01));
-		expect(words[53]).toBe(4);
-		expect(state.packedParticles[58]).toBe(Math.fround(0.55));
 	});
 
-	it('packs the Tait exponent and wall-friction parameter without changing particle stride', () => {
+	it('packs the Tait exponent into the shared material table', () => {
 		const material = {
 			lambda: 1_116,
 			mu: 0 as const,
@@ -371,12 +437,64 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 			{ x: 0, y: -9.81 }
 		);
 
-		expect(state.packedParticles[18]).toBe(Math.fround(7.15));
-		expect(layout.particleStateBytes).toBe(80);
-		expect(parameters.byteLength).toBe(144);
+		expect(state.packedMaterialTable[3]).toBe(Math.fround(7.15));
+		expect(layout.particleStateBytes).toBe(64);
+		expect(parameters.byteLength).toBe(176);
 		expect(Array.from(new Float32Array(parameters, 128, 4))).toEqual([
-			1, 0, 0, 0
+			1, 8, 0, 0
 		]);
+		expect(Array.from(new Float32Array(parameters, 144, 4))).toEqual([0, 0, 0, 0]);
+		const corrected = packMpmMlsGpuStepParameters(
+			state,
+			layout,
+			0.001,
+			{ x: 0, y: -9.81 },
+			undefined,
+			undefined,
+			null,
+			undefined,
+			{
+				fillRelaxationRate: 0.25,
+				separationDistance: 0.75,
+				separationStrength: 0.5,
+				batchSeconds: 0.0078125
+			}
+		);
+		expect(Array.from(new Float32Array(corrected, 144, 4))).toEqual([0.25, 0.75, 0.5, 0]);
+		expect(Array.from(new Float32Array(corrected, 160, 4))).toEqual([0.0078125, 0, 0, 0]);
+		expect(() =>
+			packMpmMlsGpuStepParameters(
+				state,
+				layout,
+				0.001,
+				{ x: 0, y: -9.81 },
+				undefined,
+				undefined,
+				null,
+				undefined,
+				{ fillRelaxationRate: 2, separationDistance: 0, separationStrength: 0 }
+			)
+		).toThrow('liquidCorrection requires');
+
+		const narrowState = validateMpmMlsGpuInput(
+			particles,
+			makeConfig({ material, wallFriction: 1, wallBoundaryCells: 1 })
+		);
+		const narrowParameters = packMpmMlsGpuStepParameters(
+			narrowState,
+			calculateMpmMlsGpuBufferLayout(narrowState, LIMITS),
+			0.001,
+			{ x: 0, y: -9.81 }
+		);
+		expect(Array.from(new Float32Array(narrowParameters, 128, 4))).toEqual([
+			1, 1, 0, 0
+		]);
+		expect(() =>
+			validateMpmMlsGpuInput(
+				particles,
+				makeConfig({ material, wallBoundaryCells: 0.5 })
+			)
+		).toThrow('wallBoundaryCells must be at least one grid cell');
 	});
 
 	it('packs bonded triangle vertices and exposes the active body count', () => {
@@ -410,7 +528,11 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 			{ x: 0, y: 0 }
 		);
 
-		expect([words[19], words[39], words[59]]).toEqual([1, 2, 3]);
+		expect([
+			unpackMpmMlsGpuParticleTag(words[13]).bondedTriangleVertexMarker,
+			unpackMpmMlsGpuParticleTag(words[29]).bondedTriangleVertexMarker,
+			unpackMpmMlsGpuParticleTag(words[45]).bondedTriangleVertexMarker
+		]).toEqual([1, 2, 3]);
 		expect(Array.from(state.bondedBodyStarts)).toEqual([0]);
 		expect(state.bondedBodyCountsByObjectId.get(7)).toBe(1);
 		expect(layout.triangleFieldCandidateBodyLimit).toBe(512);
@@ -502,7 +624,7 @@ describe('GPU MLS-MPM input and buffer layout', () => {
 		expect(Array.from(bondWords.slice(0, 2))).toEqual([0, 1]);
 		expect(Array.from(bondFloats.slice(2, 5))).toEqual([1, Math.fround(0.2), 1]);
 		expect(bondWords[5]).toBe(1);
-		expect(state.packedParticles[18]).toBe(Math.fround(0.4));
+		expect(state.packedParticles[15]).toBe(Math.fround(0.4));
 		expect(Array.from(state.packedFractureBondTopology)).toEqual([0, 1, 2, 0, 0]);
 		expect(Array.from(new Uint32Array(parameters, 112, 4))).toEqual([2, 1, 2, 0]);
 	});

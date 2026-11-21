@@ -17,7 +17,9 @@ for (const endpoint of [origin, cdpOrigin]) {
 	}
 }
 const profile = args.get('profile') ?? 'stages';
-if (!['stages', 'batch'].includes(profile)) throw new Error('--profile must be stages or batch.');
+if (!['stages', 'batch', 'fixtures'].includes(profile)) {
+	throw new Error('--profile must be stages, batch or fixtures.');
+}
 
 async function benchmark(profile) {
 	const { createMpmMlsGpuSolver, MpmMlsGpuNumericalError } = await import('/src/lib/mpm/kernels/solver.ts');
@@ -131,82 +133,88 @@ async function benchmark(profile) {
 			};
 			return encoder;
 		};
-		const dt = 1 / 240;
-		const gravity = { x: 0, y: 90 };
-		const stationaryWarmupMs = 600;
-		const warmUntil = performance.now() + stationaryWarmupMs;
-		let stationaryWarmupSteps = 0;
-		while (performance.now() < warmUntil) {
-			solver.stepBatch(8, dt, { x: 0, y: 0 });
-			await solver.measureQueueCompletionMs();
-			stationaryWarmupSteps += 8;
-		}
-		for (let batch = 0; batch < 8; batch += 1) {
-			solver.stepBatch(8, dt, gravity);
-			await solver.measureQueueCompletionMs();
-		}
-		const samples = [];
-		for (let sample = 0; sample < 12; sample += 1) {
-			capture = { labels: [] };
-			const started = performance.now();
-			solver.stepBatch(8, dt, gravity);
-			const cpuProfileEncodeMs = performance.now() - started;
-			const queueWaitMs = await solver.measureQueueCompletionMs();
-			const recorded = capture;
-			capture = null;
-			await staging.mapAsync(GPUMapMode.READ, 0, recorded.labels.length * 16);
-			const values = new BigUint64Array(staging.getMappedRange(0, recorded.labels.length * 16).slice(0));
-			staging.unmap();
-			const stages = {};
-			for (let index = 0; index < recorded.labels.length; index += 1) {
-				const delta = values[index * 2 + 1] - values[index * 2];
-				if (delta < 0n) throw new Error('Timestamp order is invalid.');
-				const label = recorded.labels[index];
-				stages[label] = (stages[label] ?? 0) + Number(delta) / 1e6 / 8;
+		async function measureGate4Performance() {
+			const dt = 1 / 240;
+			const gravity = { x: 0, y: 90 };
+			const stationaryWarmupMs = 600;
+			const warmUntil = performance.now() + stationaryWarmupMs;
+			let stationaryWarmupSteps = 0;
+			while (performance.now() < warmUntil) {
+				solver.stepBatch(8, dt, { x: 0, y: 0 });
+				await solver.measureQueueCompletionMs();
+				stationaryWarmupSteps += 8;
 			}
-			samples.push({
-				cpuProfileEncodeMs, queueWaitMs,
-				gpuStepMs: Number(values.at(-1) - values[0]) / 1e6 / 8,
-				measuredPassCount: recorded.labels.length, stages
-			});
+			for (let batch = 0; batch < 8; batch += 1) {
+				solver.stepBatch(8, dt, gravity);
+				await solver.measureQueueCompletionMs();
+			}
+			const samples = [];
+			for (let sample = 0; sample < 12; sample += 1) {
+				capture = { labels: [] };
+				const started = performance.now();
+				solver.stepBatch(8, dt, gravity);
+				const cpuProfileEncodeMs = performance.now() - started;
+				const queueWaitMs = await solver.measureQueueCompletionMs();
+				const recorded = capture;
+				capture = null;
+				await staging.mapAsync(GPUMapMode.READ, 0, recorded.labels.length * 16);
+				const values = new BigUint64Array(staging.getMappedRange(0, recorded.labels.length * 16).slice(0));
+				staging.unmap();
+				const stages = {};
+				for (let index = 0; index < recorded.labels.length; index += 1) {
+					const delta = values[index * 2 + 1] - values[index * 2];
+					if (delta < 0n) throw new Error('Timestamp order is invalid.');
+					const label = recorded.labels[index];
+					stages[label] = (stages[label] ?? 0) + Number(delta) / 1e6 / 8;
+				}
+				samples.push({
+					cpuProfileEncodeMs, queueWaitMs,
+					gpuStepMs: Number(values.at(-1) - values[0]) / 1e6 / 8,
+					measuredPassCount: recorded.labels.length, stages
+				});
+			}
+			const normalCpuSamples = [];
+			for (let sample = 0; sample < 12; sample += 1) {
+				const started = performance.now();
+				solver.stepBatch(8, dt, gravity);
+				normalCpuSamples.push(performance.now() - started);
+				await solver.measureQueueCompletionMs();
+			}
+			await solver.checkNumericalStatus();
+			return {
+				profile,
+				config: {
+					particles: scene.particles.length, capacity: config.capacity, grid: config.grid,
+					dt, gravity, warmupSteps: 64, stationaryWarmupMs, stationaryWarmupSteps,
+					sampleBatches: 12, stepsPerBatch: 8, rendered: false
+				},
+				adapter: {
+					vendor: adapter.info.vendor, architecture: adapter.info.architecture,
+					isFallbackAdapter: adapter.info.isFallbackAdapter
+				},
+				browser: navigator.userAgent,
+				deviceFeatures: [...device.features],
+				deviceLimits: {
+					maxBufferSize: device.limits.maxBufferSize,
+					maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
+					maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage,
+					maxComputeWorkgroupsPerDimension: device.limits.maxComputeWorkgroupsPerDimension
+				},
+				allocatedBufferBytes: allocatedBytes,
+				gpuStepMs: distribution(samples.map((sample) => sample.gpuStepMs)),
+				cpuNormalEncodeBatchMs: distribution(normalCpuSamples),
+				cpuProfileEncodeBatchMs: distribution(samples.map((sample) => sample.cpuProfileEncodeMs)),
+				queueWaitBatchMs: distribution(samples.map((sample) => sample.queueWaitMs)),
+				measuredPassCountPerBatch: samples[0].measuredPassCount,
+				stages: Object.fromEntries(Object.keys(samples[0].stages).map((name) => [
+					name, distribution(samples.map((sample) => sample.stages[name]))
+				]))
+			};
 		}
-		const normalCpuSamples = [];
-		for (let sample = 0; sample < 12; sample += 1) {
-			const started = performance.now();
-			solver.stepBatch(8, dt, gravity);
-			normalCpuSamples.push(performance.now() - started);
-			await solver.measureQueueCompletionMs();
-		}
-		await solver.checkNumericalStatus();
-		const performanceResult = {
-			profile,
-			config: {
-				particles: scene.particles.length, capacity: config.capacity, grid: config.grid,
-				dt, gravity, warmupSteps: 64, stationaryWarmupMs, stationaryWarmupSteps,
-				sampleBatches: 12, stepsPerBatch: 8, rendered: false
-			},
-			adapter: {
-				vendor: adapter.info.vendor, architecture: adapter.info.architecture,
-				isFallbackAdapter: adapter.info.isFallbackAdapter
-			},
-			browser: navigator.userAgent,
-			deviceFeatures: [...device.features],
-			deviceLimits: {
-				maxBufferSize: device.limits.maxBufferSize,
-				maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
-				maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage,
-				maxComputeWorkgroupsPerDimension: device.limits.maxComputeWorkgroupsPerDimension
-			},
-			allocatedBufferBytes: allocatedBytes,
-			gpuStepMs: distribution(samples.map((sample) => sample.gpuStepMs)),
-			cpuNormalEncodeBatchMs: distribution(normalCpuSamples),
-			cpuProfileEncodeBatchMs: distribution(samples.map((sample) => sample.cpuProfileEncodeMs)),
-			queueWaitBatchMs: distribution(samples.map((sample) => sample.queueWaitMs)),
-			measuredPassCountPerBatch: samples[0].measuredPassCount,
-			stages: Object.fromEntries(Object.keys(samples[0].stages).map((name) => [
-				name, distribution(samples.map((sample) => sample.stages[name]))
-			]))
-		};
+		// The Gate 4 timing scene steps at a fixed dt; fixtures-only runs skip it.
+		const performanceResult = profile === 'fixtures'
+			? { profile, skipped: 'Gate 4 fixed-dt timing skipped; regression fixtures only.' }
+			: await measureGate4Performance();
 		querySet.destroy(); querySet = null;
 		resolveBuffer.destroy(); resolveBuffer = null;
 		staging.destroy(); staging = null;

@@ -2,21 +2,22 @@
 
 作成日: 2026-10-21
 
-更新: 同日夜にP2Gの試作・実GPU比較を実施した。§1〜6は方式選定の出発点、
-最新の実装・実測・採否は[§7](#7-2026-10-21-実装と実測)を参照する。
+更新: 同日夜にP2Gの試作・実GPU比較を実施した。SI PB-MPMの独立試作と同条件計測も
+行ったが、数値品質の差から現行solverの置換には採用していない。最新の結果は
+[§9](#9-2026-10-23-si単相pb-mpm試作)を参照する。
 
 ## 要約
 
-**現行 MLS-MPM をただちに置き換える根拠はまだない。** 一方で、1,600粒子の単相水試験では、描画なしでも実時間に追いつかない条件があり、現行の陽的 Tait 圧力応答と microstep 数は有力な改善対象である。
+**現行 MLS-MPM をただちに置き換える根拠はまだない。** 一方で、1,600粒子の単相水試験では、描画なしでも実時間に追いつかない条件があり、現行の陽的 Tait 圧力応答と microstep 数は有力な改善対象である。独立PB-MPM試作はGPU時間を減らせたが、同条件の水の密度・運動を保てず、採用候補には至っていない。
 
 比較候補は、解く問題が異なるため分けて評価する。
 
 1. **固定小数点 atomic scatter P2G** は、P2G のデータ構造を変える性能試験。microstep 数や物理モデルは変えない。
-2. **PB-MPM** は、粒子・格子 MPM を保ちながら陽的 CFL 制約を緩和できるかを試す候補。現在の水の密度・圧力応答を保てるかは未確認。
+2. **PB-MPM** は、粒子・格子 MPM を保ちながら陽的 CFL 制約を緩和できるかを試す候補。独立試作ではGPU時間を短縮できたが、密度誤差と過剰な減衰が残り、詳細は§9のとおり採用していない。
 3. **MAC 格子 pressure projection + FLIP/APIC** は、液体の非圧縮性を音速ではなく圧力 solve で課す別方式。液体の microstep を減らす可能性があるが、圧力 solve と多相・固体結合の費用は未計測。
 4. **PBF / DFSPH** は大きめの時間刻みで液体らしい挙動を作る別候補だが、気体の熱力学や真空膨張を本来の目的として解くものではないため、初回試作の優先度を下げる。
 
-調査時の推奨順は、**受け入れ基準の確定と既存 CFL 候補の品質確認 → P2G の限定 A/B → PB-MPM の水単相試作 → 必要なら MAC の単相試作**。P2G試作は§7の計測まで進んだが、PB-MPM・MAC・PBF/DFSPHの実装・WebGPU性能比較はまだ行っていない。
+当初の推奨順は、**受け入れ基準の確定と既存 CFL 候補の品質確認 → P2G の限定 A/B → PB-MPM の水単相試作 → 必要なら MAC の単相試作**。P2G試作は§7、PB-MPM試作は§9の計測まで進んだ。MAC・PBF/DFSPHの実装・WebGPU性能比較はまだ行っていない。
 
 ## 1. 何を比較するか
 
@@ -325,12 +326,117 @@ atomicはSIで比較を継続する価値が十分あるが、他GPU・長時間
 実120 Hz画面の受け入れ前なので、標準経路へ自動採用しない。
 120 FPSは引き続き目標であり、60 Hz画面の60提出/sやsynthetic budgetを達成扱いしない。
 
-次は**PB-MPMのwater-only prototype**を優先する。公開実装の液体部分は、
+次は**MAC格子pressure projection + FLIP/APICのwater-only prototype**を優先する。PB-MPMの独立prototypeは§9のとおり、
+高反復時にGPU時間を短縮する一方、同じ重力履歴で密度誤差と運動量の差が残り、採用しない。
+公開実装の液体部分は、
 体積を保つ変形変位のtrace制約と近似的な体積更新を使い、任意のTait `p(rho)`をそのまま
 陰的に解くコードではない。[参照した実装](https://github.com/electronicarts/pbmpm/blob/main/shaders/g2p2g.wgsl)。
-したがって20 m/sのEOSと等価と宣言せず、同じ箱・総質量・水位で
-面積drift、圧力/静水位、減衰、iteration数対GPU総時間を先に比較する。
-PB-MPM/MACの実装と速度測定は今回まだ行っていない。
+したがって20 m/sのEOSと等価とは扱わない。MAC試作では同じ箱・総質量・水位で
+面積drift、静水位、sloshing、速度減衰、pressure solve反復数対GPU総時間を比較する。
+PB-MPMの独立prototypeは実装・計測したが採用せず、MACの実装・速度測定はまだ行っていない。
+
+## 8. 2026-10-23: SI表示方式とCFLの比較
+
+### 粒子診断表示
+
+SIシーンでは粒子マーカーが任意単位用の既定参照面積に対して小さすぎたため、表示専用の `particleMarkerReferenceArea` を導入した。既定値25は従来シーンとの互換性のため維持し、SI水槽は粒子面積を指定する。物理体積・質量・粒子状態には影響しない。粒子表示では材料別の色を確認でき、液面表示とUIで切り替えられる。
+
+同一ブラウザー上で各条件2回、surface / particles / particles / surface の順に実行した。環境はmacOS、Headless Chrome 156、Apple Metal 3、724×724 canvas。各回3秒、GPU timestamp 36 samples、描画込み計時360 samples。以下の描画込み値はbatch提出・readback・renderを含むが、presented frame intervalではない。
+
+| 粒子数 | 表示 | GPU batch median (ms) | 描画込み median (ms) | 描画込み p95 (ms) |
+|---:|---|---:|---:|---:|
+| 1,600 | 液面 | 4.46–4.98 | 6.3–6.6 | 12.6–13.0 |
+| 1,600 | 粒子 | 4.85–4.92 | 6.2–6.3 | 9.3–9.4 |
+| 6,400 | 液面 | 6.62–6.75 | 9.4–9.5 | 14.3–15.6 |
+| 6,400 | 粒子 | 6.69–6.75 | 9.4 | 14.7–14.9 |
+
+6,400粒子では中央値・p95ともに計測変動の範囲で、粒子表示を性能改善として採用する根拠はない。切替は表示・診断用途として残す。粒子数を増やす前に、描画込みの実時間と物理時間を引き続き別々に測る。
+
+### CFL sweep
+
+6,400粒子、atomic P2G、surface表示、12秒の同一重力方向手順でCFL 0.3 / 0.35 / 0.4を測定した。物理macrostepは1/120秒。実効時間倍率は進んだsimulation時間と実測wall timeの比。位置差はCFL 0.3に対する終端粒子位置のRMS / 最大差であり、物理誤差の基準値ではない。
+
+| CFL | 実効時間倍率 | microsteps / retries | GPU batch median / p95 (ms) | 描画込み median / p95 (ms) | 面積drift | 密度誤差 p95 | 0.3からの位置差 RMS / max |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.30 | 0.773–0.775× | 254,505 / 24 | 7.73–7.80 / 8.26–8.32 | 9.4 / 15.3–15.4 | −0.031% | 1.73% | baseline |
+| 0.35 | 0.820× | 213,968 / 21 | 7.14 / 7.47 | 8.6 / 16.2 | −0.029% | 1.77% | 31.2 / 159.6 mm |
+| 0.40 | 1.019–1.020× | 187,555 / 16 | 5.64 / 5.90–6.03 | 7.0–7.1 / 12.7–13.1 | −0.030% | 1.67% | 35.4 / 160.0 mm |
+
+CFL 0.4はこの端末・条件でシミュレーションを実時間相当まで進めた一方、位置差は最大約160 mm、描画込みp95は120 FPSの8.33 ms予算を超える。体積・密度指標が近くても軌道が同等とは言えないため、標準CFLは0.3のままとし、0.4はUIから選ぶ実験設定に留める。0.35も品質・速度の両面で採用根拠が足りず、実験設定として公開しない。これらの結果はブラウザーのpresented 120 FPSを示すものではない。
+
+次の比較候補は、PB-MPM結果を踏まえたMAC格子pressure projectionの水単相prototypeである。体積drift・密度・静水位・sloshing・速度減衰を同条件で評価し、描画込み120 FPSとは分けてGPU時間を測る。
+
+## 9. 2026-10-23: SI単相PB-MPM試作
+
+現行Tait MLS-MPMには混ぜず、1,600粒子・44×44 gridの水単相prototype
+[si-pbmpm.ts](../src/lib/mpm/experiments/si-pbmpm.ts)を作成した。位置は物理座標から
+5 mmのgrid-cell単位へ変換する。初期試験で粒子間隔2.5 mmをgrid間隔として使う
+換算ミスを見つけて修正し、最初の粒子がgrid座標(2.25, 32.25)に対応するspecを追加した。
+GPU timestampの量子化で短すぎる区間が0と記録されることを避けるため、120 Hzでは
+少なくとも８macrostepをまとめて測る。
+
+同じ端末・3秒の重力履歴（0.75秒ごとに下・右・左・下へ変更）で、
+Tait baselineはCFL 0.3 / gather / 描画なし、PB-MPMは12 warmup macrostep後に
+64または128回の体積投影反復を行った。両方とも1,600粒子、120 Hz。
+環境はHeadless Chrome 156、Apple Metal 3。GPU ms/sはGPU timestampの合計を
+進行simulation秒で割った値である。PB-MPMのwall比はqueue completionにCPU encode時間
+(64回: 3.7 ms、128回: 9.4 ms)を加えた概算で、最終readback・診断・描画は含まない。
+
+同じ条件をSI labのlocalhost tabで再実行する場合:
+
+```sh
+chrome-devtools evaluate_script 'async () => {
+  const { runSiPbMpmExperiment } = await import("/src/lib/mpm/experiments/si-pbmpm.ts");
+  const { particleState, ...result } = await runSiPbMpmExperiment({
+    simulationSeconds: 3, macroStepHz: 120, iterations: 128, warmupSteps: 12
+  });
+  return result;
+}' --pageId <page-id>
+```
+
+| Solver | GPU ms / simulation second | 面積drift | 密度誤差 p95 | 最大速度 |
+|---|---:|---:|---:|---:|
+| Tait MLS-MPM gather | 1,179.9–1,193.4 | −0.043% | 0.754–0.779% | 0.150–0.152 m/s |
+| PB-MPM 64反復 | 181.7 | +0.383% | 11.86% | 0.000062 m/s |
+| PB-MPM 128反復 | 370.0–378.1 | +0.136% | 4.77% | 0.0059 m/s |
+
+4反復では3秒runのstep 206で体積比が負になり、数値guardで停止した。
+このため実験moduleの既定反復数は128にしたが、これは数値品質の合格を意味しない。
+反復を増やすと体積・密度誤差は改善するが、64・128反復とも3秒後の最大速度が
+baselineより極端に小さく、流体運動がほぼ停止した。GPU時間はbaselineの約15% /
+31–32%まで減った一方、密度誤差p95はbaselineの約15倍 / 6倍で、速度応答も一致しない。
+PB-MPMのqueue completionは64反復で600.5 ms、128反復で1,228–1,241 ms（3秒simulation）、
+CPU encodeはそれぞれ3.7 ms、9.4–9.5 msだった。baselineのwall比とは計測窓が異なるため、
+solver間の性能比はGPU ms/sを主指標とする。
+
+したがって**PB-MPM prototypeは性能改善の可能性を示すが、現行solverの置換には採用しない**。
+適切な120 FPS presented-frame intervalや、6,400粒子以上・描画込みの性能を測ったものでもない。
+次はMAC格子pressure projectionを独立試作し、同じ品質指標とGPU ms/sで比較する。
+
+### 制約投影をscatterへ融合したA/B
+
+各反復のprojection passは、粒子の変形gradientを体積制約に合わせて補正し、
+直後のscatterだけが読む中間値を書き込んでいた。projection式をscatterの粒子単位処理へ
+移し、補正gradientをその場で使うことで、同期境界と一時書込みを１ pass分削減した。
+他の設定は変えず、1,600粒子・3秒・120 Hz・128反復・12 warmup・同じgravity履歴で
+変更前後を各２回実行した（Headless Chrome 156 / Apple Metal 3、描画なし）。
+
+| 指標 | 変更前 | scatter融合後 |
+|---|---:|---:|
+| Compute dispatch / macrostep | 642 | 514 |
+| GPU ms / simulation second | 370.0–378.1 | 268.5–272.1 |
+| GPU macrostep p95 | 約4.85–4.90 ms | 2.91–2.94 ms |
+| Queue completion（3秒分） | 1,228–1,241 ms | 871–884 ms |
+| CPU command encode（3秒分） | 9.4–9.5 ms | 24.6–32.2 ms |
+
+GPU時間は約26.5–29%減少し、最終粒子の面積drift、密度誤差、最大速度を含む
+数値診断は変更前後で同じ値になった。一方、CPU encode計測は増加している。
+queue completionはGPU投入後の待ち時間で、CPU encode、最終readback、描画を含まないため、
+現時点で主張できるのはGPU計算の改善であり、画面のpresented 120 FPSやend-to-end改善ではない。
+
+この融合はPB-MPM prototype内の局所最適化として残す。密度誤差p95 4.77%と
+3秒後の最大速度0.0059 m/sは依然baselineと大きく異なるので、
+solver自体は採用せず、さらなる微調整よりMAC試作で物理品質と処理量を比較する。
 
 ## 参照
 
