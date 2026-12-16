@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
 	siLiquidsAcceleration,
+	siLiquidsKickShare,
+	SI_LIQUIDS_KICK_SECONDS,
 	SI_LIQUIDS_STANDARD_GRAVITY_M_PER_S2 as G
 } from './si-liquids-motion.js';
 
@@ -60,6 +62,29 @@ describe('SI liquid box motion', () => {
 		);
 		expect(kicked.gravity.y).toBeCloseTo(-2 * G, 12);
 		expect(kicked.gravityMagnitude).toBeCloseTo(4 * G, 12);
+	});
+
+	it('gives a kick the same impulse however the updates divide the time', () => {
+		expect(siLiquidsKickShare(1, 0.01, 1)).toBe(1);
+		expect(siLiquidsKickShare(1.04, 0.02, 1)).toBeCloseTo(0.5, 12);
+		expect(siLiquidsKickShare(0.9, 0.05, 1)).toBe(0);
+		expect(siLiquidsKickShare(1.05, 0.05, 1)).toBe(0);
+		expect(siLiquidsKickShare(1, 0, 1)).toBe(0);
+
+		const kickStart = 2 + 1 / 120;
+		for (const updateSeconds of [1 / 120, 1 / 60, 1 / 30]) {
+			// Updates that do not line up with the kick, as when one was in flight at the click.
+			for (const firstUpdateStart of [kickStart, kickStart - updateSeconds / 3]) {
+				let kickedSeconds = 0;
+				for (let update = 0; update < 12; update += 1) {
+					const start = firstUpdateStart + update * updateSeconds;
+					kickedSeconds += siLiquidsKickShare(start, updateSeconds, kickStart) * updateSeconds;
+				}
+				expect(kickedSeconds).toBeCloseTo(SI_LIQUIDS_KICK_SECONDS, 12);
+			}
+		}
+		expect(() => siLiquidsKickShare(0, -1, 0)).toThrow(RangeError);
+		expect(() => siLiquidsKickShare(Number.NaN, 1, 0)).toThrow(RangeError);
 	});
 
 	it('rejects shaking beyond the supported amplitude and non-finite input', () => {

@@ -16,6 +16,31 @@ export const SI_LIQUIDS_TUMBLE_PERIOD_SECONDS = 4;
 export const SI_LIQUIDS_KICK_G = 3;
 export const SI_LIQUIDS_KICK_SECONDS = 0.05;
 
+/**
+ * Share of `[startSeconds, startSeconds + durationSeconds]` that a kick starting at
+ * `kickStartSeconds` covers. Scaling `kickG` by it gives the liquid the same impulse
+ * however the batches divide the time.
+ */
+export function siLiquidsKickShare(
+	startSeconds: number,
+	durationSeconds: number,
+	kickStartSeconds: number,
+	kickSeconds = SI_LIQUIDS_KICK_SECONDS
+): number {
+	if (
+		![startSeconds, durationSeconds, kickStartSeconds, kickSeconds].every(Number.isFinite) ||
+		durationSeconds < 0 ||
+		kickSeconds < 0
+	) {
+		throw new RangeError('A kick share needs finite times and non-negative durations.');
+	}
+	if (durationSeconds === 0) return 0;
+	const overlap =
+		Math.min(startSeconds + durationSeconds, kickStartSeconds + kickSeconds) -
+		Math.max(startSeconds, kickStartSeconds);
+	return Math.min(1, Math.max(0, overlap / durationSeconds));
+}
+
 /** How the box is being moved, in the box frame (y points down the screen). */
 export interface SiLiquidsMotion {
 	/** Gravity direction and strength in units of g; longer vectors are clamped to 1 g. */

@@ -1,0 +1,1999 @@
+<!DOCTYPE html>
+<!--
+  The implicit-pressure prototype (mac-apic.mjs) on screen: ledger record 15, plan T13.
+  This file is a template. build-viewer.mjs writes mac-apic.mjs into the script block with the id
+  "solver" and saves the result as dist/viewer.html: one file that runs from disk or as a published page.
+  The solver runs in a worker made from that block's text. The picture is the lab's liquid view
+  (src/lib/mpm/kernels/shaders.ts: fluidSplat*, fluidComposite*) ported to WebGL2.
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>陰的圧力の試作を画面で見る（多液体）</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/*
+  Layout: one screen. A heading row; under it the square box on the left, as large as the height
+  allows, with the gravity and load readout below it; a scrolling column of controls on the right.
+  Below 1024 px the column narrows; below 720 px the controls move under the box and the page scrolls.
+*/
+:root {
+	color-scheme: dark;
+	--ground: #0b1118; /* page */
+	--panel: #121b26; /* raised surfaces */
+	--line: #26364a; /* hairlines */
+	--edge: #52657b; /* the box's rim, as in the lab */
+	--text: #dde7f1;
+	--muted: #8da1b5;
+	--accent: #f2b84b; /* what is switched on, and what needs attention */
+	--on-accent: #1a1405;
+	--font-ui: 'Zen Kaku Gothic New', 'Hiragino Sans', 'Yu Gothic UI', 'Noto Sans JP', system-ui, sans-serif;
+	--font-figures: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+	margin: 0;
+	background: var(--ground);
+	color: var(--text);
+	font: 400 0.9375rem/1.55 var(--font-ui);
+	-webkit-font-smoothing: antialiased;
+}
+.app {
+	height: 100%;
+	max-width: 96rem;
+	margin: 0 auto;
+	padding: 1rem 1.25rem 1.25rem;
+	display: grid;
+	grid-template-rows: auto minmax(0, 1fr);
+	gap: 0.875rem;
+}
+.masthead { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+h1 { margin: 0; font-size: 1.125rem; font-weight: 700; letter-spacing: 0.02em; }
+.masthead p { margin: 0.125rem 0 0; color: var(--muted); font-size: 0.8125rem; }
+.masthead .badge {
+	flex: none;
+	margin: 0;
+	padding: 0.25rem 0.625rem;
+	border: 1px solid var(--line);
+	border-radius: 999px;
+	font-size: 0.75rem;
+	white-space: nowrap;
+}
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 22.5rem; gap: 1.25rem; min-height: 0; }
+
+.stage { display: grid; grid-template-rows: minmax(0, 1fr) auto auto; gap: 0.625rem; min-width: 0; min-height: 0; }
+.frame-area { container-type: size; display: grid; place-items: center; min-height: 12rem; }
+.frame { position: relative; width: min(100%, 76vh); width: min(100cqw, 100cqh); aspect-ratio: 1; }
+canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+	border: 1px solid var(--edge);
+	border-radius: 0.75rem;
+	background: #090c10;
+	touch-action: none;
+	cursor: grab;
+}
+canvas:active { cursor: grabbing; }
+.notice {
+	position: absolute;
+	inset: auto 1rem 1rem 1rem;
+	margin: 0;
+	padding: 0.625rem 0.875rem;
+	border: 1px solid var(--line);
+	border-radius: 0.5rem;
+	background: color-mix(in srgb, var(--ground) 90%, transparent);
+	font-size: 0.875rem;
+}
+.notice[hidden] { display: none; }
+.under { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.375rem 1rem; }
+.hint { margin: 0; color: var(--muted); font-size: 0.8125rem; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.875rem; margin: 0; padding: 0; list-style: none; font-size: 0.8125rem; }
+.legend li { display: flex; align-items: center; gap: 0.375rem; white-space: nowrap; }
+.legend i { width: 0.75rem; height: 0.75rem; border-radius: 50%; }
+.legend small { color: var(--muted); font: 0.75rem var(--font-figures); }
+
+.load {
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+	gap: 1px;
+	margin: 0;
+	border: 1px solid var(--line);
+	border-radius: 0.625rem;
+	background: var(--line);
+	overflow: hidden;
+}
+.load > div { min-width: 0; padding: 0.5rem 0.75rem 0.5625rem; background: var(--panel); }
+.load dt { color: var(--muted); font-size: 0.75rem; }
+.load dd { margin: 0; }
+.load output { font: 500 1.25rem/1.35 var(--font-figures); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.load .note { overflow: hidden; color: var(--muted); font-size: 0.75rem; text-overflow: ellipsis; white-space: nowrap; }
+.load .note[data-late] { color: var(--accent); }
+.load .dial { display: flex; align-items: center; gap: 0.5rem; }
+.load svg { flex: none; width: 2.25rem; height: 2.25rem; }
+.load svg circle { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.load svg line { stroke: var(--text); stroke-width: 2; stroke-linecap: round; }
+.load svg .tip { fill: var(--text); stroke: none; }
+.meter { position: relative; display: block; height: 0.25rem; margin: 0.1875rem 0 0.125rem; border-radius: 2px; background: var(--line); overflow: hidden; }
+.meter i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--muted); }
+.meter b { position: absolute; top: 0; bottom: 0; left: 0; width: 2px; background: var(--text); }
+.meter[data-late] i, .meter[data-late] b { background: var(--accent); }
+
+.panel {
+	display: grid;
+	align-content: start;
+	gap: 0.75rem;
+	min-height: 0;
+	padding-right: 0.25rem;
+	overflow-y: auto;
+	scrollbar-width: thin;
+	scrollbar-color: var(--line) transparent;
+}
+.group {
+	display: grid;
+	gap: 0.625rem;
+	min-width: 0;
+	margin: 0;
+	padding: 0.625rem 0.875rem 0.875rem;
+	border: 1px solid var(--line);
+	border-radius: 0.625rem;
+	background: var(--panel);
+}
+.group legend { padding: 0 0.375rem; font-size: 0.8125rem; font-weight: 700; }
+.group p { margin: 0; color: var(--muted); font-size: 0.78125rem; line-height: 1.5; }
+.field { display: grid; gap: 0.25rem; }
+.label { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; font-size: 0.8125rem; }
+.label output, .label .unit { color: var(--muted); font: 0.8125rem var(--font-figures); }
+.row { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0.5rem; }
+.row.keep { grid-auto-columns: auto; grid-template-columns: 1fr auto; align-items: center; }
+button {
+	min-height: 2.25rem;
+	padding: 0.375rem 0.625rem;
+	border: 1px solid var(--line);
+	border-radius: 0.5rem;
+	background: transparent;
+	color: var(--text);
+	font: inherit;
+	cursor: pointer;
+}
+button:hover:not(:disabled) { border-color: var(--muted); }
+button[aria-pressed='true'] { border-color: var(--accent); background: var(--accent); color: var(--on-accent); font-weight: 700; }
+button:disabled { opacity: 0.45; cursor: default; }
+:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
+.check { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8125rem; }
+.check input { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
+.segments {
+	display: grid;
+	grid-auto-flow: column;
+	grid-auto-columns: 1fr;
+	gap: 1px;
+	border: 1px solid var(--line);
+	border-radius: 0.5rem;
+	background: var(--line);
+	overflow: hidden;
+}
+.segments[data-columns='2'] { grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
+.segments label { position: relative; display: block; }
+.segments input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+.segments span { display: block; padding: 0.375rem 0.25rem; background: var(--panel); font-size: 0.8125rem; text-align: center; white-space: nowrap; }
+.segments input:checked + span { background: var(--accent); color: var(--on-accent); font-weight: 700; }
+.segments input:disabled + span { opacity: 0.45; }
+.segments input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -2px; }
+.bench { width: 100%; border-collapse: collapse; font-size: 0.78125rem; }
+.bench th { padding: 0 0 0.25rem 0.5rem; color: var(--muted); font-weight: 400; text-align: right; white-space: nowrap; }
+.bench td { padding: 0.1875rem 0 0.1875rem 0.5rem; border-top: 1px solid var(--line); font-family: var(--font-figures); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.bench th:first-child, .bench td:first-child { padding-left: 0; text-align: left; }
+.bench td:first-child { font-family: var(--font-ui); white-space: normal; }
+.figures { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.75rem; margin: 0; font-size: 0.8125rem; }
+.figures dt { color: var(--muted); }
+.figures dd { margin: 0; font-family: var(--font-figures); font-variant-numeric: tabular-nums; text-align: right; }
+
+.frame.round canvas { border-radius: 50%; }
+.ports { position: absolute; inset: 1px; width: calc(100% - 2px); height: calc(100% - 2px); overflow: visible; pointer-events: none; }
+.ports[hidden] { display: none; }
+.ports .pin { pointer-events: all; cursor: grab; touch-action: none; outline: none; }
+.ports .pin:active { cursor: grabbing; }
+.ports .hit { fill: transparent; }
+.ports .rim { fill: none; vector-effect: non-scaling-stroke; }
+.ports .rim.dark { stroke: #090c10; stroke-width: 4px; }
+.ports .rim.light { stroke: #f4f1e8; stroke-width: 1.75px; }
+.ports .pin.off .rim.light { stroke: #8b949e; }
+.ports .pin.dry .rim.light { stroke-dasharray: 4 3; }
+.ports .pin:focus-visible .rim.light { stroke: #ffd166; stroke-width: 3px; }
+.ports .fill path, .ports .fill circle { opacity: 0.88; }
+.ports .sign { fill: #f4f1e8; stroke: #090c10; stroke-width: 1px; vector-effect: non-scaling-stroke; paint-order: stroke; stroke-linejoin: round; }
+.ports .pin.off .sign { fill: #8b949e; }
+.ports .link { stroke: #f4f1e8; stroke-width: 1px; stroke-dasharray: 2 4; vector-effect: non-scaling-stroke; opacity: 0; }
+.ports.busy .link { opacity: 0.7; }
+.ports .tip { fill: #f4f1e8; stroke: #090c10; stroke-width: 3px; paint-order: stroke; font: 600 7px var(--font-figures); text-anchor: middle; opacity: 0; }
+.ports.busy .tip { opacity: 1; }
+.strip { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 0.375rem; height: 0.625rem; margin-right: 0.5rem; border: 1px solid var(--line); border-radius: 2px; overflow: hidden; vertical-align: -0.0625rem; }
+.strip i { background: transparent; }
+
+@media (max-width: 64rem) {
+	.workspace { grid-template-columns: minmax(0, 1fr) 19rem; gap: 1rem; }
+	.load { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+	.load > div:last-child { grid-column: span 2; }
+}
+@media (max-width: 45rem) {
+	html, body { height: auto; }
+	.app { height: auto; padding: 0.875rem 1rem 1.5rem; }
+	.masthead { flex-direction: column; gap: 0.5rem; }
+	.workspace { grid-template-columns: minmax(0, 1fr); }
+	.stage { grid-template-rows: auto auto auto; }
+	.frame-area { container-type: inline-size; min-height: 0; }
+	.frame { width: min(100%, 62vh); width: min(100cqw, 62vh); }
+	.load { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+	.load > div:first-child { grid-column: 1 / -1; }
+	.load > div:last-child { grid-column: auto; }
+	.panel { padding-right: 0; overflow: visible; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+	<header class="masthead">
+		<div>
+			<h1>陰的圧力の試作を画面で見る</h1>
+			<p>200 mm の閉じた容器（四角か円）に複数の液体（40×40 格子・粒子 <span id="particles">–</span> 個）。計算は CPU、表示は現行ラボと同じ液面表示です。</p>
+		</div>
+		<p class="badge" id="place">準備中</p>
+	</header>
+
+	<main class="workspace">
+		<section class="stage" aria-label="シミュレーション">
+			<div class="frame-area">
+				<div class="frame" id="frame">
+					<canvas id="box" aria-label="200 mm の閉じた容器で動く複数の液体のシミュレーション">WebGL2 対応ブラウザーが必要です。</canvas>
+					<svg class="ports" id="ports" viewBox="0 0 200 200" hidden></svg>
+					<p class="notice" id="notice" role="status">準備しています…</p>
+				</div>
+			</div>
+			<div class="under">
+				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります。入口と出口の丸は、つまんで動かせます。</p>
+				<ul class="legend" id="legend" aria-label="液体"></ul>
+			</div>
+			<dl class="load">
+				<div>
+					<dt>重力</dt>
+					<dd class="dial">
+						<svg viewBox="-20 -20 40 40" aria-hidden="true"><circle r="18" /><line id="pull-line" x1="0" y1="0" x2="0" y2="12" /><circle class="tip" id="pull-tip" cx="0" cy="12" r="2.6" /></svg>
+						<output id="pull">1.00 g</output>
+					</dd>
+				</div>
+				<div>
+					<dt>処理能力</dt>
+					<dd><output id="capacity">–</output></dd>
+					<dd class="note" id="capacity-note">等速に要る速さ＝1 倍</dd>
+				</div>
+				<div>
+					<dt>1 更新の計算</dt>
+					<dd><output id="update-time">–</output></dd>
+					<dd class="note"><span class="meter" id="update-meter"><i></i><b></b></span><span id="update-note">枠は 8.33 ms</span></dd>
+				</div>
+				<div>
+					<dt>刻み / 更新</dt>
+					<dd><output id="steps">–</output></dd>
+					<dd class="note" id="steps-note">–</dd>
+				</div>
+				<div>
+					<dt>進み方</dt>
+					<dd><output id="pace">–</output></dd>
+					<dd class="note" id="pace-note">–</dd>
+				</div>
+			</dl>
+		</section>
+
+		<aside class="panel" aria-label="操作">
+			<fieldset class="group">
+				<legend>再生</legend>
+				<div class="row">
+					<button type="button" id="pause" aria-pressed="false">一時停止</button>
+					<button type="button" id="restart">最初から</button>
+				</div>
+				<div class="field">
+					<span class="label" id="speed-label">速さ</span>
+					<div class="segments" id="speed" role="radiogroup" aria-labelledby="speed-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="awake-label">更新の合間</span>
+					<div class="segments" id="awake" role="radiogroup" aria-labelledby="awake-label"></div>
+					<p>端末は、合間に休むスレッドを遅く走らせます（測った端末で、同じ計算に 2〜5 倍の時間）。休まない は合間も回り続けて全力を出しますが、コアを 1 つ使い続けます。自動は、計算が重いあいだだけ回り続けます。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="helpers-label">手伝いのスレッド</span>
+					<div class="segments" id="helpers" role="radiogroup" aria-labelledby="helpers-label"></div>
+					<p id="threads-note"></p>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>動かす</legend>
+				<p>揺すりは箱を左右に振る加速度です。2 Hz 付近は液面の揺れと共鳴します。転がしは重力の向きを 4 秒で一周させます。</p>
+				<div class="row">
+					<button type="button" id="shake" aria-pressed="false">揺する</button>
+					<button type="button" id="tumble" aria-pressed="false">転がす</button>
+					<button type="button" id="kick">突き上げ</button>
+				</div>
+				<div class="field">
+					<label class="label" for="shake-strength">揺すりの強さ <output id="shake-strength-value" for="shake-strength">0.50 g</output></label>
+					<input id="shake-strength" type="range" min="0" max="2" step="0.05" value="0.5">
+				</div>
+				<div class="field">
+					<label class="label" for="shake-rate">揺すりの速さ <output id="shake-rate-value" for="shake-rate">2.0 Hz</output></label>
+					<input id="shake-rate" type="range" min="0.5" max="5" step="0.1" value="2">
+				</div>
+				<div class="row keep">
+					<label class="check" for="hold-tilt"><input id="hold-tilt" type="checkbox">指を離しても傾きを保つ</label>
+					<button type="button" id="level">真下に戻す</button>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>入口と出口</legend>
+				<p>入口はまわりの液体を吸い込み、管を通って、出口から出て重力で落ちます。出口は、シャワーヘッドのように出し方を切り替えられます。丸の色は、いま通っている液体です。液体は管と容器の合計で保たれます。</p>
+				<div class="row">
+					<button type="button" id="pump" aria-pressed="false">ポンプを回す</button>
+					<button type="button" id="swap-ports">入口と出口を入れ替える</button>
+				</div>
+				<div class="field">
+					<label class="label" for="pump-flow">流量 <output id="pump-flow-value" for="pump-flow">30 cm²/s</output></label>
+					<input id="pump-flow" type="range" min="5" max="60" step="5" value="30">
+				</div>
+				<div class="field">
+					<span class="label" id="inlet-size-label">入口が吸い込む半径 <span class="unit">mm</span></span>
+					<div class="segments" id="inlet-size" role="radiogroup" aria-labelledby="inlet-size-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="outlet-size-label">出口の半径 <span class="unit">mm</span></span>
+					<div class="segments" id="outlet-size" role="radiogroup" aria-labelledby="outlet-size-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="outlet-shower-label">出口の出し方</span>
+					<div class="segments" id="outlet-shower" role="radiogroup" aria-labelledby="outlet-shower-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="pipe-size-label">管の容積 <span class="unit">cm²</span></span>
+					<div class="segments" id="pipe-size" role="radiogroup" aria-labelledby="pipe-size-label"></div>
+				</div>
+				<dl class="figures">
+					<dt>入口</dt><dd id="inlet-now">–</dd>
+					<dt>出口</dt><dd id="outlet-now">–</dd>
+					<dt>管の中身</dt><dd><span class="strip" id="pipe-strip" aria-hidden="true"></span><span id="pipe-now">–</span></dd>
+				</dl>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>はじめの状態</legend>
+				<p>切り替えると最初からやり直します。<span id="arrangement-hint"></span></p>
+				<div class="field">
+					<span class="label" id="shape-label">容器の形</span>
+					<div class="segments" id="shape" role="radiogroup" aria-labelledby="shape-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="arrangement-label">はじめの並べ方</span>
+					<div class="segments" id="arrangement" role="radiogroup" aria-labelledby="arrangement-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="fill-label">液体の量</span>
+					<div class="segments" id="fill" role="radiogroup" aria-labelledby="fill-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="liquids-label">液体の組み合わせ</span>
+					<div class="segments" id="liquids" data-columns="2" role="radiogroup" aria-labelledby="liquids-label"></div>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>試作の調整</legend>
+				<p>動かしたまま変わります。</p>
+				<div class="field">
+					<span class="label" id="viscous-label">粘性</span>
+					<div class="segments" id="viscous" role="radiogroup" aria-labelledby="viscous-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="water-viscosity-label">水の粘性 <span class="unit">Pa·s</span></span>
+					<div class="segments" id="water-viscosity" role="radiogroup" aria-labelledby="water-viscosity-label"></div>
+					<p>0 は揺れの減衰がほとんど残りません。0.5 で現行ラボと同じくらいの減衰になります。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="slip-label">小さな粒の浮き沈み <span class="unit">秒</span></span>
+					<div class="segments" id="slip" role="radiogroup" aria-labelledby="slip-label"></div>
+					<p>格子より小さな粒が沈む・浮く速さです。長いほど速く分かれます。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="courant-label">1 刻みで進める距離 <span class="unit">格子</span></span>
+					<div class="segments" id="courant" role="radiogroup" aria-labelledby="courant-label"></div>
+					<p>短いほど刻みが増えて重くなります。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="step-cap-label">1 更新の刻み数</span>
+					<div class="segments" id="step-cap" data-columns="2" role="radiogroup" aria-labelledby="step-cap-label"></div>
+					<p>激しい動きのときの計算を抑えます。自動は、この端末で 1 更新が枠に収まらないときだけ 2 回まで絞ります。1 までは、強く揺すると液体がまばらになります。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="release-label">圧力の解き直し</span>
+					<div class="segments" id="release" role="radiogroup" aria-labelledby="release-label"></div>
+					<p>液体が引っ張られて壁や底から離れる場所を、1 刻みのなかで見つけ直す回数です。1 回までは激しい動きで 1 割前後軽くなり、測った範囲では液体の詰まり方は 3 回までと変わりません。なしは最大 2 割軽くなりますが、離れる反応が 1 刻みぶん遅れ、向きが急に変わった直後や突き上げの直後に液体がまばらになります。</p>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>描画</legend>
+				<div class="field">
+					<span class="label" id="view-label">描画方式</span>
+					<div class="segments" id="view" role="radiogroup" aria-labelledby="view-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="scale-label">解像度</span>
+					<div class="segments" id="scale" role="radiogroup" aria-labelledby="scale-label"></div>
+				</div>
+				<p id="view-note" hidden>この端末は液面表示に要る機能がないため、粒子で表示しています。</p>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>計測</legend>
+				<p>決まった 6 場面（3 液体・70%。四角の容器で 4 つ、円い容器の揺らし、ポンプ）を「試作の調整」のいまの設定で測ります。終わると元の場面を最初から始めます。</p>
+				<div class="field">
+					<span class="label">全力で</span>
+					<p>時計に合わせず全力で計算します。十数秒かかります。台帳の表と比べるときは「1 更新の刻み数」を「制限なし」にします。</p>
+					<div class="row">
+						<button type="button" id="bench">全力で計測する</button>
+					</div>
+					<table class="bench" id="bench-table" hidden>
+						<thead><tr><th scope="col">場面</th><th scope="col">処理能力</th><th scope="col">1 更新 ms</th><th scope="col">刻み</th></tr></thead>
+						<tbody id="bench-rows"></tbody>
+					</table>
+					<p id="bench-note" hidden></p>
+				</div>
+				<div class="field">
+					<span class="label">時計に合わせて</span>
+					<p>ふだんの再生と同じく 1 秒に 120 更新で進め、場面ごとに、更新の合間を 休む・休まない・自動 の 3 通りで続けて測ります。1 分あまりかかります。休む の処理能力が 休まない より低い端末は、休むスレッドを遅く走らせています。</p>
+					<div class="row">
+						<button type="button" id="bench-paced">時計に合わせて計測する</button>
+					</div>
+					<table class="bench" id="paced-table" hidden>
+						<thead><tr><th scope="col">場面・合間</th><th scope="col">処理能力</th><th scope="col">1 更新 ms</th><th scope="col">刻み</th><th scope="col">進み</th></tr></thead>
+						<tbody id="paced-rows"></tbody>
+					</table>
+					<p id="paced-note" hidden></p>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>数値</legend>
+				<dl class="figures">
+					<dt>経過時間</dt><dd id="elapsed">–</dd>
+					<dt>圧力の反復</dt><dd id="iterations">–</dd>
+					<dt>純度</dt><dd id="purity">–</dd>
+					<dt>液体の速さ</dt><dd id="rms">–</dd>
+					<dt>表示</dt><dd id="display">–</dd>
+					<dt>更新の合間</dt><dd id="waiting">–</dd>
+					<dt>スレッド</dt><dd id="threads">–</dd>
+					<dt>版</dt><dd id="revision">–</dd>
+				</dl>
+				<p>処理能力と 1 更新の計算は、直近 2 秒ぶん（240 更新）の計算時間です。表示にかかる時間は含みません。純度は、近くの粒子のうち同じ液体が占める割合です。</p>
+			</fieldset>
+		</aside>
+	</main>
+</div>
+
+<script type="module" id="solver">
+/*@@SOLVER@@*/
+globalThis.implicitPressure = typeof createSimulation === 'function' ? { createSimulation, MEMORY_BYTES } : null;
+</script>
+
+<script type="module">
+/** Display colours of the liquids, in the order of the lab's channels (shaders.ts: r, g, a). */
+const LIQUIDS = [
+	{ id: 'oil', label: '油', color: [0.96, 0.72, 0.2] },
+	{ id: 'water', label: '水', color: [0.12, 0.48, 0.88] },
+	{ id: 'syrup', label: 'シロップ', color: [0.86, 0.2, 0.42] }
+];
+const UPDATE_MS = 1000 / 120;
+
+/**
+ * Advances the solver in step with the clock and reports what that cost. It runs in a worker (its text
+ * is appended to the solver's) and, where a worker cannot be made, on the page's own thread, so it uses
+ * nothing from outside itself.
+ * Messages in: tune, motion, pace, kick, scene, pipes, bench. Messages out: scene, frame, report, failed, bench.
+ */
+function engine(createSimulation, send) {
+	const G = 9.81;
+	const UPDATE = 1 / 120;
+	// The lab's motion model (si-liquids-motion.ts): one turn of gravity per 4 s, a jolt of 3 g for 0.05 s.
+	const TUMBLE_SECONDS = 4;
+	const KICK_G = 3;
+	const KICK_SECONDS = 0.05;
+	/** Updates behind the clock at which simulated time gives way instead of piling work up. */
+	const MOST_OWED = 4;
+	/** Updates the timing covers: two simulated seconds. */
+	const WINDOW = 240;
+	const REPORT_MS = 500;
+	/** Of the 8.33 ms an update may take, what the automatic step cap plans to use. */
+	const BUDGET_MS = 7;
+	// The automatic way of waiting (ledger records 18 and 19). A device runs a thread that sleeps between
+	// its updates slowly: the same update took 2 to 5 times as long on a phone, and up to 2.5 times on a
+	// desktop, as when the thread kept polling. So the engine polls while the work is heavy and sleeps
+	// while it is light.
+	/**
+	 * Smoothed compute time of an update above which the engine stops sleeping: three quarters of what
+	 * an update may take. It is the safety net, not the usual way in. A sleeping phone spends about half
+	 * of an update's time even on a liquid at rest (3.9 to 4.2 ms; with the threshold at half it polled
+	 * through three quarters of a still scene, record 19), so the time says little about the work. What
+	 * tells heavy work first is that the steps reach the automatic cap (see `judge`).
+	 */
+	const HEAVY_MS = 1000 * UPDATE * 0.75;
+	/**
+	 * What the work in hand may take after a sleep for the engine, polling, to go back to sleeping: four
+	 * fifths of HEAVY_MS, so that sleeping does not bring it straight back. The engine reckons that time
+	 * from what a step costs it after a sleep and while polling (see `sleepPenalty`).
+	 */
+	const RESTFUL_MS = 0.8 * HEAVY_MS;
+	/** The penalty the engine assumes before it has measured both: at rest the phone took 5.6 times as long. */
+	const PENALTY_ASSUMED = 6;
+	/** Updates the work has to stay that light before the engine sleeps again: two seconds, at most sixteen. */
+	const CALM_UPDATES = 240, CALM_MOST = 1920;
+	/** Sleeping that lasted under four seconds was begun too early; thirty seconds of it clear the record. */
+	const BOUNCE_UPDATES = 480, SETTLED_UPDATES = 3600;
+	// The measurement: three liquids at 70% through the scenes of the ledger's tables (the solver's own
+	// schedules), then the hard shake of record 16. The first part only warms up.
+	const BENCH = [
+		{ id: 'warm', seconds: 0.5, scenario: 'rotating' },
+		{ id: 'rest', seconds: 3, scenario: 'down' },
+		{ id: 'shake', seconds: 4, scenario: 'shake' },
+		{ id: 'rotating', seconds: 4, scenario: 'rotating' },
+		{ id: 'hard', seconds: 4, scenario: 'down', shakeG: 2, shakeHz: 0.8 },
+		// Record 22: the round wall under the same shake as `shake`, and a pump that lifts liquid from the
+		// bottom of the box to an outlet in the air, where it falls back.
+		{ id: 'round', seconds: 3, scenario: 'shake', shape: 'circle' },
+		{ id: 'pump', seconds: 3, scenario: 'down', pipes: [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }] }
+	];
+	/** Seconds over which what passes a port is averaged before the page colours the port by it. */
+	const FLOW_SECONDS = 0.3;
+	// Helper threads (record 22): how many of those that have joined are put to work is tried out while
+	// the work is heavy. A trial runs every count for TRIAL_UPDATES updates, from all of them down to
+	// none, and the fewest that come within 3% of the best are used until the next trial.
+	const TRIAL_UPDATES = 30, TRIAL_EVERY = 2400;
+	/**
+	 * The parts of one measurement and how each waits: `none` computes without looking at the clock;
+	 * `rest`, `poll` and `auto` keep to it at 120 updates a second, sleeping between updates, polling,
+	 * or choosing between the two as the engine does by itself. By the clock every scene runs the three
+	 * ways back to back, so they are compared in the same state of the device.
+	 */
+	function benchPlan(paced) {
+		if (!paced) return BENCH.map((part) => ({ ...part, wait: 'none' }));
+		const plan = [{ ...BENCH[0], wait: 'none' }];
+		for (const part of BENCH.slice(1)) plan.push({ ...part, wait: 'rest' }, { ...part, wait: 'poll' }, { ...part, wait: 'auto' });
+		return plan;
+	}
+
+	let simulation = null;
+	let tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: false, releaseRounds: 3, helpers: 'auto' };
+	/**
+	 * The helper threads at work. They follow the engine's own way of waiting: while it polls (the work
+	 * is heavy) they keep watch between jobs, each on a core of its own; while it sleeps between updates
+	 * they sleep too and the engine works alone. `costs[k]` is what the two shared loops cost per step
+	 * with k helpers, in ms, as the last trial found.
+	 */
+	const crew = { working: 0, watching: false, best: 0, costs: [], trial: null, since: 0 };
+	/**
+	 * Compute time of one step on this device, smoothed, in ms: what the automatic step cap goes by. It
+	 * is kept apart for updates that came after a sleep and after polling, because the same step is
+	 * several times slower after a sleep (record 18): one figure for both took half a second to follow a
+	 * change of the way of waiting, and the cap of the slow way cut the first steps of the fast one (record 19).
+	 */
+	const stepMs = { asleep: null, awake: null };
+	const stepCount = { asleep: 0, awake: 0 };
+	/** Whether the tick that runs now came without a sleep before it (set by `again`). */
+	let polled = false;
+	let bench = null;
+	/** The pipes the page has set (the solver's `pipes.set`): every scene it starts gets them. */
+	let piping = [];
+	/** What passes each port per liquid, smoothed, with what the pipes hold: for the page to draw the ports by. */
+	let flowing = null;
+	/** The solver's count of exchanges when the particles' liquids were last sent. */
+	let shownExchanges = 0;
+	/** `tilt` is the lab's: the direction that is down, y pointing down the screen, at most 1 g long. */
+	let motion = { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: false };
+	let running = true, speed = 1, failed = false;
+	// How the engine waits for the next update: `false` sleeps, `true` polls (a core kept busy), and
+	// 'auto' polls only while the work is heavy (see HEAVY_MS).
+	let awake = false;
+	/** What the automatic way of waiting has seen of the running scene. */
+	let watch = watcher();
+	const channel = typeof MessageChannel === 'function' ? new MessageChannel() : null;
+	let owed = 0, last = performance.now();
+	// The shake and the turn advance with simulated time from the moment they are switched on, so
+	// neither starts with a jump and changing the rate does not move the phase.
+	let clock = 0, shakePhase = 0, shakeFresh = true, turn = 0, turnFresh = true;
+	let kickPending = false, kickUntil = -1;
+	const pull = [0, -G];
+	const durations = new Float64Array(WINDOW), stepCounts = new Uint16Array(WINDOW);
+	let recorded = 0, mark = null;
+
+	/** Body force for the step that starts at `time`, in the solver's frame (m/s^2, y up). */
+	function gravityAt(time) {
+		const passed = time - clock;
+		clock = time;
+		let [x, y] = motion.tilt;
+		if (motion.tumbling) {
+			if (turnFresh) turnFresh = false; else turn += (2 * Math.PI * passed) / TUMBLE_SECONDS;
+			const cosine = Math.cos(turn), sine = Math.sin(turn);
+			[x, y] = [x * cosine + y * sine, y * cosine - x * sine];
+		} else { turn = 0; turnFresh = true; }
+		if (motion.shakeG > 0) {
+			if (shakeFresh) shakeFresh = false; else shakePhase += 2 * Math.PI * motion.shakeHz * passed;
+			x += motion.shakeG * Math.sin(shakePhase);
+		} else { shakePhase = 0; shakeFresh = true; }
+		if (time < kickUntil - 1e-9) y -= KICK_G;
+		pull[0] = x * G;
+		pull[1] = -y * G;
+		return pull;
+	}
+
+	/** What the automatic way of waiting keeps: whether it polls now, the smoothed time of an update, and how long calm has to last. */
+	function watcher() {
+		return { polling: false, load: null, calm: 0, calmNeeded: CALM_UPDATES, slept: 0, polledBefore: false };
+	}
+
+	/**
+	 * After an update, decides how the automatic way waits for the next. `bound` says the update took
+	 * as many steps as the automatic cap allows: the engine polls before it lets the cap thin the liquid out.
+	 */
+	function judge(seen, ms, bound) {
+		seen.load = seen.load === null ? ms : seen.load + 0.1 * (ms - seen.load);
+		if (seen.polling) {
+			seen.calm = seen.load * sleepPenalty() < RESTFUL_MS ? seen.calm + 1 : 0;
+			if (seen.calm >= seen.calmNeeded) { seen.polling = false; seen.slept = 0; }
+			return;
+		}
+		seen.slept += 1;
+		if (seen.slept >= SETTLED_UPDATES) seen.calmNeeded = CALM_UPDATES;
+		if (!(seen.load > HEAVY_MS) && !bound) return;
+		// Back so soon: it went to sleep too early, so next time the calm has to last twice as long.
+		if (seen.polledBefore && seen.slept < BOUNCE_UPDATES) seen.calmNeeded = Math.min(CALM_MOST, 2 * seen.calmNeeded);
+		seen.polling = true; seen.polledBefore = true; seen.calm = 0;
+	}
+
+	/**
+	 * The automatic cap: as many steps per update as fit the budget on this device, but never fewer than
+	 * two, because one step per update lets the liquid thin out under a hard shake (ledger record 16).
+	 * No cap while eight or more fit.
+	 */
+	function automaticCap() {
+		const known = stepNow();
+		if (known === null || !(known > 0)) return 0;
+		const fit = Math.floor(BUDGET_MS / known);
+		return fit >= 8 ? 0 : Math.max(2, fit);
+	}
+
+	/**
+	 * How many times longer a step takes on this device after a sleep than while polling. Steps after a
+	 * sleep are mostly those of a liquid at rest, because anything heavier sends the engine polling, and
+	 * so are the polled ones by the time the engine thinks of sleeping: like is compared with like. A
+	 * device that loses nothing by sleeping (1) goes back to sleep under any work it can sleep through.
+	 */
+	function sleepPenalty() {
+		const { asleep, awake } = stepMs;
+		return asleep > 0 && awake > 0 ? Math.min(8, Math.max(1, asleep / awake)) : PENALTY_ASSUMED;
+	}
+
+	/** What a step costs in the way the engine waits right now; before it has been measured, in the other way. */
+	function stepNow() {
+		return stepMs[polled ? 'awake' : 'asleep'] ?? stepMs[polled ? 'asleep' : 'awake'];
+	}
+
+	function applyTuning(of = simulation) {
+		if (!of) return;
+		const { options } = of;
+		options.driftSeconds = tuning.driftSeconds;
+		options.courant = tuning.courant;
+		options.releaseRounds = tuning.releaseRounds;
+		options.stepsAtMost = tuning.capAutomatic ? automaticCap() : tuning.stepsAtMost;
+		options.viscosityScale = tuning.viscosityScale;
+		for (const { name } of of.kinds) of.setViscosity(name, name === 'water' ? tuning.waterViscosity : of.liquids[name].viscosity);
+	}
+
+	/** A simulation with the tuning in force. */
+	function build(scene, pipesOf = []) {
+		const made = createSimulation({ ...scene, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
+		applyTuning(made);
+		if (pipesOf.length > 0) made.pipes.set(pipesOf);
+		return made;
+	}
+
+	/**
+	 * Reads what has passed the ports of `of` since the last time and keeps, per port and liquid, the
+	 * rate in m^2/s smoothed over FLOW_SECONDS of simulated time.
+	 */
+	function watchPorts(of) {
+		const now = of.pipes.read();
+		if (now.ports.length === 0) { flowing = null; return; }
+		if (!flowing || flowing.of !== of || flowing.rates.length !== now.ports.length) {
+			flowing = { of, time: of.time, passed: now.ports.map((port) => port.passed), rates: now.ports.map((port) => port.passed.map(() => 0)) };
+		}
+		const seconds = of.time - flowing.time;
+		if (seconds > 0) {
+			const blend = 1 - Math.exp(-seconds / FLOW_SECONDS), area = of.box.spacing * of.box.spacing;
+			now.ports.forEach((port, m) => port.passed.forEach((count, kind) => {
+				flowing.rates[m][kind] += blend * (((count - flowing.passed[m][kind]) * area) / seconds - flowing.rates[m][kind]);
+			}));
+			flowing.time = of.time;
+			flowing.passed = now.ports.map((port) => port.passed);
+		}
+		flowing.asked = now.ports.map((port) => port.asked);
+		flowing.held = now.pipes.map((pipe) => pipe.held * of.box.spacing * of.box.spacing);
+	}
+
+	// The arrays below reach the page as copies. Handing a buffer over instead (a transfer) detaches it,
+	// and in engines that then guard every array access of this thread against detached buffers, the
+	// solver's loops ran 1.5 times slower (Node 22; ledger record 17). A copy of 36 kB per frame is nothing.
+	/** Tells the page which particles it is about to be sent. */
+	function announce(of) {
+		const kind = Uint8Array.from(of.state.kind);
+		shownExchanges = of.state.exchanges;
+		flowing = null;
+		send({
+			type: 'scene', particles: of.state.n, box: of.box, kind,
+			liquids: of.kinds.map(({ name, density }) => ({ name, density, viscosity: of.liquids[name].viscosity }))
+		});
+	}
+
+	function frame(of = simulation) {
+		const { n, x, y } = of.state;
+		const positions = new Float32Array(2 * n);
+		for (let p = 0; p < n; p += 1) { positions[2 * p] = x[p]; positions[2 * p + 1] = y[p]; }
+		const message = { type: 'frame', time: of.time, positions, gravity: [pull[0] / G, pull[1] / G] };
+		// A pipe has taken particles out or put some in: the page needs the liquids of the particles anew.
+		if (of.state.exchanges !== shownExchanges) { shownExchanges = of.state.exchanges; message.kind = Uint8Array.from(of.state.kind); }
+		if (flowing && flowing.of === of) {
+			message.flow = { rates: flowing.rates, asked: flowing.asked, held: flowing.held, content: flowing.held.map((_, pipe) => of.pipes.content(pipe, 16)) };
+		}
+		send(message);
+	}
+
+	function start(scene) {
+		simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: scene.fill, shape: scene.shape ?? 'box' }, piping);
+		failed = false;
+		owed = 0; last = performance.now();
+		clock = 0; shakePhase = 0; shakeFresh = true; turn = 0; turnFresh = true;
+		kickPending = false; kickUntil = -1;
+		recorded = 0; mark = null;
+		watch = watcher();
+		gravityAt(0);
+		// The first call above only reads the state of the motion; it must not count as a step taken.
+		shakeFresh = true; turnFresh = true;
+		announce(simulation);
+		frame();
+	}
+
+	/**
+	 * One update of `of`: its compute time in ms, its steps and whether the automatic cap cut it short,
+	 * or null when the solver gave up.
+	 */
+	/** Before an update: puts the helpers to work if the engine came here without a sleep, and sends them to sleep if not. */
+	function standBy(of) {
+		const helpers = tuning.helpers === 0 ? 0 : of.threads.helpers;
+		let want = 0;
+		if (polled && helpers > 0) {
+			if (crew.costs.length !== helpers + 1) { crew.costs = new Array(helpers + 1).fill(null); crew.trial = null; crew.best = helpers; crew.since = TRIAL_EVERY; }
+			if (!crew.trial && crew.since >= TRIAL_EVERY) crew.trial = { count: helpers, left: TRIAL_UPDATES, ms: 0, steps: 0 };
+			want = crew.trial ? crew.trial.count : crew.best;
+		}
+		// Helpers keep watch only while some of them work: where the trial found that none helps, all sleep.
+		const watch = want > 0;
+		if (want !== crew.working || watch !== crew.watching) { of.threads.use(want, watch); crew.working = want; crew.watching = watch; }
+	}
+
+	/** After an update that took `ms` in the two shared loops over `steps` steps: what the trial in hand has learnt. */
+	function learn(ms, steps) {
+		const trial = crew.trial;
+		if (!trial) { if (polled) crew.since += 1; return; }
+		// The first updates after a change still pay for it (threads waking up, memory moving between cores).
+		if (trial.left <= TRIAL_UPDATES - 5) { trial.ms += ms; trial.steps += steps; }
+		trial.left -= 1;
+		if (trial.left > 0) return;
+		crew.costs[trial.count] = trial.ms / trial.steps;
+		if (trial.count > 0) { crew.trial = { count: trial.count - 1, left: TRIAL_UPDATES, ms: 0, steps: 0 }; return; }
+		crew.trial = null;
+		crew.since = 0;
+		const least = Math.min(...crew.costs);
+		crew.best = crew.costs.findIndex((cost) => cost <= 1.03 * least);
+	}
+
+	function advance(of, pullAt) {
+		if (tuning.capAutomatic) of.options.stepsAtMost = automaticCap();
+		standBy(of);
+		const shared = of.spent.transfer + of.spent.advect;
+		const before = performance.now();
+		let steps;
+		try { steps = of.update(pullAt); } catch (error) {
+			failed = true;
+			send({ type: 'failed', message: String(error?.message ?? error) });
+			return null;
+		}
+		const ms = performance.now() - before;
+		learn(of.spent.transfer + of.spent.advect - shared, steps);
+		// The plain mean of the first twenty updates of a kind, then a moving one.
+		const kind = polled ? 'awake' : 'asleep';
+		stepCount[kind] += 1;
+		stepMs[kind] = stepMs[kind] === null ? ms / steps : stepMs[kind] + Math.max(0.05, 1 / stepCount[kind]) * (ms / steps - stepMs[kind]);
+		return { ms, steps, bound: tuning.capAutomatic && of.options.stepsAtMost > 0 && steps >= of.options.stepsAtMost };
+	}
+
+	function benchNext() {
+		bench.index += 1;
+		if (bench.index >= bench.plan.length) {
+			const { results, paced } = bench;
+			bench = null;
+			send({ type: 'bench', done: true, paced, results });
+			return;
+		}
+		const part = bench.plan[bench.index];
+		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, scenario: part.scenario, shape: part.shape ?? 'box' }, part.pipes ?? []);
+		bench.simulation = of;
+		bench.pullAt = part.shakeG
+			? (time) => { pull[0] = part.shakeG * G * Math.sin(2 * Math.PI * part.shakeHz * time); pull[1] = -G; return pull; }
+			: (time) => { const scheduled = of.scheduledGravity(time); pull[0] = scheduled[0]; pull[1] = scheduled[1]; return pull; };
+		bench.durations = [];
+		bench.counts = [];
+		bench.watch = watcher();
+		bench.polled = 0;
+		bench.helped = 0;
+		bench.owed = 0;
+		bench.started = bench.last = performance.now();
+		announce(of);
+		send({ type: 'bench', done: false, paced: bench.paced, index: bench.index, id: part.id, wait: part.wait });
+	}
+
+	/** The next stretch of the measurement: a tenth of a second at full speed, or the updates the clock has come to owe. */
+	function benchRun() {
+		const part = bench.plan[bench.index], of = bench.simulation;
+		const unfinished = () => of.time < part.seconds - 1e-9;
+		let advanced = false;
+		if (part.wait === 'none') {
+			const until = performance.now() + 100;
+			while (unfinished()) {
+				const took = advance(of, bench.pullAt);
+				if (!took) { bench = null; return; }
+				bench.durations.push(took.ms);
+				bench.counts.push(took.steps);
+				bench.helped += crew.working;
+				advanced = true;
+				if (performance.now() >= until) break;
+			}
+		} else {
+			// As the engine paces a scene: what the clock owes, and no more than MOST_OWED updates of it.
+			const now = performance.now();
+			bench.owed = Math.min(bench.owed + Math.min(now - bench.last, 100) / 1000, MOST_OWED * UPDATE);
+			bench.last = now;
+			while (bench.owed >= UPDATE && unfinished()) {
+				const took = advance(of, bench.pullAt);
+				if (!took) { bench = null; return; }
+				bench.durations.push(took.ms);
+				bench.counts.push(took.steps);
+				bench.helped += crew.working;
+				if (part.wait === 'auto') { if (bench.watch.polling) bench.polled += 1; judge(bench.watch, took.ms, took.bound); }
+				bench.owed -= UPDATE;
+				advanced = true;
+			}
+		}
+		if (advanced) { if (part.pipes) watchPorts(of); frame(of); }
+		if (unfinished()) return;
+		if (part.id !== 'warm') {
+			const sorted = [...bench.durations].sort((a, b) => a - b), updates = sorted.length;
+			bench.results.push({
+				id: part.id, wait: part.wait, updates,
+				secondsPerSecond: sorted.reduce((sum, ms) => sum + ms, 0) / 1000 / (updates * UPDATE),
+				median: sorted[updates >> 1], p95: sorted[Math.min(updates - 1, Math.floor(updates * 0.95))],
+				steps: bench.counts.reduce((sum, count) => sum + count, 0) / updates, most: Math.max(...bench.counts),
+				iterations: of.stats.iterations / of.stats.steps,
+				// Simulated seconds per second of the clock: 1 where the pace was kept.
+				pace: part.wait === 'none' ? null : (updates * UPDATE * 1000) / (performance.now() - bench.started),
+				// Share of the updates before which the engine polled instead of sleeping.
+				polled: part.wait === 'auto' ? bench.polled / updates : part.wait === 'rest' ? 0 : 1,
+				// Helper threads at work, averaged over the updates.
+				helpers: bench.helped / updates
+			});
+		}
+		benchNext();
+	}
+
+	/** Share of the particles within two spacings that are the same liquid, averaged per liquid (the lab's purity). */
+	function purity() {
+		const { n, x, y, kind } = simulation.state;
+		const { size, spacing } = simulation.box;
+		const radius = 2 * spacing, radius2 = radius * radius, side = Math.ceil(size / radius);
+		const starts = new Uint32Array(side * side + 1), bucket = new Uint32Array(n);
+		for (let p = 0; p < n; p += 1) {
+			bucket[p] = Math.min(side - 1, Math.floor(y[p] / radius)) * side + Math.min(side - 1, Math.floor(x[p] / radius));
+			starts[bucket[p] + 1] += 1;
+		}
+		for (let c = 0; c < side * side; c += 1) starts[c + 1] += starts[c];
+		const cursor = starts.slice(0, side * side), sorted = new Uint32Array(n);
+		for (let p = 0; p < n; p += 1) sorted[cursor[bucket[p]]++] = p;
+		const shares = simulation.kinds.map(() => 0), members = simulation.kinds.map(() => 0);
+		for (let p = 0; p < n; p += 1) {
+			const bx = bucket[p] % side, by = (bucket[p] - bx) / side;
+			let same = 0, all = 0;
+			for (let oy = Math.max(0, by - 1); oy <= Math.min(side - 1, by + 1); oy += 1) {
+				for (let ox = Math.max(0, bx - 1); ox <= Math.min(side - 1, bx + 1); ox += 1) {
+					for (let entry = starts[oy * side + ox]; entry < starts[oy * side + ox + 1]; entry += 1) {
+						const other = sorted[entry], dx = x[other] - x[p], dy = y[other] - y[p];
+						if (dx * dx + dy * dy >= radius2) continue;
+						all += 1;
+						if (kind[other] === kind[p]) same += 1;
+					}
+				}
+			}
+			shares[kind[p]] += same / all;
+			members[kind[p]] += 1;
+		}
+		return simulation.kinds.map(({ name }, index) => ({ name, value: members[index] > 0 ? shares[index] / members[index] : null }));
+	}
+
+	function report(now) {
+		const { stats, state } = simulation;
+		const kept = Math.min(recorded, WINDOW);
+		const sorted = Array.from(durations.subarray(0, kept)).sort((a, b) => a - b);
+		let total = 0, stepTotal = 0, stepMost = 0, speed2 = 0;
+		for (let index = 0; index < kept; index += 1) {
+			total += durations[index];
+			stepTotal += stepCounts[index];
+			if (stepCounts[index] > stepMost) stepMost = stepCounts[index];
+		}
+		for (let p = 0; p < state.n; p += 1) speed2 += state.vx[p] * state.vx[p] + state.vy[p] * state.vy[p];
+		const previous = mark;
+		mark = { wall: now, time: simulation.time, steps: stats.steps, iterations: stats.iterations };
+		const steps = previous ? stats.steps - previous.steps : 0;
+		send({
+			type: 'report',
+			time: simulation.time,
+			update: kept > 0 ? { mean: total / kept, median: sorted[kept >> 1], p95: sorted[Math.min(kept - 1, Math.floor(kept * 0.95))] } : null,
+			steps: kept > 0 ? { mean: stepTotal / kept, most: stepMost } : null,
+			iterations: steps > 0 ? (stats.iterations - previous.iterations) / steps : null,
+			// Simulated and wall seconds since the last report, for the page to judge whether the clock is kept.
+			advanced: previous && running && !failed ? { simulated: simulation.time - previous.time, wall: (now - previous.wall) / 1000 } : null,
+			// The cap the automatic setting has chosen for this device (0: none), and what it measured.
+			cap: tuning.capAutomatic ? simulation.options.stepsAtMost : null,
+			stepMs: stepNow(),
+			// How the engine waits between updates right now, and whether that was its own choice.
+			waiting: { polling: awake === 'auto' ? watch.polling : awake, automatic: awake === 'auto' },
+			// Helper threads: how many have joined, how many work right now, and what the last trial found (ms per step with 0, 1, ... helpers).
+			threads: { helpers: simulation.threads.helpers, working: crew.working, allowed: tuning.helpers !== 0, costs: crew.costs },
+			purity: purity(),
+			speed: Math.sqrt(speed2 / state.n)
+		});
+	}
+
+	/**
+	 * Runs `tick` again: at once where the engine is to poll (a measurement at full speed or of polling,
+	 * `awake` while running, or the automatic way while the work is heavy), otherwise after a sleep.
+	 */
+	function again() {
+		const wait = bench ? bench.plan[bench.index].wait : null;
+		const busy = bench
+			? wait === 'none' || wait === 'poll' || (wait === 'auto' && bench.watch.polling)
+			: (awake === 'auto' ? watch.polling : awake) && running && simulation && !failed;
+		polled = Boolean(channel && busy);
+		// About to sleep: the helpers are sent to sleep now, not when the next update comes (there may be none).
+		if (!polled && crew.watching) { (bench ? bench.simulation : simulation)?.threads.use(0, false); crew.working = 0; crew.watching = false; }
+		if (polled) channel.port2.postMessage(0);
+		else setTimeout(tick, wait === 'none' ? 0 : 1);
+	}
+
+	function tick() {
+		if (bench) {
+			benchRun();
+			last = performance.now();
+			again();
+			return;
+		}
+		const now = performance.now();
+		// A tab that was away does not owe the time it missed.
+		const elapsed = Math.min(now - last, 100) / 1000;
+		last = now;
+		if (simulation && running && !failed) {
+			owed = Math.min(owed + elapsed * speed, MOST_OWED * UPDATE);
+			let advanced = false;
+			while (owed >= UPDATE && !failed) {
+				if (kickPending) { kickPending = false; kickUntil = simulation.time + KICK_SECONDS; }
+				const took = advance(simulation, gravityAt);
+				if (took) {
+					durations[recorded % WINDOW] = took.ms; stepCounts[recorded % WINDOW] = took.steps; recorded += 1;
+					// At half speed an update has twice the time, so its work weighs half as much.
+					if (awake === 'auto') judge(watch, took.ms * speed, took.bound);
+				}
+				owed -= UPDATE;
+				advanced = true;
+			}
+			if (advanced && !failed) { if (piping.length > 0) watchPorts(simulation); frame(); }
+		}
+		// While nothing moves one report is enough: the next comes when the pace or the scene changes.
+		if (simulation && !failed && (running || mark === null) && now - (mark?.wall ?? -Infinity) >= REPORT_MS) report(now);
+		again();
+	}
+	if (channel) channel.port1.onmessage = tick;
+	setTimeout(tick, 1);
+
+	return (message) => {
+		if (message.type === 'tune') { tuning = { ...tuning, ...message.values }; applyTuning(); }
+		else if (message.type === 'motion') motion = message.motion;
+		else if (message.type === 'pace') {
+			const way = message.awake === 'auto' ? 'auto' : Boolean(message.awake);
+			if (way !== awake) watch = watcher();
+			running = message.running; speed = message.speed; awake = way;
+			last = performance.now(); owed = 0; mark = null;
+		}
+		else if (message.type === 'kick') kickPending = true;
+		else if (message.type === 'pipes') {
+			piping = message.pipes;
+			if (simulation && !bench && !failed) {
+				try { simulation.pipes.set(piping); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// Shown at once, also while the simulation is paused.
+				watchPorts(simulation);
+				frame();
+			}
+		}
+		else if (message.type === 'scene') { bench = null; start(message); }
+		else if (message.type === 'bench' && !bench) {
+			// The solver keeps one box, so the measurement takes the scene's over: the page starts a scene again when it ends.
+			simulation = null;
+			failed = false;
+			bench = { paced: Boolean(message.paced), plan: benchPlan(Boolean(message.paced)), index: -1, results: [] };
+			benchNext();
+		}
+	};
+}
+
+// The lab's liquid view (shaders.ts: fluidSplatVertexMain, fluidSplatFragmentMain,
+// fluidCompositeFragmentMain, palette variant), in GLSL. Every particle adds its area through a
+// kernel two spacings wide into a half-float texture, with mirror images across the nearest walls so
+// the sum is not cut off there; the 0.5 level of the sum is the liquid's surface. The prototype's
+// particles keep their area, so the lab's per-particle volume ratio is 1 here, and its y points up.
+const SPLAT_VERTEX = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_corner;
+layout(location = 1) in vec2 a_position;
+layout(location = 2) in float a_channel;
+uniform float u_size;
+uniform float u_kernel;
+uniform float u_area;
+// 1 inside the round wall (the largest circle in the box), and the unit vector along gravity (zero without gravity).
+uniform float u_round;
+uniform vec2 u_down;
+out vec2 v_offset;
+flat out vec4 v_weights;
+const float PI = 3.14159265358979;
+void main() {
+	int mirror = gl_InstanceID & 3;
+	bool mirrorX = mirror == 1 || mirror == 3;
+	bool mirrorY = mirror == 2 || mirror == 3;
+	vec2 nearest = vec2(a_position.x < 0.5 * u_size ? 0.0 : u_size, a_position.y < 0.5 * u_size ? 0.0 : u_size);
+	vec2 wallDistance = abs(a_position - nearest);
+	vec2 fromCentre = a_position - vec2(0.5 * u_size);
+	float away = length(fromCentre);
+	bool skip = u_round > 0.5
+		? mirror > 1 || (mirror == 1 && (0.5 * u_size - away >= u_kernel || away < 1.0e-9))
+		: (mirrorX && wallDistance.x >= u_kernel) || (mirrorY && wallDistance.y >= u_kernel);
+	if (skip) {
+		gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+		v_offset = vec2(0.0);
+		v_weights = vec4(0.0, 0.0, 0.0, 1.0);
+		return;
+	}
+	vec2 center = vec2(
+		mirrorX ? 2.0 * nearest.x - a_position.x : a_position.x,
+		mirrorY ? 2.0 * nearest.y - a_position.y : a_position.y
+	);
+	if (u_round > 0.5) {
+		center = a_position;
+		if (mirror == 1) {
+			// One image in the round wall, placed as the solver places it: level with the particle
+			// (across gravity) where the wall leans, straight through the wall under and over the liquid.
+			vec2 normal = fromCentre / away;
+			float along = dot(normal, u_down);
+			vec2 across = normalize(normal - min(1.0, (1.0 - abs(along)) / 0.3) * along * u_down);
+			float reach = dot(fromCentre, across);
+			center = a_position + 2.0 * (sqrt(reach * reach + 0.25 * u_size * u_size - away * away) - reach) * across;
+		}
+	}
+	float discRadius = mirror == 0 ? sqrt(u_area / PI) : 0.0;
+	vec2 offset = a_corner * max(u_kernel, discRadius);
+	gl_Position = vec4(2.0 * (center + offset) / u_size - 1.0, 0.0, 1.0);
+	v_offset = offset;
+	v_weights = vec4(u_area * 4.0 / (PI * u_kernel * u_kernel), a_channel, discRadius, u_kernel);
+}`;
+const SPLAT_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 v_offset;
+flat in vec4 v_weights;
+out vec4 o_density;
+void main() {
+	float span = length(v_offset);
+	float q = min(span / v_weights.w, 1.0);
+	float falloff = 1.0 - q * q;
+	float kernel = falloff * falloff * falloff;
+	float pixelWorld = max(fwidth(span), 1.0e-9);
+	float disc = 1.0 - smoothstep(v_weights.z - 0.5 * pixelWorld, v_weights.z + 0.5 * pixelWorld, span);
+	// Channels 0, 1 and 2 of the liquid density live in r, g and a; b holds the droplet discs.
+	float density = v_weights.x * kernel;
+	int channel = int(v_weights.y + 0.5);
+	o_density = vec4(channel == 0 ? density : 0.0, channel == 1 ? density : 0.0, disc, channel == 2 ? density : 0.0);
+}`;
+const SCREEN_VERTEX = `#version 300 es
+void main() {
+	vec2 corner = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+	gl_Position = vec4(corner, 0.0, 1.0);
+}`;
+const COMPOSITE_FRAGMENT = `#version 300 es
+precision highp float;
+uniform highp sampler2D u_density;
+uniform vec3 u_colors[3];
+out vec4 o_color;
+float totalAt(ivec2 coordinate) {
+	ivec2 size = textureSize(u_density, 0);
+	vec4 texel = texelFetch(u_density, clamp(coordinate, ivec2(0), size - ivec2(1)), 0);
+	return texel.x + texel.y + texel.w;
+}
+void main() {
+	vec3 background = vec3(0.035, 0.047, 0.063);
+	ivec2 coordinate = ivec2(gl_FragCoord.xy);
+	vec4 texel = texelFetch(u_density, coordinate, 0);
+	float total = texel.x + texel.y + texel.w;
+	vec2 gradient = 0.5 * vec2(
+		totalAt(coordinate + ivec2(1, 0)) - totalAt(coordinate - ivec2(1, 0)),
+		totalAt(coordinate + ivec2(0, 1)) - totalAt(coordinate - ivec2(0, 1))
+	);
+	float gradientPerPixel = max(length(gradient), 1.0e-5);
+	// Signed distance to the 0.5 density level in pixels, positive inside the liquid.
+	float insidePixels = (total - 0.5) / gradientPerPixel;
+	float surfaceCoverage = clamp(insidePixels + 0.5, 0.0, 1.0);
+	float dropletCoverage = clamp(texel.z, 0.0, 1.0);
+	float coverage = max(surfaceCoverage, dropletCoverage);
+	if (coverage <= 1.0e-4) {
+		o_color = vec4(background, 1.0);
+		return;
+	}
+	// Each liquid keeps its colour where it dominates; shares near a half blend, which reads
+	// as a thin interface between two liquids and as a mixed colour inside a mixture.
+	vec3 shares = vec3(texel.x, texel.y, texel.w) / max(total, 1.0e-6);
+	vec3 sharpened = smoothstep(vec3(0.35), vec3(0.65), shares);
+	float sharpenedSum = sharpened.x + sharpened.y + sharpened.z;
+	vec3 blend = sharpenedSum > 1.0e-4 ? sharpened / sharpenedSum : shares;
+	vec3 color = blend.x * u_colors[0] + blend.y * u_colors[1] + blend.z * u_colors[2];
+	float dominantShare = max(shares.x, max(shares.y, shares.z));
+	float interfaceHighlight = (1.0 - smoothstep(0.06, 0.24, dominantShare - 0.5)) * 0.18;
+	color = mix(color, vec3(0.96, 0.89, 0.68), interfaceHighlight);
+	// A thin bright rim along the free surface and lighter spray read as liquid.
+	float rim = (1.0 - smoothstep(0.0, 2.5, insidePixels)) * surfaceCoverage;
+	float spray = max(dropletCoverage - surfaceCoverage, 0.0);
+	color = mix(color, vec3(0.72, 0.88, 1.0), clamp(0.45 * rim + 0.35 * spray, 0.0, 1.0));
+	o_color = vec4(mix(background, color, coverage), 1.0);
+}`;
+// The particle view: every particle as a dot in its liquid's colour.
+const DOT_VERTEX = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_corner;
+layout(location = 1) in vec2 a_position;
+layout(location = 2) in float a_channel;
+uniform float u_size;
+uniform float u_radius;
+uniform vec3 u_colors[3];
+out vec2 v_local;
+out vec3 v_color;
+void main() {
+	gl_Position = vec4(2.0 * (a_position + a_corner * u_radius) / u_size - 1.0, 0.0, 1.0);
+	v_local = a_corner;
+	v_color = u_colors[int(a_channel + 0.5)];
+}`;
+const DOT_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 v_local;
+in vec3 v_color;
+out vec4 o_color;
+void main() {
+	float span = length(v_local);
+	float edge = max(fwidth(span), 1.0e-6);
+	float cover = 1.0 - smoothstep(1.0 - edge, 1.0, span);
+	if (cover <= 0.0) discard;
+	o_color = vec4(v_color, cover);
+}`;
+
+/** Draws the particles on a WebGL2 canvas; null where WebGL2 is missing. */
+function createRenderer(canvas) {
+	const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: 'high-performance' });
+	if (!gl) return null;
+	// The liquid view needs a half-float texture to add into; without one only the dots can be drawn.
+	const canAdd = Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'));
+	const link = (vertexSource, fragmentSource) => {
+		const program = gl.createProgram();
+		for (const [type, source] of [[gl.VERTEX_SHADER, vertexSource], [gl.FRAGMENT_SHADER, fragmentSource]]) {
+			const shader = gl.createShader(type);
+			gl.shaderSource(shader, source);
+			gl.compileShader(shader);
+			if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(`shader: ${gl.getShaderInfoLog(shader)}`);
+			gl.attachShader(program, shader);
+		}
+		gl.linkProgram(program);
+		if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(`program: ${gl.getProgramInfoLog(program)}`);
+		return program;
+	};
+	const splat = link(SPLAT_VERTEX, SPLAT_FRAGMENT);
+	const composite = link(SCREEN_VERTEX, COMPOSITE_FRAGMENT);
+	const dots = link(DOT_VERTEX, DOT_FRAGMENT);
+	const corners = gl.createBuffer(), positions = gl.createBuffer(), channels = gl.createBuffer();
+	gl.bindBuffer(gl.ARRAY_BUFFER, corners);
+	gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+	/** A square per instance; the particle data moves on once per `every` instances. */
+	const squares = (every) => {
+		const array = gl.createVertexArray();
+		gl.bindVertexArray(array);
+		gl.bindBuffer(gl.ARRAY_BUFFER, corners);
+		gl.enableVertexAttribArray(0);
+		gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+		gl.bindBuffer(gl.ARRAY_BUFFER, positions);
+		gl.enableVertexAttribArray(1);
+		gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 0, 0);
+		gl.vertexAttribDivisor(1, every);
+		gl.bindBuffer(gl.ARRAY_BUFFER, channels);
+		gl.enableVertexAttribArray(2);
+		gl.vertexAttribPointer(2, 1, gl.UNSIGNED_BYTE, false, 0, 0);
+		gl.vertexAttribDivisor(2, every);
+		gl.bindVertexArray(null);
+		return array;
+	};
+	// Four instances per particle in the liquid view: itself and its mirror images.
+	const splatSquares = squares(4), dotSquares = squares(1), noInput = gl.createVertexArray();
+	const colors = new Float32Array(LIQUIDS.flatMap(({ color }) => color));
+	let count = 0, box = { size: 0.2, spacing: 0.0025, shape: 'box' }, target = null;
+
+	return {
+		canAdd,
+		/** True while the half-float texture exists, so the liquid view can be drawn. */
+		get liquidView() { return target !== null; },
+		get pixels() { return canvas.width; },
+		resize(pixels) {
+			canvas.width = canvas.height = Math.min(pixels, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+			if (target) { gl.deleteFramebuffer(target.framebuffer); gl.deleteTexture(target.texture); target = null; }
+			if (!canAdd) return;
+			const texture = gl.createTexture();
+			gl.bindTexture(gl.TEXTURE_2D, texture);
+			gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, canvas.width, canvas.height);
+			for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
+				gl.texParameteri(gl.TEXTURE_2D, name, value);
+			}
+			const framebuffer = gl.createFramebuffer();
+			gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+			if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) target = { texture, framebuffer };
+			else { gl.deleteFramebuffer(framebuffer); gl.deleteTexture(texture); }
+			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		},
+		setScene(channelOfParticle, dimensions) {
+			count = channelOfParticle.length;
+			box = dimensions;
+			gl.bindBuffer(gl.ARRAY_BUFFER, channels);
+			gl.bufferData(gl.ARRAY_BUFFER, channelOfParticle, gl.STATIC_DRAW);
+			gl.bindBuffer(gl.ARRAY_BUFFER, positions);
+			gl.bufferData(gl.ARRAY_BUFFER, 8 * count, gl.DYNAMIC_DRAW);
+		},
+		setPositions(values) {
+			if (values.length !== 2 * count) return;
+			gl.bindBuffer(gl.ARRAY_BUFFER, positions);
+			gl.bufferSubData(gl.ARRAY_BUFFER, 0, values);
+		},
+		/** `down`: the direction of gravity in the box's frame (y up), any length. */
+		draw(mode, down = [0, -1]) {
+			gl.viewport(0, 0, canvas.width, canvas.height);
+			if (mode === 'liquid' && target) {
+				gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+				gl.clearColor(0, 0, 0, 0);
+				gl.clear(gl.COLOR_BUFFER_BIT);
+				gl.enable(gl.BLEND);
+				gl.blendFunc(gl.ONE, gl.ONE);
+				gl.useProgram(splat);
+				gl.uniform1f(gl.getUniformLocation(splat, 'u_size'), box.size);
+				gl.uniform1f(gl.getUniformLocation(splat, 'u_kernel'), 2 * box.spacing);
+				gl.uniform1f(gl.getUniformLocation(splat, 'u_area'), box.spacing * box.spacing);
+				gl.uniform1f(gl.getUniformLocation(splat, 'u_round'), box.shape === 'circle' ? 1 : 0);
+				const pulling = Math.hypot(down[0], down[1]);
+				gl.uniform2f(gl.getUniformLocation(splat, 'u_down'), pulling > 0 ? down[0] / pulling : 0, pulling > 0 ? down[1] / pulling : 0);
+				gl.bindVertexArray(splatSquares);
+				gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 4 * count);
+				gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+				gl.disable(gl.BLEND);
+				gl.useProgram(composite);
+				gl.activeTexture(gl.TEXTURE0);
+				gl.bindTexture(gl.TEXTURE_2D, target.texture);
+				gl.uniform1i(gl.getUniformLocation(composite, 'u_density'), 0);
+				gl.uniform3fv(gl.getUniformLocation(composite, 'u_colors'), colors);
+				gl.bindVertexArray(noInput);
+				gl.drawArrays(gl.TRIANGLES, 0, 3);
+			} else {
+				gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+				gl.clearColor(0.035, 0.047, 0.063, 1);
+				gl.clear(gl.COLOR_BUFFER_BIT);
+				gl.enable(gl.BLEND);
+				gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+				gl.useProgram(dots);
+				gl.uniform1f(gl.getUniformLocation(dots, 'u_size'), box.size);
+				gl.uniform1f(gl.getUniformLocation(dots, 'u_radius'), 0.45 * box.spacing);
+				gl.uniform3fv(gl.getUniformLocation(dots, 'u_colors'), colors);
+				gl.bindVertexArray(dotSquares);
+				gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+				gl.disable(gl.BLEND);
+			}
+			gl.bindVertexArray(null);
+		}
+	};
+}
+
+const element = (id) => document.getElementById(id);
+const canvas = element('box');
+
+/** Fills a radio group and reports the chosen value. */
+function choices(id, options, chosen, onChange) {
+	const inputs = options.map(({ value, label }, index) => {
+		const input = Object.assign(document.createElement('input'), { type: 'radio', name: id, id: `${id}-${index}`, checked: value === chosen });
+		const text = Object.assign(document.createElement('span'), { textContent: label });
+		const item = document.createElement('label');
+		item.append(input, text);
+		input.addEventListener('change', () => { if (input.checked) onChange(value); });
+		return input;
+	});
+	element(id).replaceChildren(...inputs.map((input) => input.parentElement));
+	return {
+		choose(value) { inputs.forEach((input, index) => { input.checked = options[index].value === value; }); },
+		enable(test) { inputs.forEach((input, index) => { input.disabled = !test(options[index].value); }); }
+	};
+}
+
+function notice(text) {
+	element('notice').hidden = !text;
+	element('notice').textContent = text ?? '';
+}
+
+// What the controls hold.
+const ARRANGEMENTS = [
+	{ value: 'columns', label: '縦割り', hint: '横に並べた状態から一気に崩れて層になります。' },
+	{ value: 'inverted', label: '逆さ', hint: '重い液体が上。上下が入れ替わります。' },
+	{ value: 'layered', label: '層', hint: '重い順に積んだ静止状態です。' }
+];
+const LIQUID_SETS = [
+	{ value: ['oil', 'water', 'syrup'], label: '油・水・シロップ' },
+	{ value: ['oil', 'water'], label: '油・水' },
+	{ value: ['water', 'syrup'], label: '水・シロップ' },
+	{ value: ['water'], label: '水のみ' }
+];
+const scene = { liquids: LIQUID_SETS[0].value, arrangement: 'columns', fill: 0.7, shape: 'box' };
+// The pipe of this page: one inlet and one outlet, in millimetres with y up (the solver's frame), the
+// pump's rate in cm²/s and the pipe's own volume in cm².
+const PIPE_START = { box: { inlet: { x: 50, y: 30 }, outlet: { x: 150, y: 170 } }, circle: { inlet: { x: 70, y: 35 }, outlet: { x: 135, y: 160 } } };
+const piping = { on: false, flow: 30, capacity: 5, inlet: { ...PIPE_START.box.inlet, radius: 10 }, outlet: { ...PIPE_START.box.outlet, radius: 10, shower: 'stream' } };
+// How the outlet lets the liquid out, as a shower head is switched (record 24). `open` is the share of
+// the mouth the liquid leaves by (a fifth: five times as fast, in drops) and `spread` how far the
+// outermost nozzles point outward, as sideways speed over the speed along gravity (0.47 is 25 degrees,
+// 1.2 is 50). `rays` is the angle the sign on the outlet is drawn with.
+const SHOWERS = {
+	stream: { label: 'まとめる', spread: 0, open: 1, rays: 0 },
+	shower: { label: 'シャワー', spread: 0.47, open: 0.2, rays: 26 },
+	wide: { label: '広く散らす', spread: 1.2, open: 0.15, rays: 50 }
+};
+const tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto' };
+const BENCH_LABELS = { rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）' };
+const BENCH_SHORT = { rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ' };
+const WAIT_LABELS = { rest: '休む', poll: '休まない', auto: '自動' };
+const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
+/**
+ * Which state of the prototype this page carries: the ledger record that describes it, and the number
+ * of the page's version. (A version published again with nothing but a comment changed keeps its
+ * number, so the artifact's own count of publications runs one ahead since the twelfth.)
+ */
+const REVISION = '記録24・第13版';
+const play = { paused: false, speed: 1, awake: 'auto' };
+const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null };
+const view = { mode: 'liquid', scale: 1 };
+
+let post = () => {};
+// Helper threads this page has asked for and those that have answered (see `connect`).
+let helpersWanted = 0, helpersStarted = 0;
+let renderer = null;
+let shown = null; // the scene on screen: channels per particle, box, liquids
+let flowShown = null; // what the engine last told about the ports and the pipe
+let waiting = null; // positions not yet uploaded
+let pull = [0, -1];
+let dirty = false;
+let drawn = 0, drawnSince = performance.now(), framesPerSecond = 0;
+let paceSamples = [];
+let lastReport = null;
+let benching = false;
+
+function makeRenderer() {
+	try { renderer = createRenderer(canvas); } catch (error) { renderer = null; console.error(error); }
+	if (!renderer) { notice('この表示には WebGL2 が必要です。数値だけ表示します。'); return; }
+	fit(true);
+	if (!renderer.liquidView) {
+		view.mode = 'particles';
+		viewChoice.choose('particles');
+		viewChoice.enable((value) => value === 'particles');
+		element('view-note').hidden = false;
+	}
+	if (shown) { renderer.setScene(shown.channels, shown.box); dirty = true; }
+}
+
+/** Matches the picture to the canvas's size on screen: as in the lab, at most two device pixels per CSS pixel. */
+function fit(always = false) {
+	if (!renderer) return;
+	const pixels = Math.max(64, Math.round(canvas.clientWidth * Math.min(window.devicePixelRatio || 1, 2) * view.scale));
+	if (always === true || pixels !== renderer.pixels) { renderer.resize(pixels); dirty = true; }
+}
+
+function legend() {
+	if (!shown) return;
+	element('legend').replaceChildren(...shown.liquids.map(({ name, density, viscosity }) => {
+		const liquid = LIQUIDS.find(({ id }) => id === name);
+		const item = document.createElement('li');
+		const dot = document.createElement('i');
+		dot.style.background = `rgb(${liquid.color.map((part) => Math.round(part * 255)).join(' ')})`;
+		const now = (name === 'water' ? tuning.waterViscosity : viscosity) * tuning.viscosityScale;
+		const facts = Object.assign(document.createElement('small'), { textContent: `${Math.round(density).toLocaleString('ja-JP')} kg/m³・${now} Pa·s` });
+		item.append(dot, liquid.label, facts);
+		return item;
+	}));
+}
+
+function showPull() {
+	const [x, y] = pull;
+	const length = Math.hypot(x, y);
+	// One g is 12 units of the dial; anything stronger stops at the rim.
+	const reach = length > 0 ? Math.min(12 * length, 18) / length : 0;
+	// The solver's y points up, the screen's down.
+	const tipX = (x * reach).toFixed(2), tipY = (-y * reach).toFixed(2);
+	element('pull-line').setAttribute('x2', tipX);
+	element('pull-line').setAttribute('y2', tipY);
+	element('pull-tip').setAttribute('cx', tipX);
+	element('pull-tip').setAttribute('cy', tipY);
+	element('pull').textContent = `${length.toFixed(2)} g`;
+}
+
+function showPace() {
+	const speedLabel = play.speed === 1 ? '等速' : `${play.speed === 0.5 ? '1/2' : '1/4'} 倍速`;
+	if (play.paused) { element('pace').textContent = '停止中'; element('pace-note').textContent = '–'; delete element('pace-note').dataset.late; return; }
+	const simulated = paceSamples.reduce((sum, sample) => sum + sample.simulated, 0);
+	const wall = paceSamples.reduce((sum, sample) => sum + sample.wall, 0);
+	if (wall <= 0) { element('pace').textContent = speedLabel; element('pace-note').textContent = '–'; return; }
+	const kept = simulated / (wall * play.speed);
+	const late = kept < 0.95;
+	element('pace').textContent = late ? `${(simulated / wall).toFixed(2)} 倍速` : speedLabel;
+	element('pace-note').textContent = late ? '計算が追いついていません' : '時計どおりに進んでいます';
+	element('pace-note').toggleAttribute('data-late', late);
+}
+
+function showReport(report) {
+	lastReport = report;
+	if (report.update) {
+		const capacity = UPDATE_MS / report.update.mean;
+		element('capacity').textContent = `${capacity.toFixed(capacity >= 10 ? 0 : 1)} 倍`;
+		element('capacity-note').textContent = `1 秒分を ${(1 / capacity).toFixed(2)} 秒で計算`;
+		element('update-time').textContent = `${report.update.median.toFixed(1)} ms`;
+		element('update-note').textContent = `95%点 ${report.update.p95.toFixed(1)} ms`;
+		const meter = element('update-meter');
+		meter.firstElementChild.style.width = `${Math.min(100, (report.update.median / UPDATE_MS) * 100)}%`;
+		meter.lastElementChild.style.left = `${Math.min(99, (report.update.p95 / UPDATE_MS) * 100)}%`;
+		meter.toggleAttribute('data-late', report.update.p95 > UPDATE_MS);
+		element('steps').textContent = report.steps.mean.toFixed(2);
+		element('steps-note').textContent = `最大 ${report.steps.most}${report.cap ? `・自動で ${report.cap} 回まで` : ''}`;
+	}
+	if (report.advanced) paceSamples = [...paceSamples.slice(-3), report.advanced];
+	showPace();
+	element('waiting').textContent = `${report.waiting.polling ? '回り続けている' : '休んでいる'}${report.waiting.automatic ? '（自動）' : ''}`;
+	showThreads(report.threads);
+	element('elapsed').textContent = `${report.time.toFixed(1)} 秒`;
+	if (report.iterations !== null) element('iterations').textContent = `${report.iterations.toFixed(1)} 回 / 刻み`;
+	element('purity').textContent = report.purity
+		.map(({ name, value }) => `${LIQUIDS.find(({ id }) => id === name).label} ${value === null ? '–' : value.toFixed(2)}`)
+		.join('・');
+	element('rms').textContent = `${(report.speed * 1000).toFixed(0)} mm/s`;
+}
+
+function handle(message) {
+	if (message.type === 'scene') {
+		const channelOf = message.liquids.map(({ name }) => LIQUIDS.findIndex(({ id }) => id === name));
+		shown = { channelOf, channels: Uint8Array.from(message.kind, (kind) => channelOf[kind]), box: message.box, liquids: message.liquids };
+		renderer?.setScene(shown.channels, shown.box);
+		element('particles').textContent = message.particles.toLocaleString('ja-JP');
+		element('frame').classList.toggle('round', shown.box.shape === 'circle');
+		flowShown = null;
+		legend();
+		if (renderer) notice(null);
+	} else if (message.type === 'frame') {
+		if (message.kind && shown) {
+			// A pipe has changed which particles are in the box: their liquids come with the positions.
+			shown.channels = Uint8Array.from(message.kind, (kind) => shown.channelOf[kind]);
+			renderer?.setScene(shown.channels, shown.box);
+			element('particles').textContent = shown.channels.length.toLocaleString('ja-JP');
+		}
+		waiting = message.positions;
+		pull = message.gravity;
+		flowShown = message.flow ?? null;
+		dirty = true;
+	} else if (message.type === 'report') showReport(message);
+	else if (message.type === 'bench') showBench(message);
+	else if (message.type === 'failed') {
+		endBench();
+		notice(`計算が止まりました（${message.message}）。「最初から」でやり直せます。`);
+	}
+}
+
+function endBench() {
+	benching = false;
+	for (const [id, label] of [['bench', '全力で計測する'], ['bench-paced', '時計に合わせて計測する']]) {
+		element(id).disabled = false;
+		element(id).textContent = label;
+	}
+}
+
+/** The settings a measurement ran with, for whoever reads its table later. */
+function tuningNote() {
+	const cap = tuning.capAutomatic ? '自動' : tuning.stepsAtMost === 0 ? '制限なし' : `${tuning.stepsAtMost} まで`;
+	const helpers = helpersWanted > 0 ? `、手伝いのスレッド ${tuning.helpers === 0 ? '使わない' : `自動（${helpersWanted} 本まで）`}` : '';
+	return `設定: 刻み数 ${cap}、解き直し ${RELEASE_LABELS[tuning.releaseRounds]}、${tuning.courant} 格子、水 ${tuning.waterViscosity * tuning.viscosityScale} Pa·s、粒の浮き沈み ${tuning.driftSeconds} 秒${helpers}。${element('place').textContent}。版: ${REVISION}。`;
+}
+
+/** A measurement: progress while it runs, then one row per scene (and, by the clock, per way of waiting). */
+function showBench(message) {
+	if (!message.done) {
+		if (BENCH_LABELS[message.id]) element(message.paced ? 'bench-paced' : 'bench').textContent = `計測中… ${BENCH_SHORT[message.id]}${message.paced ? `・${WAIT_LABELS[message.wait]}` : ''}`;
+		return;
+	}
+	const cell = (text) => Object.assign(document.createElement('td'), { textContent: text });
+	const figures = (result) => [cell(`${(1 / result.secondsPerSecond).toFixed(2)} 倍`), cell(`${result.median.toFixed(1)} / ${result.p95.toFixed(1)}`), cell(`${result.steps.toFixed(2)}`)];
+	const rows = (make) => message.results.map((result) => { const row = document.createElement('tr'); row.append(...make(result)); return row; });
+	// Where helper threads worked: how many on average, per part.
+	const helped = message.results.some((result) => result.helpers > 0)
+		? `手伝いのスレッドの平均の本数: ${message.results.map((result) => `${BENCH_SHORT[result.id]}${message.paced ? `・${WAIT_LABELS[result.wait]}` : ''} ${result.helpers.toFixed(1)}`).join('、')}。`
+		: '';
+	if (message.paced) {
+		element('paced-rows').replaceChildren(...rows((result) => [cell(`${BENCH_SHORT[result.id]}・${WAIT_LABELS[result.wait]}`), ...figures(result), cell(`${Math.round(100 * Math.min(1, result.pace))}%`)]));
+		const polled = message.results.filter((result) => result.wait === 'auto').map((result) => `${BENCH_SHORT[result.id]} ${Math.round(100 * result.polled)}%`).join('・');
+		element('paced-note').textContent =
+			'処理能力は 1 更新の計算時間の平均から出した値で、全力の計測と同じ見方です。進みは時計の 1 秒に計算が進んだ割合で、100% なら等速を保てています。' +
+			`自動が回り続けた更新の割合: ${polled}。場面は全力の計測と同じです。${helped}${tuningNote()}`;
+	} else {
+		element('bench-rows').replaceChildren(...rows((result) => [cell(BENCH_LABELS[result.id]), ...figures(result)]));
+		element('bench-note').textContent =
+			`1 更新は中央値 / 95%点、枠は 8.33 ms。1 秒分の計算にかかった秒: ${message.results.map((result) => result.secondsPerSecond.toFixed(2)).join('・')}。${helped}${tuningNote()}`;
+	}
+	element(message.paced ? 'paced-table' : 'bench-table').hidden = false;
+	element(message.paced ? 'paced-note' : 'bench-note').hidden = false;
+	endBench();
+	restart();
+}
+
+function draw(now) {
+	requestAnimationFrame(draw);
+	if (now - drawnSince >= 1000) {
+		framesPerSecond = (drawn * 1000) / (now - drawnSince);
+		drawn = 0;
+		drawnSince = now;
+		element('display').textContent = renderer ? `${framesPerSecond.toFixed(0)} コマ/秒・${renderer.pixels} px` : '–';
+	}
+	if (!dirty) return;
+	dirty = false;
+	showPull();
+	showPorts();
+	if (!renderer || !shown) return;
+	if (waiting) renderer.setPositions(waiting);
+	renderer.draw(view.mode, pull);
+	drawn += 1;
+}
+
+/**
+ * Starts the engine in a worker whose text is the solver's script block followed by the engine, and
+ * resolves to the function that sends it messages. Falls back to this thread when no worker answers.
+ */
+function connect() {
+	const here = (why) => {
+		console.warn(`The solver runs on the page's own thread: ${why}`);
+		element('place').textContent = '計算: この画面のスレッド';
+		return engine(globalThis.implicitPressure.createSimulation, (message) => handle(message));
+	};
+	return new Promise((resolve) => {
+		let settled = false;
+		const settle = (send) => { if (!settled) { settled = true; resolve(send); } };
+		let worker;
+		try {
+			// The same text serves the worker that simulates and its helpers: the first message says which
+			// (`helper`: it builds the box on the shared memory and works for the other, never to return;
+			// `threads`: it is the one that simulates and keeps its box in that memory).
+			const wiring = `\n{\n\tlet receive = null;\n\tself.onmessage = (event) => {\n\t\tconst message = event.data;\n\t\tif (message.type === 'helper') { self.postMessage({ type: 'helping', index: message.index }); serveHelper(message.memory, message.index); return; }\n\t\tif (message.type === 'threads') { shareMemory(message.memory); return; }\n\t\treceive ??= (${engine.toString()})(createSimulation, (message) => self.postMessage(message));\n\t\treceive(message);\n\t};\n\tself.postMessage({ type: 'ready' });\n}\n`;
+			// A classic worker, so the solver's text goes in without its export keywords: a module worker
+			// cannot be started from a blob by a page without an origin of its own (a file opened from
+			// disk, a sandboxed frame).
+			const solver = element('solver').textContent.replace(/^export (?=function |const |class )/gm, '');
+			const text = URL.createObjectURL(new Blob([solver, wiring], { type: 'text/javascript' }));
+			worker = new Worker(text);
+			// Helper threads, where the page may share memory between threads (it has to be served with
+			// cross-origin isolation headers): one for every core beyond this page's and the simulation's, three at most.
+			if (globalThis.crossOriginIsolated && typeof SharedArrayBuffer === 'function' && globalThis.implicitPressure.MEMORY_BYTES) {
+				// `?helpers=2` in the page's address asks for a number of its own (0 to 3), to try what a device does with it.
+				const asked = new URLSearchParams(location.search).get('helpers');
+				const wanted = Math.max(0, Math.min(3, asked === null || !Number.isFinite(Number(asked)) ? (navigator.hardwareConcurrency ?? 2) - 2 : Math.round(Number(asked))));
+				if (wanted > 0) {
+					const memory = new SharedArrayBuffer(globalThis.implicitPressure.MEMORY_BYTES);
+					worker.postMessage({ type: 'threads', memory });
+					for (let index = 0; index < wanted; index += 1) {
+						const helper = new Worker(text);
+						helper.onerror = (event) => { event.preventDefault?.(); console.warn(`helper thread ${index} failed: ${event.message}`); };
+						helper.onmessage = ({ data }) => { if (data.type === 'ready') helper.postMessage({ type: 'helper', memory, index }); else if (data.type === 'helping') helpersStarted += 1; };
+					}
+					helpersWanted = wanted;
+				}
+			}
+		} catch (error) {
+			settle(here(`no worker could be made (${error?.message ?? error})`));
+			return;
+		}
+		const patience = setTimeout(() => { if (!settled) { worker.terminate(); settle(here('the worker did not answer')); } }, 4000);
+		worker.onerror = (event) => {
+			event.preventDefault?.();
+			if (settled) { handle({ type: 'failed', message: event.message || 'ワーカーが止まりました' }); return; }
+			clearTimeout(patience);
+			worker.terminate();
+			settle(here(`the worker failed to start (${event.message || 'no reason given'})`));
+		};
+		worker.onmessage = ({ data }) => {
+			if (data.type !== 'ready') { handle(data); return; }
+			clearTimeout(patience);
+			element('place').textContent = '計算: ワーカー（別スレッド）';
+			settle((message) => worker.postMessage(message));
+		};
+	});
+}
+
+const sendMotion = () => post({
+	type: 'motion',
+	motion: { tilt: moving.drag ?? (moving.hold ? moving.held : [0, 1]), shakeG: moving.shaking ? moving.shakeG : 0, shakeHz: moving.shakeHz, tumbling: moving.tumbling }
+});
+const sendPace = () => {
+	paceSamples = [];
+	post({ type: 'pace', running: !play.paused && !document.hidden, speed: play.speed, awake: play.awake });
+	showPace();
+};
+const sendTuning = () => { post({ type: 'tune', values: tuning }); legend(); };
+const restart = () => { if (benching) endBench(); paceSamples = []; post({ type: 'scene', ...scene }); };
+const sendPipes = () => {
+	post({ type: 'pipes', pipes: [{
+		flow: piping.on ? piping.flow * 1e-4 : 0, capacity: piping.capacity * 1e-4,
+		inlets: [{ x: piping.inlet.x / 1000, y: piping.inlet.y / 1000, radius: piping.inlet.radius / 1000 }],
+		outlets: [{ x: piping.outlet.x / 1000, y: piping.outlet.y / 1000, radius: piping.outlet.radius / 1000, spread: SHOWERS[piping.outlet.shower].spread, open: SHOWERS[piping.outlet.shower].open }]
+	}] });
+	dirty = true;
+};
+
+// The ports on the picture: a circle each, in the colour of the liquid that passes it, with a sign for
+// what it does (arrows inward: it draws liquid in; an arrow along gravity: liquid comes out and falls).
+const portsLayer = element('ports');
+const svg = (name, attributes = {}) => {
+	const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+	for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+	return node;
+};
+const pins = ['inlet', 'outlet'].map((role, index) => {
+	const group = svg('g', { class: `pin ${role}`, tabindex: '0', role: 'button', 'aria-roledescription': 'つまみ' });
+	const parts = { hit: svg('circle', { class: 'hit' }), fill: svg('g', { class: 'fill' }), dark: svg('circle', { class: 'rim dark' }), light: svg('circle', { class: 'rim light' }), sign: svg('path', { class: 'sign' }) };
+	group.append(...Object.values(parts));
+	return { role, index, group, ...parts, drawn: '' };
+});
+const portLink = svg('line', { class: 'link' }), portTip = svg('text', { class: 'tip' });
+portsLayer.append(portLink, ...pins.map((pin) => pin.group), portTip);
+let grabbed = null;
+
+/** Keeps a port within the wall of the scene, three millimetres from it at the least. */
+function intoWall(point) {
+	const margin = 3;
+	if (scene.shape === 'circle') {
+		const dx = point.x - 100, dy = point.y - 100, far = Math.hypot(dx, dy), most = 100 - margin;
+		if (far > most) { point.x = 100 + (dx * most) / far; point.y = 100 + (dy * most) / far; }
+	} else {
+		point.x = Math.min(200 - margin, Math.max(margin, point.x));
+		point.y = Math.min(200 - margin, Math.max(margin, point.y));
+	}
+}
+
+/** A circle cut like a pie by the shares of the liquids, heaviest first, clockwise from the top. */
+function pie(shares, radius) {
+	const whole = shares.find(({ share }) => share > 0.985);
+	if (whole) return [svg('circle', { r: radius, fill: whole.color })];
+	let from = 0;
+	return shares.filter(({ share }) => share > 0.015).map(({ share, color }) => {
+		const to = from + share * 2 * Math.PI;
+		const at = (angle) => `${(radius * Math.sin(angle)).toFixed(2)} ${(-radius * Math.cos(angle)).toFixed(2)}`;
+		const slice = svg('path', { d: `M0 0L${at(from)}A${radius} ${radius} 0 ${share > 0.5 ? 1 : 0} 1 ${at(to)}Z`, fill: color });
+		from = to;
+		return slice;
+	});
+}
+/** Four arrow heads pointing at the centre: liquid is drawn in from every side. */
+function inletSign(radius) {
+	const tip = 0.3 * radius, base = 0.72 * radius, half = 0.2 * radius;
+	return [[0, -1], [1, 0], [0, 1], [-1, 0]].map(([x, y]) => `M${x * tip} ${y * tip}L${x * base - y * half} ${y * base + x * half}L${x * base + y * half} ${y * base - x * half}Z`).join('');
+}
+/**
+ * An arrow from the centre: liquid comes out and falls (drawn pointing down the screen, then turned
+ * along gravity). A shower has three thinner ones from one point, the outer two leaning out by `rays` degrees.
+ */
+function outletSign(radius, rays = 0) {
+	if (!(rays > 0)) {
+		const stem = 0.11 * radius, head = 0.3 * radius, top = -0.5 * radius, neck = 0.2 * radius, tip = 0.68 * radius;
+		return `M${-stem} ${top}L${stem} ${top}L${stem} ${neck}L${head} ${neck}L0 ${tip}L${-head} ${neck}L${-stem} ${neck}Z`;
+	}
+	const from = -0.46 * radius, stem = 0.07 * radius, head = 0.19 * radius;
+	return [-rays, 0, rays].map((degrees) => {
+		const angle = (degrees * Math.PI) / 180, sine = Math.sin(angle), cosine = Math.cos(angle);
+		// The outer arrows are shorter, so that their tips stay inside the circle.
+		const length = (degrees === 0 ? 1.12 : 1.12 - 0.0035 * rays) * radius, neck = 0.58 * length, start = 0.14 * radius;
+		const at = (across, along) => `${(across * cosine + along * sine).toFixed(2)} ${(from + along * cosine - across * sine).toFixed(2)}`;
+		return `M${at(-stem, start)}L${at(stem, start)}L${at(stem, neck)}L${at(head, neck)}L${at(0, length)}L${at(-head, neck)}L${at(-stem, neck)}Z`;
+	}).join('');
+}
+
+function showPorts() {
+	const hidden = benching || !shown;
+	portsLayer.toggleAttribute('hidden', hidden);
+	if (hidden) return;
+	const hit = (22 * 200) / Math.max(1, canvas.clientWidth);
+	const turn = (Math.atan2(-pull[0], -pull[1]) * 180) / Math.PI;
+	const setting = piping.flow * 1e-4;
+	for (const pin of pins) {
+		const port = piping[pin.role], rates = flowShown?.rates?.[pin.index] ?? null;
+		const total = rates ? rates.reduce((sum, rate) => sum + Math.max(0, rate), 0) : 0;
+		const running = piping.on && total > 0.02 * setting;
+		const shares = running
+			? shown.liquids.map(({ name, density }, kind) => ({ density, share: Math.max(0, rates[kind]) / total, color: `rgb(${LIQUIDS.find(({ id }) => id === name).color.map((part) => Math.round(part * 255)).join(' ')})` })).sort((a, b) => b.density - a.density)
+			: [];
+		// Only what has changed is drawn again: the shares to the nearest fiftieth.
+		const drawn = [port.x.toFixed(1), port.y.toFixed(1), port.radius, hit.toFixed(1), piping.on, running, pin.role === 'outlet' ? `${turn.toFixed(0)} ${port.shower}` : '', shares.map(({ share }) => Math.round(share * 50)).join('.')].join('|');
+		if (drawn === pin.drawn) continue;
+		pin.drawn = drawn;
+		pin.group.setAttribute('transform', `translate(${port.x.toFixed(2)} ${(200 - port.y).toFixed(2)})`);
+		pin.group.setAttribute('aria-label', `${pin.role === 'inlet' ? '入口（吸い込み口）' : `出口（吐き出し口。出し方は「${SHOWERS[port.shower].label}」）`}。左から ${port.x.toFixed(0)} mm、下から ${port.y.toFixed(0)} mm。矢印キーで動かせます。`);
+		pin.group.classList.toggle('off', !piping.on);
+		pin.group.classList.toggle('dry', piping.on && !running);
+		pin.hit.setAttribute('r', Math.max(port.radius, hit).toFixed(2));
+		pin.dark.setAttribute('r', port.radius);
+		pin.light.setAttribute('r', port.radius);
+		pin.fill.replaceChildren(...pie(shares, port.radius));
+		pin.sign.setAttribute('d', pin.role === 'inlet' ? inletSign(port.radius) : outletSign(port.radius, SHOWERS[port.shower].rays));
+		if (pin.role === 'outlet') pin.sign.setAttribute('transform', `rotate(${turn.toFixed(1)})`);
+	}
+	for (const [name, value] of [['x1', piping.inlet.x], ['y1', 200 - piping.inlet.y], ['x2', piping.outlet.x], ['y2', 200 - piping.outlet.y]]) portLink.setAttribute(name, value.toFixed(1));
+	if (grabbed) {
+		const port = piping[grabbed.role];
+		portTip.setAttribute('x', Math.min(178, Math.max(22, port.x)).toFixed(1));
+		portTip.setAttribute('y', (200 - port.y - port.radius - 6 < 8 ? 200 - port.y + port.radius + 11 : 200 - port.y - port.radius - 6).toFixed(1));
+		portTip.textContent = `左から ${port.x.toFixed(0)}・下から ${port.y.toFixed(0)} mm`;
+	}
+	// The panel: what passes each port against the pump's setting, and what the pipe holds.
+	const cm2 = (area) => (area * 1e4).toFixed(1);
+	const passing = (index) => {
+		if (!piping.on) return '止めています';
+		const rates = flowShown?.rates?.[index];
+		if (!rates) return '–';
+		const total = rates.reduce((sum, rate) => sum + Math.max(0, rate), 0);
+		return `${cm2(total)} / ${piping.flow} cm²/s${total < 0.02 * setting ? (index === 0 ? '・空運転' : '・待ち') : ''}`;
+	};
+	element('inlet-now').textContent = passing(0);
+	element('outlet-now').textContent = passing(1);
+	const held = flowShown?.held?.[0], content = flowShown?.content?.[0] ?? [];
+	element('pipe-now').textContent = held === undefined ? '–' : `${cm2(held)} cm²`;
+	const strip = element('pipe-strip');
+	if (strip.childElementCount !== 16) strip.replaceChildren(...Array.from({ length: 16 }, () => document.createElement('i')));
+	// The outlet's end of the pipe is on the right.
+	Array.from(strip.children).forEach((cell, index) => {
+		const kind = content[15 - index];
+		const name = kind >= 0 ? shown.liquids[kind]?.name : null;
+		cell.style.background = name ? `rgb(${LIQUIDS.find(({ id }) => id === name).color.map((part) => Math.round(part * 255)).join(' ')})` : 'transparent';
+	});
+}
+
+/** Where on the picture a pointer is, in the solver's millimetres. */
+function millimetres(event) {
+	const bounds = canvas.getBoundingClientRect();
+	return { x: ((event.clientX - bounds.left) / bounds.width) * 200, y: (1 - (event.clientY - bounds.top) / bounds.height) * 200 };
+}
+function movePort(pin, x, y) {
+	const port = piping[pin.role];
+	port.x = x; port.y = y;
+	intoWall(port);
+	sendPipes();
+}
+for (const pin of pins) {
+	pin.group.addEventListener('pointerdown', (event) => {
+		event.preventDefault();
+		pin.group.setPointerCapture?.(event.pointerId);
+		pin.group.focus({ preventScroll: true });
+		const at = millimetres(event), port = piping[pin.role];
+		// The port keeps its offset from the finger, so it does not jump under it.
+		grabbed = { role: pin.role, dx: port.x - at.x, dy: port.y - at.y };
+		portsLayer.classList.add('busy');
+		dirty = true;
+	});
+	pin.group.addEventListener('pointermove', (event) => {
+		if (!grabbed || grabbed.role !== pin.role) return;
+		const at = millimetres(event);
+		movePort(pin, at.x + grabbed.dx, at.y + grabbed.dy);
+	});
+	for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+		pin.group.addEventListener(type, () => { if (grabbed?.role === pin.role) { grabbed = null; portsLayer.classList.remove('busy'); dirty = true; } });
+	}
+	pin.group.addEventListener('keydown', (event) => {
+		const step = event.shiftKey ? 10 : 2.5;
+		const by = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[event.key];
+		if (!by) return;
+		event.preventDefault();
+		movePort(pin, piping[pin.role].x + by[0], piping[pin.role].y + by[1]);
+	});
+}
+
+// Controls.
+choices('speed', [{ value: 1, label: '等速' }, { value: 0.5, label: '1/2' }, { value: 0.25, label: '1/4' }], play.speed, (value) => { play.speed = value; sendPace(); });
+choices('awake', [{ value: 'auto', label: '自動' }, { value: false, label: '休む' }, { value: true, label: '休まない' }], play.awake, (value) => { play.awake = value; sendPace(); });
+const helpersChoice = choices('helpers', [{ value: 'auto', label: '自動' }, { value: 0, label: '使わない' }], tuning.helpers, (value) => { tuning.helpers = value; sendTuning(); });
+const showArrangement = () => { element('arrangement-hint').textContent = ARRANGEMENTS.find(({ value }) => value === scene.arrangement).hint; };
+choices('arrangement', ARRANGEMENTS, scene.arrangement, (value) => { scene.arrangement = value; showArrangement(); restart(); });
+showArrangement();
+choices('shape', [{ value: 'box', label: '四角' }, { value: 'circle', label: '円' }], scene.shape, (value) => {
+	scene.shape = value;
+	// The ports go to their places for the new wall; the pipe keeps its settings.
+	Object.assign(piping.inlet, PIPE_START[value].inlet);
+	Object.assign(piping.outlet, PIPE_START[value].outlet);
+	sendPipes();
+	restart();
+});
+choices('fill', [0.25, 0.5, 0.7, 0.85].map((value) => ({ value, label: `${Math.round(value * 100)}%` })), scene.fill, (value) => { scene.fill = value; restart(); });
+choices('inlet-size', [5, 10, 15, 20].map((value) => ({ value, label: String(value) })), piping.inlet.radius, (value) => { piping.inlet.radius = value; sendPipes(); });
+choices('outlet-size', [5, 10, 15].map((value) => ({ value, label: String(value) })), piping.outlet.radius, (value) => { piping.outlet.radius = value; sendPipes(); });
+choices('outlet-shower', Object.entries(SHOWERS).map(([value, { label }]) => ({ value, label })), piping.outlet.shower, (value) => { piping.outlet.shower = value; sendPipes(); });
+choices('pipe-size', [0, 5, 20].map((value) => ({ value, label: String(value) })), piping.capacity, (value) => { piping.capacity = value; sendPipes(); });
+element('pump').addEventListener('click', () => {
+	piping.on = !piping.on;
+	element('pump').setAttribute('aria-pressed', String(piping.on));
+	element('pump').textContent = piping.on ? 'ポンプを止める' : 'ポンプを回す';
+	sendPipes();
+});
+element('swap-ports').addEventListener('click', () => {
+	[piping.inlet.x, piping.inlet.y, piping.outlet.x, piping.outlet.y] = [piping.outlet.x, piping.outlet.y, piping.inlet.x, piping.inlet.y];
+	sendPipes();
+});
+element('pump-flow').addEventListener('input', (event) => {
+	piping.flow = Number(event.target.value);
+	element('pump-flow-value').textContent = `${piping.flow} cm²/s`;
+	sendPipes();
+});
+choices('liquids', LIQUID_SETS, scene.liquids, (value) => { scene.liquids = value; restart(); });
+const waterChoice = choices('water-viscosity', [0, 0.1, 0.5, 1].map((value) => ({ value, label: String(value) })), tuning.waterViscosity, (value) => { tuning.waterViscosity = value; sendTuning(); });
+choices('viscous', [{ value: 1, label: 'あり' }, { value: 0, label: 'なし' }], tuning.viscosityScale, (value) => {
+	tuning.viscosityScale = value;
+	waterChoice.enable(() => value > 0);
+	sendTuning();
+});
+choices('slip', [{ value: 0, label: 'なし' }, ...[0.025, 0.05, 0.1].map((value) => ({ value, label: String(value) }))], tuning.driftSeconds, (value) => { tuning.driftSeconds = value; sendTuning(); });
+choices('courant', [0.8, 1.6, 2.4].map((value) => ({ value, label: String(value) })), tuning.courant, (value) => { tuning.courant = value; sendTuning(); });
+choices('step-cap', [{ value: 'auto', label: '自動' }, { value: 0, label: '制限なし' }, { value: 2, label: '2 まで' }, { value: 1, label: '1 まで' }], tuning.capAutomatic ? 'auto' : tuning.stepsAtMost, (value) => {
+	tuning.capAutomatic = value === 'auto';
+	tuning.stepsAtMost = value === 'auto' ? 0 : value;
+	sendTuning();
+});
+choices('release', [3, 1, 0].map((value) => ({ value, label: RELEASE_LABELS[value] })), tuning.releaseRounds, (value) => { tuning.releaseRounds = value; sendTuning(); });
+const viewChoice = choices('view', [{ value: 'liquid', label: '液面' }, { value: 'particles', label: '粒子' }], view.mode, (value) => { view.mode = value; dirty = true; });
+choices('scale', [{ value: 1, label: '高' }, { value: 0.75, label: '中' }, { value: 0.5, label: '低' }], view.scale, (value) => { view.scale = value; fit(); });
+
+element('pause').addEventListener('click', () => {
+	play.paused = !play.paused;
+	element('pause').setAttribute('aria-pressed', String(play.paused));
+	element('pause').textContent = play.paused ? '再開' : '一時停止';
+	element('kick').disabled = play.paused;
+	sendPace();
+});
+element('restart').addEventListener('click', restart);
+for (const [id, paced] of [['bench', false], ['bench-paced', true]]) {
+	element(id).addEventListener('click', () => {
+		benching = true;
+		element('bench').disabled = true;
+		element('bench-paced').disabled = true;
+		element(id).textContent = '計測中…';
+		post({ type: 'bench', paced });
+	});
+}
+for (const [id, key] of [['shake', 'shaking'], ['tumble', 'tumbling']]) {
+	element(id).addEventListener('click', () => {
+		moving[key] = !moving[key];
+		element(id).setAttribute('aria-pressed', String(moving[key]));
+		sendMotion();
+	});
+}
+element('kick').addEventListener('click', () => post({ type: 'kick' }));
+element('shake-strength').addEventListener('input', (event) => {
+	moving.shakeG = Number(event.target.value);
+	element('shake-strength-value').textContent = `${moving.shakeG.toFixed(2)} g`;
+	sendMotion();
+});
+element('shake-rate').addEventListener('input', (event) => {
+	moving.shakeHz = Number(event.target.value);
+	element('shake-rate-value').textContent = `${moving.shakeHz.toFixed(1)} Hz`;
+	sendMotion();
+});
+element('hold-tilt').addEventListener('change', (event) => { moving.hold = event.target.checked; sendMotion(); });
+element('level').addEventListener('click', () => { moving.held = [0, 1]; sendMotion(); });
+
+// As in the lab, the vector from the box's centre to the pointer is the direction that becomes "down".
+function tiltFromPointer(event) {
+	const bounds = canvas.getBoundingClientRect();
+	const x = ((event.clientX - bounds.left) / bounds.width) * 2 - 1;
+	const y = ((event.clientY - bounds.top) / bounds.height) * 2 - 1;
+	const scale = Math.hypot(x, y) > 1 ? 1 / Math.hypot(x, y) : 1;
+	return [x * scale, y * scale];
+}
+canvas.addEventListener('pointerdown', (event) => {
+	canvas.setPointerCapture?.(event.pointerId);
+	moving.drag = tiltFromPointer(event);
+	sendMotion();
+});
+canvas.addEventListener('pointermove', (event) => {
+	if (!moving.drag) return;
+	moving.drag = tiltFromPointer(event);
+	sendMotion();
+});
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+	canvas.addEventListener(type, () => {
+		if (!moving.drag) return;
+		if (moving.hold) moving.held = moving.drag;
+		moving.drag = null;
+		sendMotion();
+	});
+}
+canvas.addEventListener('webglcontextlost', (event) => { event.preventDefault(); renderer = null; });
+canvas.addEventListener('webglcontextrestored', makeRenderer);
+document.addEventListener('visibilitychange', sendPace);
+new ResizeObserver(() => fit()).observe(canvas);
+
+// What this page could use beyond its one worker: the cores the browser reports, and whether memory
+// can be shared between threads (only on a page served with cross-origin isolation headers).
+const showThreads = (threads = null) => {
+	const shared = globalThis.crossOriginIsolated ? '可' : '不可';
+	const helping = threads && threads.helpers > 0 ? `・手伝い ${threads.helpers} 本${threads.allowed ? `（いま ${threads.working} 本）` : '（使わない）'}` : '';
+	element('threads').textContent = `論理コア ${navigator.hardwareConcurrency ?? '不明'}・共有メモリー ${shared}${helping}`;
+	const trial = threads?.costs?.every((cost) => cost !== null) && threads.costs.length > 1 ? threads.costs.map((cost, count) => `${count} 本 ${(cost * 1000).toFixed(0)}`).join('・') : null;
+	element('threads-note').textContent = helpersWanted === 0
+		? (globalThis.crossOriginIsolated ? 'このブラウザーのコアの数では、手伝いのスレッドを足しません。' : 'このページの開き方では、スレッドの間でメモリーを共有できません。計算は 1 スレッドです。')
+		: `手伝いのスレッドは、計算が重いあいだだけ働きます。本数は試して選びます${trial ? `（粒子の処理 1 刻み、µs: ${trial}）` : ''}。`;
+};
+showThreads();
+element('revision').textContent = REVISION;
+
+if (!globalThis.implicitPressure) {
+	notice('このファイルはひな形です。node scripts/implicit-pressure/build-viewer.mjs で作った dist/viewer.html を開いてください。');
+} else {
+	makeRenderer();
+	requestAnimationFrame(draw);
+	post = await connect();
+	// Without helper threads there is nothing to choose.
+	helpersChoice.enable(() => helpersWanted > 0);
+	showThreads();
+	post({ type: 'tune', values: tuning });
+	sendMotion();
+	sendPace();
+	sendPipes();
+	restart();
+}
+</script>
+</body>
+</html>

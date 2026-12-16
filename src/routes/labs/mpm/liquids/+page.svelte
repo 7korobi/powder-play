@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { projectDeviceOrientationGravity } from '#lib/input/sensors.js';
 	import {
 		createExperimentalMpmMlsAtomicGpuSolver,
@@ -7,7 +8,14 @@
 		type MpmMlsGpuSolver
 	} from '#lib/mpm/kernels/solver.js';
 	import { deriveMpmMlsGpuCflBounds } from '#lib/mpm/kernels/cfl-bounds.js';
+	import { MpmFramePacer } from '#lib/mpm/kernels/frame-pacer.js';
 	import { calculateMpmCflStepBatch } from '#lib/mpm/kernels/step-scheduler.js';
+	import {
+		measureMpmLoad,
+		MpmLoadCounter,
+		type MpmLoadMeasurement,
+		type MpmLoadSnapshot
+	} from '#lib/mpm/load-counter.js';
 	import type { MpmVector2 } from '#lib/mpm/reference/solver.js';
 	import {
 		SI_FLUID_COURANT_LIMIT,
@@ -32,8 +40,8 @@
 	} from '#lib/mpm/scenes/si-liquids-diagnostics.js';
 	import {
 		siLiquidsAcceleration,
+		siLiquidsKickShare,
 		SI_LIQUIDS_KICK_G,
-		SI_LIQUIDS_KICK_SECONDS,
 		SI_LIQUIDS_MAX_SHAKE_AMPLITUDE_G,
 		SI_LIQUIDS_MAX_SHAKE_FREQUENCY_HZ,
 		SI_LIQUIDS_MIN_SHAKE_FREQUENCY_HZ,
@@ -43,6 +51,25 @@
 		SI_LIQUIDS_TUMBLE_PERIOD_SECONDS,
 		type SiLiquidsMotion
 	} from '#lib/mpm/scenes/si-liquids-motion.js';
+	import {
+		classifySiLiquidsHeadroom,
+		estimateRefreshRateHz,
+		isSiLiquidsProbeTrialComplete,
+		recommendSiLiquidsPacing,
+		siLiquidsMacrostepsPerUpdate,
+		SI_LIQUIDS_DEFAULT_PACING,
+		SI_LIQUIDS_RENDER_SCALES,
+		SI_LIQUIDS_TIME_SCALES,
+		SI_LIQUIDS_UPDATE_RATES,
+		type SiLiquidsPacing,
+		type SiLiquidsPacingEstimate,
+		type SiLiquidsPacingRecommendation,
+		type SiLiquidsRateTrial,
+		type SiLiquidsRenderCost,
+		type SiLiquidsRenderScale,
+		type SiLiquidsTimeScale,
+		type SiLiquidsUpdateRate
+	} from '#lib/mpm/scenes/si-liquids-pacing.js';
 	import { MPM_SI_BOX_DOMAIN } from '#lib/mpm/si-domain.js';
 
 	const ARRANGEMENTS = [
@@ -60,6 +87,28 @@
 		{ ids: ['water'], label: '水のみ' }
 	] as const satisfies readonly { ids: readonly SiLiquidId[]; label: string }[];
 	const DIAGNOSTICS_INTERVAL_MS = 500;
+	const RENDER_SCALE_LABELS = { 1: '高', 0.75: '中', 0.5: '低' } as const satisfies Record<
+		SiLiquidsRenderScale,
+		string
+	>;
+	const LOAD_STATUS_LABELS = {
+		comfortable: '余裕があります',
+		tight: 'ほぼ限界です',
+		overloaded: '追いつけていません'
+	} as const;
+	/** The load readout covers this much time and moves on in steps of the sample interval. */
+	const LOAD_WINDOW_MS = 3000;
+	const LOAD_SAMPLE_INTERVAL_MS = 500;
+	/** The first batches after start-up also compile and upload; they say nothing about the device. */
+	const LOAD_WARMUP_BATCHES = 2;
+	/** Unprocessed time at which an overloaded device is measured without being asked. */
+	const AUTO_PROBE_BACKLOG_SECONDS = 0.25;
+	/** Frames timed per resolution when measuring what a frame costs. */
+	const PROBE_FRAME_SAMPLES = 5;
+	/** Animation-frame intervals kept for the estimate of the display refresh rate. */
+	const FRAME_INTERVAL_SAMPLES = 60;
+	/** A kick share this small is rounding at the end of a kick, not a kick. */
+	const KICK_SHARE_TOLERANCE = 1e-9;
 
 	let canvas: HTMLCanvasElement;
 	let solver: MpmMlsGpuSolver | null = null;
@@ -75,6 +124,22 @@
 	let lastBatchMicrosteps = $state(0);
 	let lastBatchMilliseconds = $state(0);
 	let renderMode = $state<MpmMlsGpuRenderMode>('fluid');
+
+	let updateRate = $state<SiLiquidsUpdateRate>(SI_LIQUIDS_DEFAULT_PACING.updateRate);
+	let renderScale = $state<SiLiquidsRenderScale>(SI_LIQUIDS_DEFAULT_PACING.renderScale);
+	let timeScale = $state<SiLiquidsTimeScale>(SI_LIQUIDS_DEFAULT_PACING.timeScale);
+	let canvasPixels = $state.raw({ width: 0, height: 0 });
+	let refreshRateHz = $state(0);
+	// Replaced wholesale on every sample.
+	let load = $state.raw<MpmLoadMeasurement | null>(null);
+	let unprocessedGrowth = $state(0);
+	let probeRunning = $state(false);
+	let probeStep = $state('');
+	let probeNote = $state('');
+	let recommendation = $state.raw<SiLiquidsPacingRecommendation | null>(null);
+	// The notice under the canvas offers a recommendation until the pacing is next changed.
+	let recommendationOffered = $state(false);
+	let probeRequested = false;
 
 	let arrangement = $state<SiLiquidsArrangement>(DEFAULT_ARRANGEMENT);
 	let fillFraction = $state<number>(SI_LIQUIDS_DEFAULT_FILL_FRACTION);
@@ -99,7 +164,40 @@
 	let shakeAmplitudeG = $state(SI_LIQUIDS_SHAKE_AMPLITUDE_G);
 	let shakeFrequencyHz = $state(SI_LIQUIDS_SHAKE_FREQUENCY_HZ);
 	let tumbling = $state(false);
-	let kickUntilSeconds = 0;
+	let kickRequested = false;
+	// Simulation time at which the latest kick began.
+	let kickStartSeconds: number | null = null;
+
+	let headroom = $derived.by(() => {
+		const capacity = load?.capacity ?? null;
+		return capacity === null ? null : capacity / timeScale;
+	});
+	let loadStatus = $derived(headroom === null ? null : classifySiLiquidsHeadroom(headroom));
+	let recommended = $derived(recommendation?.recommended ?? null);
+	let recommendationApplied = $derived(
+		recommended !== null &&
+			recommended.updateRate === updateRate &&
+			recommended.renderScale === renderScale &&
+			recommended.timeScale === timeScale
+	);
+	// Measuring again is worth offering unless the lab already runs the best it found and
+	// said that this would not keep up.
+	let measurementSuggested = $derived(
+		loadStatus === 'overloaded' &&
+			!(recommendationApplied && recommended?.status === 'overloaded')
+	);
+
+	let renderTarget = $derived(
+		Math.min(updateRate * timeScale, refreshRateHz > 0 ? refreshRateHz : Number.POSITIVE_INFINITY)
+	);
+
+	function timeScaleLabel(scale: SiLiquidsTimeScale): string {
+		return scale === 1 ? '等速' : `${scale}×`;
+	}
+
+	function pacingLabel(pacing: SiLiquidsPacing): string {
+		return `${pacing.updateRate} 回/秒・解像度 ${RENDER_SCALE_LABELS[pacing.renderScale]}・${timeScaleLabel(pacing.timeScale)}`;
+	}
 
 	function labHref({
 		start = arrangement,
@@ -114,7 +212,47 @@
 		refinement?: SiLiquidsParticleRefinement;
 		viscosity?: boolean;
 	} = {}): string {
-		return `?start=${start}&fill=${fill}&liquids=${liquids.join(',')}&particles=${refinement}&viscosity=${viscosity ? 1 : 0}`;
+		// The pacing follows the device rather than the scene, so every scene link carries it.
+		return (
+			`?start=${start}&fill=${fill}&liquids=${liquids.join(',')}&particles=${refinement}&viscosity=${viscosity ? 1 : 0}` +
+			(updateRate === SI_LIQUIDS_DEFAULT_PACING.updateRate ? '' : `&rate=${updateRate}`) +
+			(renderScale === SI_LIQUIDS_DEFAULT_PACING.renderScale ? '' : `&scale=${renderScale}`) +
+			(timeScale === SI_LIQUIDS_DEFAULT_PACING.timeScale ? '' : `&speed=${timeScale}`)
+		);
+	}
+
+	/** The running loop picks the change up on its next frame. */
+	function setPacing(pacing: Partial<SiLiquidsPacing>): void {
+		updateRate = pacing.updateRate ?? updateRate;
+		renderScale = pacing.renderScale ?? renderScale;
+		timeScale = pacing.timeScale ?? timeScale;
+		recommendationOffered = false;
+		// Keep the address in step, so that a reload or a shared link opens with the same pacing.
+		void goto(labHref(), { shallow: true, replace: true }).catch(() => undefined);
+	}
+
+	function describeRecommendation(estimate: SiLiquidsPacingEstimate): string {
+		const speed = timeScaleLabel(estimate.timeScale);
+		if (estimate.status === 'overloaded') {
+			return `${speed} でも追いつけません（処理能力 ${estimate.capacity.toFixed(2)}×）。液体の量を減らすと粒子が減り、いくらか軽くなります。`;
+		}
+		const fit =
+			estimate.timeScale === 1
+				? estimate.status === 'comfortable'
+					? '等速のまま、余裕をもって動かせます。'
+					: '等速にほぼ届きます。強く揺すると一時的に遅れることがあります。'
+				: estimate.status === 'comfortable'
+					? `等速には届かないため、再生速度を ${speed} に下げます。未処理時間が溜まらなくなります。`
+					: `等速には届きません。${speed} でもほぼ限界で、強く揺すると遅れることがあります。`;
+		// The display, not the pacing, limits the frames: more updates would not show.
+		const displayLimited =
+			refreshRateHz > 0 &&
+			estimate.updateRate < SI_LIQUIDS_UPDATE_RATES[0] &&
+			estimate.framesPerSecond >=
+				Math.min(refreshRateHz, SI_LIQUIDS_UPDATE_RATES[0] * estimate.timeScale);
+		return displayLimited
+			? `${fit}画面の更新が ${refreshRateHz} Hz なので、これより多く更新しても見えるコマは増えません。`
+			: fit;
 	}
 
 	function currentTilt(): MpmVector2 {
@@ -124,13 +262,23 @@
 			: { x: manualGravityX, y: manualGravityY };
 	}
 
-	function currentMotion(simulationSeconds: number): SiLiquidsMotion {
+	/** Share of an interval of simulation time that the latest kick covers. */
+	function kickShare(startSeconds: number, durationSeconds: number): number {
+		return kickStartSeconds === null
+			? 0
+			: siLiquidsKickShare(startSeconds, durationSeconds, kickStartSeconds);
+	}
+
+	/** Motion of the box over an interval of simulation time. */
+	function currentMotion(startSeconds: number, durationSeconds: number): SiLiquidsMotion {
+		// The kick is averaged over the interval, so its impulse does not depend on the update rate.
+		const share = kickShare(startSeconds, durationSeconds);
 		return {
 			tilt: currentTilt(),
 			shakeAmplitudeG: shaking ? shakeAmplitudeG : 0,
 			shakeFrequencyHz,
 			tumblePeriodSeconds: tumbling ? SI_LIQUIDS_TUMBLE_PERIOD_SECONDS : 0,
-			...(simulationSeconds < kickUntilSeconds ? { kickG: { x: 0, y: -SI_LIQUIDS_KICK_G } } : {})
+			...(share > 0 ? { kickG: { x: 0, y: -SI_LIQUIDS_KICK_G * share } } : {})
 		};
 	}
 
@@ -169,8 +317,9 @@
 		dragTilt = null;
 	}
 
+	/** The kick begins with the next batch, so none of it falls into work already submitted. */
 	function kick(): void {
-		kickUntilSeconds = simulatedSeconds + SI_LIQUIDS_KICK_SECONDS;
+		kickRequested = true;
 	}
 
 	function handleDeviceOrientation(event: DeviceOrientationEvent): void {
@@ -276,6 +425,30 @@
 			throw new RangeError('viscosity は 0 または 1 です。');
 		}
 		viscous = viscosity !== '0';
+		const rate = searchParams.get('rate');
+		if (rate !== null) {
+			const match = SI_LIQUIDS_UPDATE_RATES.find((value) => String(value) === rate);
+			if (match === undefined) {
+				throw new RangeError(`rate は ${SI_LIQUIDS_UPDATE_RATES.join('・')} のいずれかです。`);
+			}
+			updateRate = match;
+		}
+		const scale = searchParams.get('scale');
+		if (scale !== null) {
+			const match = SI_LIQUIDS_RENDER_SCALES.find((value) => String(value) === scale);
+			if (match === undefined) {
+				throw new RangeError(`scale は ${SI_LIQUIDS_RENDER_SCALES.join('・')} のいずれかです。`);
+			}
+			renderScale = match;
+		}
+		const speed = searchParams.get('speed');
+		if (speed !== null) {
+			const match = SI_LIQUIDS_TIME_SCALES.find((value) => String(value) === speed);
+			if (match === undefined) {
+				throw new RangeError(`speed は ${SI_LIQUIDS_TIME_SCALES.join('・')} のいずれかです。`);
+			}
+			timeScale = match;
+		}
 	}
 
 	onMount(() => {
@@ -294,17 +467,50 @@
 		// Set by every completed batch: a readback is only worth it once the state has moved on.
 		let diagnosticsStale = true;
 		let renderRequested = false;
+		// A frame is drawn only when it would differ from the one on screen.
+		let renderDirty = true;
+		let renderedMode: MpmMlsGpuRenderMode | null = null;
 		let liquidIndices: Uint8Array = new Uint8Array(0);
 		let particleSpacingM = 0;
+
+		const framePacer = new MpmFramePacer();
+		const loadCounter = new MpmLoadCounter();
+		const frameIntervalsMs: number[] = [];
+		let loadSamples: { snapshot: MpmLoadSnapshot; unprocessedSeconds: number }[] = [];
+		let warmupBatches = LOAD_WARMUP_BATCHES;
+		let appliedPacing = '';
+		let wasPaused = false;
+		let autoProbeUsed = false;
+		// While the lab measures the device it overrides the pacing without touching the controls.
+		let probeUpdateRate: SiLiquidsUpdateRate | null = null;
+		let probeRenderScale: SiLiquidsRenderScale | null = null;
+		let probeHold = false;
+		let probeAborted = false;
+		const PROBE_ABORTED = Symbol('probe aborted');
+		let waiters: (() => void)[] = [];
+
+		/** Resolves on the next animation frame or completed GPU round trip. */
+		const nextEvent = (): Promise<void> => new Promise((resolve) => waiters.push(resolve));
+		const notify = (): void => {
+			const pending = waiters;
+			waiters = [];
+			for (const resolve of pending) resolve();
+		};
 
 		const resizeCanvas = (): void => {
 			const bounds = canvas.getBoundingClientRect();
 			if (bounds.width <= 0 || bounds.height <= 0) return;
-			const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+			const pixelRatio =
+				Math.min(window.devicePixelRatio || 1, 2) * (probeRenderScale ?? renderScale);
 			const width = Math.max(1, Math.round(bounds.width * pixelRatio));
 			const height = Math.max(1, Math.round(bounds.height * pixelRatio));
 			if (canvas.width !== width) canvas.width = width;
 			if (canvas.height !== height) canvas.height = height;
+			if (canvasPixels.width !== width || canvasPixels.height !== height) {
+				canvasPixels = { width, height };
+				// Resizing clears the canvas.
+				renderDirty = true;
+			}
 		};
 		const resizeObserver = new ResizeObserver(resizeCanvas);
 		resizeObserver.observe(canvas);
@@ -313,14 +519,25 @@
 
 		const submitRender = (activeSolver: MpmMlsGpuSolver, timestamp: number): void => {
 			activeSolver.render(renderMode);
+			renderDirty = false;
+			renderRequested = false;
+			renderedMode = renderMode;
 			if (renderWindowStartedAt === 0) renderWindowStartedAt = timestamp;
 			submittedRenderCount += 1;
+			// Until the queue has drained, the frame is work the GPU still owes.
+			loadCounter.recordRender();
+			loadCounter.begin(performance.now());
+			void activeSolver
+				.measureQueueCompletionMs()
+				.catch(() => undefined)
+				.then(() => loadCounter.end(performance.now()));
 		};
 
 		const fail = (cause: unknown): void => {
 			paused = true;
 			errorMessage = describeError(cause);
 			statusMessage = 'シミュレーションを停止しました。';
+			notify();
 		};
 
 		const start = async (): Promise<void> => {
@@ -361,6 +578,7 @@
 			solver = createdSolver;
 			solverReady = true;
 			statusMessage = 'シミュレーションを実行中です。';
+			resizeCanvas();
 			submitRender(solver, performance.now());
 			void solver.deviceLost.then((info) => {
 				if (disposed || solver !== createdSolver || info.reason === 'destroyed') return;
@@ -376,12 +594,56 @@
 			}
 		};
 
+		const resetLoadWindow = (): void => {
+			loadSamples = [];
+			load = null;
+			unprocessedGrowth = 0;
+		};
+
+		// Sampled as a batch completes, so that the window never cuts a batch in two.
+		const sampleLoad = (nowMs: number): void => {
+			if (warmupBatches > 0) {
+				warmupBatches -= 1;
+				return;
+			}
+			if (probeRunning) return;
+			const latest = loadSamples.at(-1);
+			if (latest && nowMs - latest.snapshot.timestampMs < LOAD_SAMPLE_INTERVAL_MS) return;
+			const snapshot = loadCounter.snapshot(nowMs);
+			loadSamples.push({ snapshot, unprocessedSeconds: simulationAccumulatorSeconds });
+			while (
+				loadSamples.length > 2 &&
+				nowMs - (loadSamples[1]?.snapshot.timestampMs ?? nowMs) >= LOAD_WINDOW_MS
+			) {
+				loadSamples.shift();
+			}
+			const oldest = loadSamples[0];
+			if (!oldest || oldest.snapshot === snapshot) return;
+			const measurement = measureMpmLoad(oldest.snapshot, snapshot);
+			load = measurement;
+			unprocessedGrowth =
+				measurement.wallSeconds > 0
+					? (simulationAccumulatorSeconds - oldest.unprocessedSeconds) / measurement.wallSeconds
+					: 0;
+			// Unprocessed time that keeps piling up is the cue to measure what this device sustains.
+			if (
+				!autoProbeUsed &&
+				measurement.capacity !== null &&
+				measurement.wallSeconds * 1000 >= LOAD_WINDOW_MS - LOAD_SAMPLE_INTERVAL_MS &&
+				simulationAccumulatorSeconds >= AUTO_PROBE_BACKLOG_SECONDS &&
+				classifySiLiquidsHeadroom(measurement.capacity / timeScale) === 'overloaded'
+			) {
+				void runProbe();
+			}
+		};
+
 		// The volume readout needs the particle state; read it between batches, at most twice a
 		// second. The interval runs from the end of a readback and a batch must have completed in
 		// between, so a slow readback can never crowd out the simulation.
 		const readDiagnostics = (activeSolver: MpmMlsGpuSolver): void => {
 			diagnosticsPending = true;
 			diagnosticsStale = false;
+			loadCounter.begin(performance.now());
 			void activeSolver
 				.readParticles()
 				.then((particles) => {
@@ -396,13 +658,15 @@
 					if (!disposed) fail(cause);
 				})
 				.finally(() => {
+					const completedAt = performance.now();
+					loadCounter.end(completedAt);
 					diagnosticsPending = false;
-					diagnosticsDueAt = performance.now() + DIAGNOSTICS_INTERVAL_MS;
+					diagnosticsDueAt = completedAt + DIAGNOSTICS_INTERVAL_MS;
+					notify();
 					if (disposed || solver !== activeSolver || errorMessage) return;
 					if (renderRequested) {
 						try {
-							submitRender(activeSolver, performance.now());
-							renderRequested = false;
+							submitRender(activeSolver, completedAt);
 						} catch (cause) {
 							fail(cause);
 						}
@@ -413,26 +677,51 @@
 
 		const pumpSimulation = (): void => {
 			const activeSolver = solver;
-			if (disposed || errorMessage || batchPending || diagnosticsPending || !activeSolver) {
+			if (
+				disposed ||
+				errorMessage ||
+				batchPending ||
+				diagnosticsPending ||
+				probeHold ||
+				!activeSolver
+			) {
 				return;
 			}
 			if (diagnosticsStale && performance.now() >= diagnosticsDueAt) {
 				readDiagnostics(activeSolver);
 				return;
 			}
-			if (paused || simulationAccumulatorSeconds < SI_FLUID_FIXED_STEP_SECONDS) return;
+			// One update advances this much simulation time in a single GPU round trip.
+			const macrosteps = siLiquidsMacrostepsPerUpdate(probeUpdateRate ?? updateRate);
+			const updateSeconds = macrosteps * SI_FLUID_FIXED_STEP_SECONDS;
+			if (paused || simulationAccumulatorSeconds < updateSeconds) return;
 			try {
 				const bounds = activeSolver.cflBounds;
 				if (bounds === null) {
 					throw new Error('この材料から安全な CFL 上限を導出できませんでした。');
 				}
-				const { gravity, gravityMagnitude, oscillationAmplitude } = siLiquidsAcceleration(
-					currentMotion(simulatedSeconds),
-					simulatedSeconds,
-					SI_FLUID_FIXED_STEP_SECONDS
-				);
+				const startSeconds = simulatedSeconds;
+				if (kickRequested) {
+					kickRequested = false;
+					kickStartSeconds = startSeconds;
+				}
+				const acceleration = (offsetSeconds: number, durationSeconds: number) =>
+					siLiquidsAcceleration(
+						currentMotion(startSeconds + offsetSeconds, durationSeconds),
+						startSeconds + offsetSeconds,
+						durationSeconds
+					);
+				const planned = acceleration(0, updateSeconds);
+				// The CFL envelope has to cover a kick at full strength wherever it falls in the
+				// update, not its mean: a batch cut short by the microstep cap may hold all of it.
+				const kickedShare = kickShare(startSeconds, updateSeconds);
+				const gravityMagnitude =
+					planned.gravityMagnitude +
+					(kickedShare > KICK_SHARE_TOLERANCE
+						? (1 - kickedShare) * SI_LIQUIDS_KICK_G * SI_LIQUIDS_STANDARD_GRAVITY_M_PER_S2
+						: 0);
 				const { batch, velocityBound } = calculateMpmCflStepBatch({
-					accumulatorSeconds: SI_FLUID_FIXED_STEP_SECONDS,
+					accumulatorSeconds: updateSeconds,
 					elapsedSeconds: 0,
 					simulationSpeed: 1,
 					fixedStepSeconds: SI_FLUID_FIXED_STEP_SECONDS,
@@ -443,12 +732,17 @@
 					maxMicrosteps: SI_FLUID_MAX_MICROSTEPS_PER_BATCH,
 					allowPartialBatch: true,
 					gravityMagnitude,
-					oscillationAmplitude,
+					oscillationAmplitude: planned.oscillationAmplitude,
 					dragRadius: 0,
 					dragStiffness: 0,
 					dragDamping: 0
 				});
 				if (batch.macroStepCount === 0) return;
+				// The microstep cap can shorten a batch; its mean acceleration follows.
+				const gravity =
+					batch.simulatedSeconds === updateSeconds
+						? planned.gravity
+						: acceleration(0, batch.simulatedSeconds).gravity;
 				simulationAccumulatorSeconds = Math.max(
 					0,
 					simulationAccumulatorSeconds - batch.simulatedSeconds
@@ -456,14 +750,20 @@
 				inFlightSeconds = batch.simulatedSeconds;
 				batchPending = true;
 				const startedAt = performance.now();
+				loadCounter.begin(startedAt);
 				void activeSolver
 					.stepCflBatchAdaptive(
 						batch.macroStepCount,
 						batch.macroDt,
 						batch.microstepPlan,
 						velocityBound,
-						SI_FLUID_MAX_MICROSTEPS_PER_BATCH,
-						gravity
+						// The plan stays within one batch's cap. Rejected attempts draw on the same
+						// allowance per macrostep as the default pacing: a fused batch planned up to
+						// the cap would otherwise have no microsteps left to retry with.
+						SI_FLUID_MAX_MICROSTEPS_PER_BATCH * macrosteps,
+						gravity,
+						(offsetSeconds, durationSeconds) =>
+							acceleration(offsetSeconds, durationSeconds).gravity
 					)
 					.then((measurement) => {
 						if (disposed) return;
@@ -477,19 +777,30 @@
 						latestVelocityBound = measurement.recommendedVelocityBound;
 						lastBatchMicrosteps = measurement.attemptedMicroStepCount;
 						lastBatchMilliseconds = performance.now() - startedAt;
+						// The microsteps the time step asked for; retried attempts show in the busy time.
+						loadCounter.recordBatch(
+							measurement.simulatedDuration,
+							Math.round(
+								(batch.microstepPlan.stepCount * measurement.simulatedDuration) / batch.macroDt
+							)
+						);
 						diagnosticsStale = true;
+						renderDirty = true;
 					})
 					.catch((cause: unknown) => {
 						if (!disposed) fail(cause);
 					})
 					.finally(() => {
+						const completedAt = performance.now();
+						loadCounter.end(completedAt);
 						inFlightSeconds = 0;
 						batchPending = false;
+						if (!disposed && !errorMessage) sampleLoad(completedAt);
+						notify();
 						if (disposed || solver !== activeSolver || errorMessage) return;
 						if (renderRequested) {
 							try {
-								submitRender(activeSolver, performance.now());
-								renderRequested = false;
+								submitRender(activeSolver, completedAt);
 							} catch (cause) {
 								fail(cause);
 							}
@@ -501,12 +812,153 @@
 			}
 		};
 
+		const median = (values: readonly number[]): number => {
+			const sorted = [...values].sort((first, second) => first - second);
+			const middle = sorted.length / 2;
+			return sorted.length % 2 === 0
+				? ((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) / 2
+				: (sorted[Math.floor(middle)] ?? 0);
+		};
+
+		// Measure what this device sustains: the cost of a frame at each resolution, then the
+		// load of the running lab at each update rate. Nothing is applied; the controls stay put.
+		const runProbe = async (): Promise<void> => {
+			const activeSolver = solver;
+			if (!activeSolver || probeRunning || paused || errorMessage) return;
+			autoProbeUsed = true;
+			probeRunning = true;
+			probeAborted = false;
+			probeNote = '';
+			recommendation = null;
+			resetLoadWindow();
+			const trialRenderScale = renderScale;
+			const check = (): void => {
+				if (disposed || solver !== activeSolver || probeAborted || paused || errorMessage) {
+					throw PROBE_ABORTED;
+				}
+			};
+			try {
+				// Frames are timed with the simulation held, so the GPU has nothing else to do.
+				probeStep = '描画の重さを測っています';
+				probeHold = true;
+				while (batchPending || diagnosticsPending) await nextEvent();
+				check();
+				const idleSamples: number[] = [];
+				for (let sample = 0; sample < PROBE_FRAME_SAMPLES; sample += 1) {
+					idleSamples.push(await activeSolver.measureQueueCompletionMs());
+				}
+				const idleMs = median(idleSamples);
+				const renderCosts: SiLiquidsRenderCost[] = [];
+				for (const scale of SI_LIQUIDS_RENDER_SCALES) {
+					probeRenderScale = scale;
+					resizeCanvas();
+					const frameSamples: number[] = [];
+					// The first frame at a new size also allocates its target, so it is not timed.
+					for (let sample = 0; sample <= PROBE_FRAME_SAMPLES; sample += 1) {
+						const startedAt = performance.now();
+						activeSolver.render(renderMode);
+						await activeSolver.measureQueueCompletionMs();
+						if (sample > 0) frameSamples.push(performance.now() - startedAt);
+						check();
+					}
+					renderCosts.push({
+						renderScale: scale,
+						secondsPerFrame: Math.max(0, median(frameSamples) - idleMs) / 1000
+					});
+				}
+				probeRenderScale = null;
+				resizeCanvas();
+				probeHold = false;
+
+				// A trial starts and ends as a batch completes, so it holds whole batches only.
+				const completedBatches = (): number => loadCounter.snapshot(performance.now()).batches;
+				const nextBatch = async (): Promise<void> => {
+					const before = completedBatches();
+					while (completedBatches() === before) {
+						await nextEvent();
+						check();
+					}
+				};
+				const trials: SiLiquidsRateTrial[] = [];
+				for (const rate of SI_LIQUIDS_UPDATE_RATES) {
+					probeStep = `${rate} 回/秒の負荷を測っています`;
+					probeUpdateRate = rate;
+					framePacer.reset();
+					// A batch submitted at the previous rate may still be in flight.
+					await nextBatch();
+					const from = loadCounter.snapshot(performance.now());
+					let to = from;
+					do {
+						await nextBatch();
+						to = loadCounter.snapshot(performance.now());
+					} while (
+						!isSiLiquidsProbeTrialComplete(
+							to.timestampMs - from.timestampMs,
+							to.batches - from.batches
+						)
+					);
+					trials.push({ updateRate: rate, load: measureMpmLoad(from, to) });
+				}
+				recommendation = recommendSiLiquidsPacing({
+					trials,
+					trialRenderScale,
+					renderCosts,
+					refreshRateHz: refreshRateHz > 0 ? refreshRateHz : 60
+				});
+				recommendationOffered = recommendation !== null;
+				if (recommendation === null) probeNote = '計測できませんでした。';
+			} catch (cause) {
+				if (cause === PROBE_ABORTED) {
+					if (!disposed) probeNote = '計測を中断しました。';
+				} else if (!disposed) {
+					fail(cause);
+				}
+			} finally {
+				probeUpdateRate = null;
+				probeRenderScale = null;
+				probeHold = false;
+				probeRunning = false;
+				probeStep = '';
+				if (!disposed) {
+					resizeCanvas();
+					framePacer.reset();
+					resetLoadWindow();
+					renderDirty = true;
+				}
+			}
+		};
+
 		const renderFrame = (timestamp: number): void => {
 			if (disposed) return;
-			if (lastFrameTimestamp !== null && !paused && solver) {
-				simulationAccumulatorSeconds += Math.max(0, (timestamp - lastFrameTimestamp) / 1000);
+			if (lastFrameTimestamp !== null) {
+				const elapsedMs = Math.max(0, timestamp - lastFrameTimestamp);
+				frameIntervalsMs.push(elapsedMs);
+				if (frameIntervalsMs.length > FRAME_INTERVAL_SAMPLES) frameIntervalsMs.shift();
+				if (!paused && solver && !probeHold) {
+					simulationAccumulatorSeconds += (elapsedMs / 1000) * timeScale;
+				}
 			}
 			lastFrameTimestamp = timestamp;
+
+			const pacing = `${updateRate}/${renderScale}/${timeScale}`;
+			if (pacing !== appliedPacing) {
+				appliedPacing = pacing;
+				// A change of pacing is explicit, so the time the old one left unprocessed is dropped.
+				simulationAccumulatorSeconds = 0;
+				framePacer.reset();
+				resizeCanvas();
+				resetLoadWindow();
+				if (probeRunning) probeAborted = true;
+			}
+			if (paused !== wasPaused) {
+				wasPaused = paused;
+				resetLoadWindow();
+			}
+			if (probeRunning && (paused || errorMessage)) probeAborted = true;
+			if (probeRequested) {
+				probeRequested = false;
+				void runProbe();
+			}
 
 			if (renderWindowStartedAt === 0) renderWindowStartedAt = timestamp;
 			if (timestamp - renderWindowStartedAt >= 500) {
@@ -517,16 +969,24 @@
 				simulationWindowStartedAt = simulatedSeconds;
 				submittedRenderCount = 0;
 				renderWindowStartedAt = timestamp;
+				refreshRateHz = estimateRefreshRateHz(frameIntervalsMs) ?? refreshRateHz;
 			}
 
 			const activeSolver = solver;
-			if (activeSolver && !errorMessage) {
-				renderRequested = true;
+			if (activeSolver && !errorMessage && !probeHold) {
+				if (renderMode !== renderedMode) renderDirty = true;
+				// A pending batch will have changed the picture by the time the frame is drawn.
+				if (
+					(renderDirty || batchPending) &&
+					!renderRequested &&
+					framePacer.shouldRender(timestamp, probeUpdateRate ?? updateRate)
+				) {
+					renderRequested = true;
+				}
 				// Frames queue behind a pending batch or readback instead of piling up on the GPU.
-				if (!batchPending && !diagnosticsPending) {
+				if (renderRequested && !batchPending && !diagnosticsPending) {
 					try {
 						submitRender(activeSolver, timestamp);
-						renderRequested = false;
 					} catch (cause) {
 						fail(cause);
 					}
@@ -535,8 +995,19 @@
 			}
 
 			unprocessedSeconds = simulationAccumulatorSeconds + inFlightSeconds;
+			notify();
 			frameHandle = requestAnimationFrame(renderFrame);
 		};
+
+		const handleVisibilityChange = (): void => {
+			// Time spent in the background is not simulation time the lab owes.
+			lastFrameTimestamp = null;
+			frameIntervalsMs.length = 0;
+			resetLoadWindow();
+			if (probeRunning) probeAborted = true;
+			notify();
+		};
+		document.addEventListener('visibilitychange', handleVisibilityChange);
 
 		refreshDeviceOrientationSupport();
 		void start().catch(fail);
@@ -545,8 +1016,10 @@
 		return () => {
 			disposed = true;
 			cancelAnimationFrame(frameHandle);
+			notify();
 			resizeObserver.disconnect();
 			window.removeEventListener('resize', resizeCanvas);
+			document.removeEventListener('visibilitychange', handleVisibilityChange);
 			window.removeEventListener('deviceorientation', handleDeviceOrientation);
 			solver?.dispose();
 			solver = null;
@@ -608,10 +1081,49 @@
 				</canvas>
 			</div>
 
+			{#if probeRunning}
+				<p class="pacing-notice" role="status">
+					この端末に合う設定を計測しています。{probeStep}…
+				</p>
+			{:else if recommended && recommendationOffered && !recommendationApplied}
+				<div class="pacing-notice" role="status">
+					<p>
+						<strong>推奨: {pacingLabel(recommended)}</strong>
+						{describeRecommendation(recommended)}
+					</p>
+					<button
+						class="primary-button"
+						type="button"
+						onclick={() => recommended && setPacing(recommended)}
+					>
+						この設定にする
+					</button>
+				</div>
+			{:else if measurementSuggested}
+				<div class="pacing-notice" role="status">
+					<p>
+						処理が追いついていません（処理能力 {(load?.capacity ?? 0).toFixed(2)}×）。この端末に合う設定を計測できます。
+					</p>
+					<button
+						class="primary-button"
+						type="button"
+						onclick={() => (probeRequested = true)}
+						disabled={paused || Boolean(errorMessage)}
+					>
+						計測する
+					</button>
+				</div>
+			{/if}
+
 			<div class="metrics" aria-label="シミュレーション計測値">
 				<div class="metric">
 					<span>描画提出 / 秒</span>
-					<strong>{measuredFps.toFixed(0)} <small>/ 120 目標</small></strong>
+					<strong>
+						{measuredFps.toFixed(0)}
+						<small>
+							/ {Number.isInteger(renderTarget) ? renderTarget : renderTarget.toFixed(1)} 目標
+						</small>
+					</strong>
 				</div>
 				<div class="metric">
 					<span>液体粒子</span>
@@ -627,7 +1139,10 @@
 				</div>
 				<div class="metric">
 					<span>実効時間倍率</span>
-					<strong>{effectiveSpeed.toFixed(2)} <small>×</small></strong>
+					<strong>
+						{effectiveSpeed.toFixed(2)}
+						<small>×{timeScale === 1 ? '' : `（設定 ${timeScale}×）`}</small>
+					</strong>
 				</div>
 				<div class="metric">
 					<span>未処理時間</span>
@@ -784,6 +1299,163 @@
 					step="0.1"
 					bind:value={shakeFrequencyHz}
 				/>
+			</fieldset>
+
+			<fieldset class="control-group pacing-controls">
+				<legend>性能と描画設定</legend>
+				<div class="load-status" data-status={probeRunning ? 'probing' : (loadStatus ?? 'unknown')}>
+					<strong>
+						{#if probeRunning}
+							計測中です
+						{:else if loadStatus}
+							{LOAD_STATUS_LABELS[loadStatus]}
+						{:else}
+							{paused ? '一時停止中です' : '計測を待っています'}
+						{/if}
+					</strong>
+					{#if load && load.capacity !== null && headroom !== null && !probeRunning}
+						<span>
+							処理能力 {load.capacity.toFixed(2)}×（{timeScaleLabel(timeScale)}に必要な量の
+							{headroom.toFixed(2)} 倍）
+						</span>
+					{/if}
+				</div>
+				<p class="control-description">
+					処理能力は、いまの設定でこの端末が進められるシミュレーション時間の倍率です。再生速度を下回ると未処理時間が溜まります。
+				</p>
+				<dl class="property-list">
+					<div>
+						<dt>GPU が働いている割合</dt>
+						<dd>{load ? `${(load.utilization * 100).toFixed(0)}%` : '—'}</dd>
+					</div>
+					<div>
+						<dt>未処理時間の増え方</dt>
+						<dd>{load ? `${unprocessedGrowth >= 0 ? '+' : ''}${unprocessedGrowth.toFixed(2)} 秒/秒` : '—'}</dd>
+					</div>
+					<div>
+						<dt>画面の更新</dt>
+						<dd>{refreshRateHz > 0 ? `${refreshRateHz} Hz` : '—'}</dd>
+					</div>
+					<div>
+						<dt>キャンバス</dt>
+						<dd>{canvasPixels.width}×{canvasPixels.height} px</dd>
+					</div>
+				</dl>
+
+				<p class="control-label">更新と描画の回数</p>
+				<div class="button-row three-buttons" role="group" aria-label="更新と描画の回数">
+					{#each SI_LIQUIDS_UPDATE_RATES as option}
+						<button
+							class="secondary-button"
+							type="button"
+							onclick={() => setPacing({ updateRate: option })}
+							aria-pressed={updateRate === option}
+						>
+							{option} 回/秒
+						</button>
+					{/each}
+				</div>
+				<p class="control-description">
+					1 回の更新で進める時間（1/120・1/60・1/30 秒）です。回数を減らすと GPU との往復と描画が減りますが、
+					内部の計算ステップ数は変わりません。
+				</p>
+
+				<p class="control-label">描画解像度</p>
+				<div class="button-row three-buttons" role="group" aria-label="描画解像度">
+					{#each SI_LIQUIDS_RENDER_SCALES as option}
+						<button
+							class="secondary-button"
+							type="button"
+							onclick={() => setPacing({ renderScale: option })}
+							aria-pressed={renderScale === option}
+						>
+							{RENDER_SCALE_LABELS[option]}
+						</button>
+					{/each}
+				</div>
+
+				<p class="control-label">再生速度</p>
+				<div class="button-row three-buttons" role="group" aria-label="再生速度">
+					{#each SI_LIQUIDS_TIME_SCALES as option}
+						<button
+							class="secondary-button"
+							type="button"
+							onclick={() => setPacing({ timeScale: option })}
+							aria-pressed={timeScale === option}
+						>
+							{timeScaleLabel(option)}
+						</button>
+					{/each}
+				</div>
+				<p class="control-description">
+					等速に届かない端末では、再生速度を下げると未処理時間が溜まらなくなります。設定を切り替えると、溜まっていた未処理時間は破棄します。
+				</p>
+
+				<button
+					class="secondary-button full-width"
+					type="button"
+					onclick={() => (probeRequested = true)}
+					disabled={!solverReady || paused || probeRunning || Boolean(errorMessage)}
+				>
+					{probeRunning ? `計測中: ${probeStep}` : 'この端末に合う設定を計測する'}
+				</button>
+				{#if probeNote}
+					<p class="control-description">{probeNote}</p>
+				{/if}
+				{#if recommendation && recommended}
+					<div class="probe-result">
+						<table class="probe-table">
+							<caption>
+								{timeScaleLabel(recommended.timeScale)}で動かしたときの処理能力の見積もり（画面
+								{refreshRateHz > 0 ? refreshRateHz : 60} Hz）。{recommended.timeScale}× を上回れば追いつけます。
+							</caption>
+							<thead>
+								<tr>
+									<th scope="col">更新と描画</th>
+									{#each SI_LIQUIDS_RENDER_SCALES as scale}
+										<th scope="col">解像度 {RENDER_SCALE_LABELS[scale]}</th>
+									{/each}
+								</tr>
+							</thead>
+							<tbody>
+								{#each SI_LIQUIDS_UPDATE_RATES as rate}
+									<tr>
+										<th scope="row">{rate} 回/秒</th>
+										{#each SI_LIQUIDS_RENDER_SCALES as scale}
+											{@const estimate = recommendation.estimates.find(
+												(candidate) =>
+													candidate.updateRate === rate &&
+													candidate.renderScale === scale &&
+													candidate.timeScale === recommended.timeScale
+											)}
+											<td
+												class:recommended-cell={recommended.updateRate === rate &&
+													recommended.renderScale === scale}
+											>
+												{estimate ? `${estimate.capacity.toFixed(2)}×` : '—'}
+											</td>
+										{/each}
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+						<p class="control-description">
+							<strong>推奨: {pacingLabel(recommended)}</strong>
+							{describeRecommendation(recommended)}
+						</p>
+						{#if recommendationApplied}
+							<p class="control-description">いまの設定が推奨と同じです。</p>
+						{:else}
+							<button
+								class="primary-button full-width"
+								type="button"
+								onclick={() => setPacing(recommended)}
+							>
+								この設定にする
+							</button>
+						{/if}
+					</div>
+				{/if}
 			</fieldset>
 
 			<fieldset class="control-group">
@@ -1097,6 +1769,36 @@
 		cursor: grabbing;
 	}
 
+	.pacing-notice {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.8rem;
+		width: min(100%, 76vh);
+		margin: 0.8rem auto 0;
+		padding: 0.7rem 0.8rem;
+		border: 1px solid #8a6a2b;
+		border-radius: 0.65rem;
+		background: #2a2418;
+		color: #f1d6a6;
+		font-size: 0.82rem;
+		line-height: 1.5;
+	}
+
+	.pacing-notice p {
+		margin: 0;
+	}
+
+	.pacing-notice strong {
+		display: block;
+		color: #ffe7b8;
+	}
+
+	.pacing-notice button {
+		flex: 0 0 auto;
+		padding: 0 0.9rem;
+	}
+
 	.metrics {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1317,6 +2019,88 @@
 		font-weight: 750;
 	}
 
+	.load-status {
+		display: grid;
+		gap: 0.2rem;
+		padding: 0.6rem 0.7rem;
+		border-left: 3px solid #718096;
+		background: #0c1624;
+		font-size: 0.8rem;
+	}
+
+	.load-status strong {
+		font-size: 0.9rem;
+	}
+
+	.load-status span {
+		color: #9aadc2;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.load-status[data-status='comfortable'] {
+		border-left-color: #43d39e;
+	}
+
+	.load-status[data-status='tight'],
+	.load-status[data-status='probing'] {
+		border-left-color: #e6a746;
+	}
+
+	.load-status[data-status='overloaded'] {
+		border-left-color: #e2647a;
+	}
+
+	.control-label {
+		margin: 0.2rem 0 0;
+		font-size: 0.82rem;
+	}
+
+	.probe-result {
+		display: grid;
+		gap: 0.6rem;
+	}
+
+	.probe-table {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: 0.78rem;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.probe-table caption {
+		padding-bottom: 0.4rem;
+		color: #9aadc2;
+		line-height: 1.5;
+		text-align: left;
+	}
+
+	.probe-table th,
+	.probe-table td {
+		padding: 0.35rem 0.4rem;
+		border-top: 1px solid #233449;
+		text-align: right;
+	}
+
+	.probe-table th:first-child {
+		text-align: left;
+	}
+
+	.probe-table thead th {
+		color: #93a5ba;
+		font-weight: 600;
+	}
+
+	.probe-table .recommended-cell {
+		background: #1d3650;
+		color: #fff;
+		font-weight: 700;
+	}
+
+	.control-description strong {
+		display: block;
+		color: #e5edf7;
+	}
+
 	.control-description,
 	.sensor-message {
 		margin: 0;
@@ -1403,7 +2187,8 @@
 			grid-template-columns: minmax(0, 1fr);
 		}
 
-		.simulation-frame {
+		.simulation-frame,
+		.pacing-notice {
 			width: min(100%, 70vh, 720px);
 		}
 
@@ -1413,6 +2198,7 @@
 
 		.status-card,
 		.button-row,
+		.pacing-controls,
 		.motion-controls,
 		.gravity-controls,
 		.error-message,

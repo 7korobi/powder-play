@@ -1,0 +1,648 @@
+// Checks the engine of the viewer (the function its worker runs) against the lab's motion model
+// (src/lib/mpm/scenes/si-liquids-motion.ts) and the prototype's own measures, with a clock that this
+// script moves. Run it after changing viewer.html or mac-apic.mjs:
+//
+//   node scripts/implicit-pressure/build-viewer.mjs && node scripts/implicit-pressure/check-viewer.mjs
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createSimulation } from './mac-apic.mjs';
+
+const built = process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), 'dist', 'viewer.html');
+if (!existsSync(built)) throw new Error(`${built} is missing: run build-viewer.mjs first.`);
+const html = readFileSync(built, 'utf8');
+// The engine is the first function of the page's own script, up to the comment that opens the shaders.
+const page = html.slice(html.lastIndexOf('<script type="module">'));
+const source = page.slice(page.indexOf('function engine('), page.indexOf("// The lab's liquid view"));
+if (!source.startsWith('function engine(')) throw new Error('The engine was not found in the built page.');
+const G = 9.81, UPDATE = 1 / 120;
+let failures = 0;
+const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`); if (!ok) failures += 1; };
+
+/**
+ * `stepCostMs`: how long this pretend device takes for one step; the clock moves on by it inside every
+ * update. `sleepFactor`: how many times longer a step takes when the engine slept before the update
+ * instead of polling, as on a real device (record 18). `helpers`: helper threads this pretend device
+ * has, and `sharedMs(count)`: what the two shared loops cost per step with `count` of them at work.
+ */
+function harness({ stepCostMs = 0, sleepFactor = 1, helpers = 0, sharedMs = null } = {}) {
+	let nowMs = 1000;
+	const timers = [];
+	const waits = { slept: 0, polled: 0, transfers: 0 };
+	let sleptLast = true;
+	const sent = [];
+	const pulls = [];
+	const crew = { uses: [] };
+	let live = null;
+	const wrapped = (options) => {
+		const simulation = createSimulation(options);
+		const update = simulation.update;
+		if (helpers > 0) simulation.threads = { helpers, working: 0, use(count, watch) { this.working = count; crew.uses.push([count, watch]); } };
+		simulation.update = (gravityAt) => {
+			const steps = update((time) => { const pull = gravityAt(time); pulls.push([time, pull[0], pull[1]]); return pull; });
+			nowMs += stepCostMs * steps * (sleptLast ? sleepFactor : 1);
+			// Far more than the loops really took here, so that the pretend cost is what the engine sees.
+			if (sharedMs) simulation.spent.advect += sharedMs(simulation.threads.working) * steps;
+			return steps;
+		};
+		live = simulation;
+		return simulation;
+	};
+	// The engine waits either by a timer or, where it must not rest, by posting to itself; both end up in `timers`.
+	class Channel {
+		constructor() {
+			this.port1 = { onmessage: null };
+			this.port2 = { postMessage: () => { waits.polled += 1; sleptLast = false; timers.push(() => this.port1.onmessage?.({})); } };
+		}
+	}
+	const engine = new Function('performance', 'setTimeout', 'MessageChannel', `${source}; return engine;`)({ now: () => nowMs }, (callback) => { waits.slept += 1; sleptLast = true; timers.push(callback); }, Channel);
+	const receive = engine(wrapped, (message, transfer) => { if (transfer !== undefined) waits.transfers += 1; sent.push(message); });
+	/** Moves the clock on by `ms` in steps of one update and lets the engine tick at each. */
+	const pass = (ms, stepMs = 4) => {
+		for (let spent = 0; spent < ms - 1e-9; spent += stepMs) { nowMs += stepMs; for (const callback of timers.splice(0)) callback(); }
+	};
+	return { receive, pass, sent, pulls, waits, crew, get simulation() { return live; }, get clock() { return nowMs; } };
+}
+const near = (a, b, tolerance = 1e-9) => Math.abs(a - b) <= tolerance;
+
+// 1. At rest the pull is straight down and the clock is kept.
+{
+	const h = harness();
+	h.receive({ type: 'tune', values: {} });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	check('scene message', h.sent[0].type === 'scene' && h.sent[0].particles === 4480 && h.sent[0].kind.length === 4480 && h.sent[1].type === 'frame' && h.sent[1].positions.length === 8960);
+	h.pass(1000);
+	check('one second of clock is 120 updates', near(h.simulation.time, 1, UPDATE + 1e-9), `time ${h.simulation.time.toFixed(4)}`);
+	check('pull at rest', h.pulls.every(([, x, y]) => x === 0 && near(y, -G)));
+	const reports = h.sent.filter((message) => message.type === 'report');
+	const last = reports.at(-1);
+	const own = h.simulation.diagnostics().liquids;
+	check('reports every half second', reports.length >= 2 && reports.length <= 3, `${reports.length} reports`);
+	check('purity equals the prototype\'s', last.purity.every((entry, index) => entry.name === own[index].name) , last.purity.map((entry) => entry.value.toFixed(4)).join(' '));
+	const advanced = reports.filter((report) => report.advanced).reduce((sum, report) => [sum[0] + report.advanced.simulated, sum[1] + report.advanced.wall], [0, 0]);
+	check('clock kept', near(advanced[0] / advanced[1], 1, 0.02), `${(advanced[0] / advanced[1]).toFixed(3)}`);
+	// A transferred buffer is detached in the engine's thread, which slows every array access there in some engines (record 17).
+	check('frames reach the page as copies, never as transfers', h.waits.transfers === 0 && h.sent.filter((message) => message.type === 'frame').length > 100);
+}
+// 1b. Purity against diagnostics at the same instant.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'inverted', fill: 0.7 });
+	h.pass(1500);
+	h.receive({ type: 'pace', running: false, speed: 1 });
+	h.pass(20);
+	const last = h.sent.filter((message) => message.type === 'report').at(-1);
+	const own = h.simulation.diagnostics();
+	check('purity equals diagnostics() after 1.5 s of overturn', last.purity.every((entry, index) => near(entry.value, own.liquids[index].purity, 1e-12)), `${last.purity.map((entry) => entry.value.toFixed(3)).join(' ')} vs ${own.liquids.map((entry) => entry.purity.toFixed(3)).join(' ')}`);
+	check('speed equals diagnostics()', near(last.speed, own.rmsSpeed, 1e-12), `${(last.speed * 1000).toFixed(1)} mm/s`);
+	const before = h.simulation.time;
+	h.pass(500);
+	check('paused: time stands still', h.simulation.time === before);
+}
+// 2. Shake: A g sin(2 pi f (t - t0)) from the moment it is switched on, sideways only.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(250);
+	const since = h.simulation.time;
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 0.5, shakeHz: 2, tumbling: false } });
+	const from = h.pulls.length;
+	h.pass(1500);
+	const during = h.pulls.slice(from);
+	const worst = Math.max(...during.map(([time, x, y]) => Math.max(Math.abs(x - 0.5 * G * Math.sin(2 * Math.PI * 2 * (time - since))), Math.abs(y + G))));
+	check('shake follows 0.5 g sin(2 pi 2 Hz t) from switch-on', worst < 1e-9, `worst difference ${worst.toExponential(2)} m/s^2 over ${during.length} steps`);
+	check('shake starts without a jump', during[0][1] === 0);
+	// Changing the rate keeps the phase.
+	const at = h.pulls.at(-1);
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 0.5, shakeHz: 5, tumbling: false } });
+	h.pass(12);
+	const next = h.pulls.at(-1);
+	check('changing the rate does not move the phase', Math.abs(next[1] - at[1]) < 0.5 * G * 2 * Math.PI * 5 * (next[0] - at[0]) + 1e-9, `${at[1].toFixed(3)} -> ${next[1].toFixed(3)} m/s^2`);
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: false } });
+	h.pass(100);
+	check('shake off: straight down again', h.pulls.at(-1)[1] === 0 && near(h.pulls.at(-1)[2], -G));
+}
+// 3. Tumble: the lab's rotation, one turn per 4 s, starting from the tilt.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	h.pass(100);
+	const since = h.simulation.time;
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: true } });
+	const from = h.pulls.length;
+	h.pass(4000);
+	const during = h.pulls.slice(from);
+	const worst = Math.max(...during.map(([time, x, y]) => {
+		const angle = (2 * Math.PI * (time - since)) / 4;
+		// The lab: [x, y] = [x cos + y sin, y cos - x sin] with y down the screen; the solver's y is up.
+		return Math.max(Math.abs(x - G * Math.sin(angle)), Math.abs(y + G * Math.cos(angle)));
+	}));
+	check('tumble turns once per 4 s as in the lab', worst < 1e-8, `worst difference ${worst.toExponential(2)} m/s^2 over ${during.length} steps`);
+	const quarter = during.find(([time]) => time - since >= 1 - 1e-9);
+	check('after a quarter turn "down" is to the right', near(quarter[1], G, 1e-6) && Math.abs(quarter[2]) < 1e-6, `${quarter[1].toFixed(3)}, ${quarter[2].toFixed(3)}`);
+}
+// 4. Kick: 3 g upward for 0.05 s of simulated time, starting with the next update.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(200);
+	const from = h.pulls.length;
+	const since = h.simulation.time;
+	h.receive({ type: 'kick' });
+	h.pass(400);
+	const during = h.pulls.slice(from);
+	const kicked = during.filter(([, , y]) => near(y, 2 * G));
+	const impulse = during.reduce((sum, [time, , y], index) => sum + (y + G) * ((during[index + 1]?.[0] ?? time) - time), 0);
+	check('kick lasts 0.05 s', kicked.length > 0 && near(kicked[0][0], since) && kicked.every(([time]) => time < since + 0.05 - 1e-9) && during.filter(([time]) => time >= since + 0.05 - 1e-9).every(([, , y]) => near(y, -G)), `${kicked.length} steps, first at +${((kicked[0]?.[0] ?? 0) - since).toFixed(4)} s`);
+	check('kick impulse is 3 g x 0.05 s', near(impulse, 3 * G * 0.05, 1e-9), `${impulse.toFixed(4)} m/s`);
+}
+// 5. Drag: the tilt is the lab's (y down the screen), at most 1 g.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	h.receive({ type: 'motion', motion: { tilt: [0.9, 0], shakeG: 0, shakeHz: 2, tumbling: false } });
+	h.pass(50);
+	check('tilt to the right', near(h.pulls.at(-1)[1], 0.9 * G) && near(h.pulls.at(-1)[2], 0));
+	h.receive({ type: 'motion', motion: { tilt: [0, -0.5], shakeG: 0, shakeHz: 2, tumbling: false } });
+	h.pass(50);
+	check('tilt up the screen is up in the solver', near(h.pulls.at(-1)[1], 0) && near(h.pulls.at(-1)[2], 0.5 * G));
+	check('frame carries the pull in g', near(h.sent.filter((message) => message.type === 'frame').at(-1).gravity[1], 0.5));
+}
+// 6. Tuning reaches the solver while it runs; a new scene starts with it.
+{
+	const h = harness();
+	h.receive({ type: 'tune', values: { waterViscosity: 0.5, driftSeconds: 0.1, courant: 0.8, stepsAtMost: 2, viscosityScale: 1 } });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7 });
+	const { options, kinds, state } = h.simulation;
+	const viscosityOf = (name) => state.viscosity[state.kind.indexOf(kinds.findIndex((entry) => entry.name === name))];
+	check('scene starts with the tuning', options.driftSeconds === 0.1 && options.courant === 0.8 && options.stepsAtMost === 2 && viscosityOf('water') === 0.5 && viscosityOf('oil') === 0.4 && viscosityOf('syrup') === 15);
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 5, tumbling: false } });
+	h.pass(1200);
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: false } });
+	const reports = h.sent.filter((message) => message.type === 'report');
+	check('step cap holds under a 2 g shake', reports.at(-1).steps.most === 2, `most ${reports.at(-1).steps.most}, mean ${reports.at(-1).steps.mean.toFixed(2)}`);
+	h.receive({ type: 'tune', values: { waterViscosity: 1, viscosityScale: 0 } });
+	check('no viscosity', viscosityOf('water') === 0 && viscosityOf('oil') === 0 && viscosityOf('syrup') === 0);
+	h.receive({ type: 'tune', values: { viscosityScale: 1, stepsAtMost: 0, courant: 1.6, driftSeconds: 0 } });
+	check('viscosity back, with the new water value', viscosityOf('water') === 1 && viscosityOf('oil') === 0.4 && viscosityOf('syrup') === 15 && h.simulation.options.driftSeconds === 0 && h.simulation.options.stepsAtMost === 0);
+	h.pass(700);
+	check('still running', Number.isFinite(h.sent.filter((message) => message.type === 'report').at(-1).speed) && !h.sent.some((message) => message.type === 'failed'));
+}
+// 7. Pace: half speed takes twice the clock; a slow device falls behind instead of piling work up.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+	h.receive({ type: 'pace', running: true, speed: 0.5 });
+	const before = h.simulation.time;
+	h.pass(1000);
+	check('half speed', near(h.simulation.time - before, 0.5, UPDATE + 1e-9), `${(h.simulation.time - before).toFixed(3)} s in 1 s`);
+	h.receive({ type: 'pace', running: true, speed: 1 });
+	const start = h.simulation.time;
+	h.pass(1000, 100);
+	check('ten ticks 100 ms apart advance at most 4 updates each', near(h.simulation.time - start, 10 * 4 * UPDATE, 1e-6), `${((h.simulation.time - start) * 120).toFixed(0)} updates`);
+}
+// 8. The automatic step cap follows what a step costs on the device, and never goes below two.
+for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
+	const h = harness({ stepCostMs });
+	h.receive({ type: 'tune', values: { capAutomatic: true } });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7 });
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 2, tumbling: false } });
+	h.pass(1500);
+	const last = h.sent.filter((message) => message.type === 'report').at(-1);
+	check(`automatic cap at ${stepCostMs} ms per step`, h.simulation.options.stepsAtMost === expected && last.cap === expected && (expected === 0 || last.steps.most <= expected) && near(last.stepMs, stepCostMs, 1e-9), `cap ${last.cap}, most ${last.steps.most} steps`);
+}
+{
+	const h = harness({ stepCostMs: 3 });
+	h.receive({ type: 'tune', values: { capAutomatic: false, stepsAtMost: 0 } });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7 });
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 2, tumbling: false } });
+	h.pass(1500);
+	const last = h.sent.filter((message) => message.type === 'report').at(-1);
+	check('without it, no cap is set and none is reported', h.simulation.options.stepsAtMost === 0 && last.cap === null && last.steps.most > 2, `most ${last.steps.most} steps`);
+}
+// 9. Solving the pressure once per step.
+{
+	const h = harness();
+	h.receive({ type: 'tune', values: { releaseRounds: 0 } });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'inverted', fill: 0.7 });
+	h.pass(1000);
+	const { stats, options } = h.simulation;
+	check('one pressure solve per step when re-solving is off', options.releaseRounds === 0 && stats.solves === stats.steps && stats.steps > 100, `${stats.solves} solves in ${stats.steps} steps`);
+	h.receive({ type: 'tune', values: { releaseRounds: 3 } });
+	h.pass(500);
+	check('and more again when it is back on', h.simulation.options.releaseRounds === 3 && stats.solves > stats.steps);
+	// One round of letting go: a second solve where a cell pulled, never a third.
+	const one = harness();
+	one.receive({ type: 'tune', values: { releaseRounds: 1 } });
+	one.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'inverted', fill: 0.7 });
+	one.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 2, tumbling: false } });
+	one.pass(1000);
+	const single = one.simulation.stats;
+	check('at most two solves per step with one round', one.simulation.options.releaseRounds === 1 && single.solves > single.steps && single.solves <= 2 * single.steps, `${single.solves} solves in ${single.steps} steps`);
+}
+// 10. The measurement at full speed runs the ledger's scenes and reports their cost.
+{
+	const stepCostMs = 2;
+	const h = harness({ stepCostMs });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+	h.pass(100);
+	const before = h.sent.length;
+	h.receive({ type: 'bench' });
+	h.pass(120000);
+	const during = h.sent.slice(before);
+	const done = during.find((message) => message.type === 'bench' && message.done);
+	const parts = during.filter((message) => message.type === 'bench' && !message.done).map((message) => message.id);
+	const scenes = during.filter((message) => message.type === 'scene');
+	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump' && scenes.every((message) => message.particles === (message.box.shape === 'circle' ? 3499 : 4480)), `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
+	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box');
+	check('measurement reports six scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump');
+	if (done) {
+		const [rest, shake, rotating, hard, round, pump] = done.results;
+		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360);
+		// The pump lifts liquid to an outlet in the air, from where it falls a few centimetres: at that speed
+		// one step an update is enough (record 23; it took three while the outlet shot the liquid out at 3 m/s).
+		// The frames tell what passes the two ports. The round wall shakes like the box.
+		const flows = during.filter((message) => message.type === 'frame' && message.flow).map((message) => message.flow.rates.map((kinds) => kinds.reduce((sum, rate) => sum + rate, 0)));
+		const flowing = flows[flows.length - 1] ?? [0, 0];
+		check('the new scenes do their work', pump.steps < 1.2 && flowing.length === 2 && flowing.every((rate) => near(rate, 0.003, 0.0003)) && round.steps > 1.5 && round.steps < 4, `round ${round.steps.toFixed(2)} pump ${pump.steps.toFixed(2)}, ${flowing.map((rate) => (rate * 1e4).toFixed(1)).join(' / ')} cm2/s through the ports`);
+		check('cost is steps times the cost of a step', done.results.every((result) => near(result.secondsPerSecond, (result.steps * stepCostMs * 120) / 1000, 1e-9) && near(result.median % stepCostMs, 0, 1e-9)), done.results.map((result) => result.secondsPerSecond.toFixed(3)).join(' '));
+		// The same scenes as `measure.mjs scenes`, so their step counts are the ledger's. The moving scenes
+		// are chaotic: nudging the start by 1e-13 m moves the shake between 2.01 and 2.08 steps and the
+		// turning between 1.53 and 1.57 (record 17), and that is all a change of rounding may do here.
+		check('the scenes are the ledger\'s', near(rest.steps, 1, 1e-9) && near(shake.steps, 2.045, 0.045) && near(rotating.steps, 1.545, 0.035), `steps ${rest.steps.toFixed(2)} ${shake.steps.toFixed(2)} ${rotating.steps.toFixed(2)} ${hard.steps.toFixed(2)}`);
+		check('at full speed no part reports a pace', done.paced === false && done.results.every((result) => result.wait === 'none' && result.pace === null));
+	}
+	const after = h.sent.length;
+	h.pass(200);
+	check('after the measurement the engine waits for a scene', h.sent.slice(after).every((message) => message.type !== 'bench'));
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+	h.pass(300);
+	check('and runs it', h.simulation.state.n === 1600 && h.simulation.time > 0.2);
+}
+// 11. A new scene cancels the measurement.
+{
+	const h = harness({ stepCostMs: 2 });
+	h.receive({ type: 'bench' });
+	// Five ticks: each runs a tenth of a second of work, so the measurement is in its second part.
+	h.pass(20);
+	h.receive({ type: 'scene', liquids: ['oil', 'water'], arrangement: 'layered', fill: 0.5 });
+	h.pass(2000);
+	check('a new scene cancels the measurement', !h.sent.some((message) => message.type === 'bench' && message.done) && h.simulation.kinds.length === 2 && h.simulation.time > 0.5);
+}
+// 12. Waiting without resting: the engine polls instead of sleeping while it runs, and sleeps again when paused.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+	h.pass(200);
+	check('by default the engine sleeps between updates', h.waits.polled === 0 && h.waits.slept > 40);
+	h.receive({ type: 'pace', running: true, speed: 1, awake: true });
+	const from = { ...h.waits }, before = h.simulation.time;
+	h.pass(1000);
+	check('awake: it polls, and keeps the clock', h.waits.polled - from.polled > 200 && h.waits.slept - from.slept <= 1 && near(h.simulation.time - before, 1, UPDATE + 1e-9), `${h.waits.polled - from.polled} polls, ${(h.simulation.time - before).toFixed(3)} s`);
+	h.receive({ type: 'pace', running: false, speed: 1, awake: true });
+	const paused = { ...h.waits };
+	h.pass(200);
+	check('awake but paused: it sleeps', h.waits.polled - paused.polled <= 1 && h.waits.slept - paused.slept > 40);
+}
+// 13. The measurement by the clock: every scene three ways (sleeping between updates, polling, the engine's own choice), with the pace it kept.
+{
+	const run = (stepCostMs) => {
+		const h = harness({ stepCostMs });
+		h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+		h.pass(100);
+		const before = h.sent.length;
+		const marks = [];
+		h.receive({ type: 'bench', paced: true });
+		// Note what the engine did to wait during each part.
+		let seen = before;
+		for (let passed = 0; passed < 120000; passed += 4) {
+			h.pass(4);
+			for (; seen < h.sent.length; seen += 1) if (h.sent[seen].type === 'bench') marks.push({ message: h.sent[seen], waits: { ...h.waits } });
+			if (marks.at(-1)?.message.done) break;
+		}
+		return { h, marks, done: marks.at(-1)?.message.done ? marks.at(-1).message : null };
+	};
+	const { h, marks, done } = run(2);
+	const parts = marks.filter(({ message }) => !message.done).map(({ message }) => `${message.id}/${message.wait}`);
+	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
+	check('and reports all three', Boolean(done) && done.paced === true && done.results.map((result) => `${result.id}/${result.wait}`).join(' ') === parts.slice(1).join(' '));
+	if (done) {
+		// At 2 ms a step the falling stream of the pump (up to five steps an update) is more than this device has time for.
+		check('a device with time to spare keeps the pace either way', done.results.every((result) => result.pace > (result.id === 'pump' ? 0.9 : 0.99) && result.pace <= 1 + 1e-9), done.results.map((result) => result.pace.toFixed(3)).join(' '));
+		check('the cost is still steps times the cost of a step', done.results.every((result) => near(result.secondsPerSecond, (result.steps * 2 * 120) / 1000, 1e-9)));
+		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump'].includes(result.id) ? 360 : 480)));
+		// Between the announcements of two parts the engine waited the way the part asked.
+		const waited = marks.slice(1).map(({ message, waits }, index) => ({ wait: marks[index].message.wait, slept: waits.slept - marks[index].waits.slept, polled: waits.polled - marks[index].waits.polled, id: message.id }));
+		check('resting parts sleep and polling parts poll', waited.every(({ wait, slept, polled }) => wait === 'none' || wait === 'auto' || (wait === 'rest' ? polled <= 1 && slept > 200 : slept <= 1 && polled > 200)), waited.map(({ wait, slept, polled }) => `${wait} ${slept}/${polled}`).join(' '));
+		// At 2 ms a step this device has all the time it needs at rest (2 ms an update) and under the shakes
+		// (5 ms); the turned box asks for bursts of four and five steps (8 to 10 ms), more than it may sleep through.
+		const share = Object.fromEntries(done.results.map((result) => [`${result.id}/${result.wait}`, result.polled]));
+		check('the share of polling is reported: none sleeping, all polling, by need when choosing', share['rest/rest'] === 0 && share['hard/poll'] === 1 && share['rest/auto'] === 0 && share['rotating/auto'] > 0.5 && share['rotating/auto'] <= 1, done.results.filter((result) => result.wait === 'auto').map((result) => `${result.id} ${result.polled.toFixed(2)}`).join(' '));
+	}
+	h.pass(200);
+	const slow = run(6);
+	if (slow.done) {
+		const pace = Object.fromEntries(slow.done.results.map((result) => [`${result.id}/${result.wait}`, result.pace]));
+		check('a device too slow for the shakes falls behind there and not at rest', pace['rest/rest'] > 0.99 && pace['rest/poll'] > 0.99 && pace['hard/rest'] < 0.8 && pace['hard/poll'] < 0.8 && pace['shake/poll'] < 0.9, slow.done.results.map((result) => result.pace.toFixed(2)).join(' '));
+	} else check('the slow device finishes the measurement', false);
+}
+// 14. The solver keeps one box: a newer simulation replaces the one before, which then refuses to go on.
+{
+	const first = createSimulation({ liquids: ['water'], fill: 0.25 });
+	first.update();
+	const second = createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7 });
+	let refused = false;
+	try { first.update(); } catch { refused = true; }
+	check('a replaced simulation refuses to advance', refused && second.update() >= 1 && second.state.n === 4480 && second.state.x.length === 4480 && second.time > 0);
+	// Starting again gives the same particles, bit for bit, whatever ran before.
+	const sum = (simulation) => { let total = 0; for (let p = 0; p < simulation.state.n; p += 1) total += simulation.state.x[p] * (p % 7 + 1) + simulation.state.y[p] * (p % 5 + 1); return total; };
+	const runOnce = () => { const simulation = createSimulation({ arrangement: 'inverted' }); for (let update = 0; update < 60; update += 1) simulation.update(); return sum(simulation); };
+	const one = runOnce();
+	const between = createSimulation({ liquids: ['water'], scenario: 'shake', fill: 0.85 });
+	for (let update = 0; update < 40; update += 1) between.update();
+	const two = runOnce();
+	check('a start leaves nothing of the simulation before', one === two, `${one} ${two}`);
+}
+// 15. Measuring does not leave the engine with a simulation that was replaced.
+{
+	const h = harness({ stepCostMs: 2 });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+	h.pass(100);
+	h.receive({ type: 'bench' });
+	h.pass(120000);
+	h.pass(300);
+	check('nothing fails between a measurement and the next scene', !h.sent.some((message) => message.type === 'failed') && h.sent.some((message) => message.type === 'bench' && message.done));
+	h.receive({ type: 'scene', liquids: ['oil', 'water'], arrangement: 'layered', fill: 0.5 });
+	h.pass(500);
+	check('and the next scene runs', !h.sent.some((message) => message.type === 'failed') && h.simulation.kinds.length === 2 && h.simulation.time > 0.4, `time ${h.simulation.time.toFixed(2)}`);
+}
+// 16. The automatic way of waiting: sleep while the work is light, poll while it is heavy, on devices
+// that take several times as long for the same step after they slept.
+{
+	const latest = (h) => h.sent.filter((message) => message.type === 'report').at(-1);
+	/** Simulated seconds per second of the pretend clock while `ms` of ticks pass. */
+	const paceOver = (h, ms) => { const time = h.simulation.time, clock = h.clock; h.pass(ms); return (h.simulation.time - time) / ((h.clock - clock) / 1000); };
+	const shaking = { tilt: [0, 1], shakeG: 2, shakeHz: 2, tumbling: false };
+	// Light work: 0.4 ms a step, 1.2 ms after a sleep. Nothing to gain from polling.
+	const light = harness({ stepCostMs: 0.4, sleepFactor: 3 });
+	light.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	light.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	const lightPace = paceOver(light, 3000);
+	check('automatic: light work is slept through', light.waits.polled === 0 && latest(light).waiting.automatic === true && latest(light).waiting.polling === false && near(lightPace, 1, 0.01), `pace ${lightPace.toFixed(3)}`);
+
+	// Heavy work: 0.9 ms a step polling, 2.7 ms after a sleep, and a shake that needs three steps an update.
+	// Sleeping through it, the device cannot keep the clock.
+	const asleep = harness({ stepCostMs: 0.9, sleepFactor: 3 });
+	asleep.receive({ type: 'pace', running: true, speed: 1, awake: false });
+	asleep.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	asleep.receive({ type: 'motion', motion: shaking });
+	asleep.pass(500);
+	const asleepPace = paceOver(asleep, 3000);
+	check('sleeping through heavy work loses the clock', asleepPace < 0.9, `pace ${asleepPace.toFixed(2)}, ${latest(asleep).steps.mean.toFixed(2)} steps`);
+	// Choosing for itself, the engine polls through it and keeps the clock.
+	const heavy = harness({ stepCostMs: 0.9, sleepFactor: 3 });
+	heavy.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	heavy.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	heavy.receive({ type: 'motion', motion: shaking });
+	heavy.pass(500);
+	const from = { ...heavy.waits };
+	const heavyPace = paceOver(heavy, 3000);
+	const polled = heavy.waits.polled - from.polled, slept = heavy.waits.slept - from.slept;
+	check('automatic: heavy work is polled through, and the clock kept', polled > 20 * slept && latest(heavy).waiting.polling === true && near(heavyPace, 1, 0.01), `${polled} polls, ${slept} sleeps, pace ${heavyPace.toFixed(3)}, ${latest(heavy).steps.mean.toFixed(2)} steps`);
+	// When the shake stops and the liquid settles, the engine goes back to sleep and stays there.
+	heavy.receive({ type: 'motion', motion: { ...shaking, shakeG: 0 } });
+	heavy.pass(8000);
+	const calm = { ...heavy.waits };
+	heavy.pass(3000);
+	check('automatic: it sleeps again once the work is light, and stays asleep', heavy.waits.polled - calm.polled === 0 && heavy.waits.slept - calm.slept > 500 && latest(heavy).waiting.polling === false, `${heavy.waits.polled - calm.polled} polls in the last 3 s, ${latest(heavy).steps.mean.toFixed(2)} steps`);
+
+	// Poked again and again soon after it fell asleep (a jolt one second into each sleep), the engine
+	// lets the calm last twice as long each time before it sleeps: two seconds, then four, eight, sixteen.
+	const poked = harness({ stepCostMs: 0.72, sleepFactor: 6 });
+	poked.receive({ type: 'tune', values: { capAutomatic: true } });
+	poked.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	poked.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	poked.pass(1000);
+	const awakeFor = [];
+	for (let round = 0; round < 4; round += 1) {
+		poked.receive({ type: 'kick' });
+		const from = poked.clock;
+		let polledOnce = false, asleepAt = null;
+		for (let passed = 0; passed < 60000 && asleepAt === null; passed += 8) {
+			const before = { ...poked.waits };
+			poked.pass(8);
+			if (poked.waits.polled > before.polled) polledOnce = true;
+			else if (polledOnce && poked.waits.slept > before.slept) asleepAt = poked.clock;
+		}
+		awakeFor.push(asleepAt === null ? Infinity : (asleepAt - from) / 1000);
+		poked.pass(1000);
+	}
+	// The jolt itself is over in a third of a second; the rest is the calm the engine waits for.
+	check('automatic: sleep that does not last is tried less and less often', awakeFor[0] > 2 && awakeFor[0] < 3 && [4, 8, 16].every((calm, index) => near(awakeFor[index + 1] - awakeFor[0], calm - 2, 0.2)),
+		`polled for ${awakeFor.map((seconds) => seconds.toFixed(2)).join(', ')} s after each jolt`);
+
+	// A device that loses nothing by sleeping (1.4 ms a step either way, as a slow desktop): after a shake
+	// it goes back to sleep, although a still update takes more of its time than a phone could sleep through.
+	const even = harness({ stepCostMs: 1.4, sleepFactor: 1 });
+	even.receive({ type: 'tune', values: { capAutomatic: true } });
+	even.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	even.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	even.receive({ type: 'motion', motion: shaking });
+	even.pass(2000);
+	const evenShaken = latest(even).waiting.polling;
+	even.receive({ type: 'motion', motion: { ...shaking, shakeG: 0 } });
+	even.pass(12000);
+	const evenEnd = { ...even.waits };
+	even.pass(2000);
+	check('automatic: a device that loses nothing by sleeping sleeps again after the shake', evenShaken === true && latest(even).waiting.polling === false && even.waits.polled === evenEnd.polled,
+		`polling in the shake ${evenShaken}, afterwards ${latest(even).waiting.polling}, ${latest(even).update.mean.toFixed(2)} ms an update`);
+
+	// Slow playback leaves more time for an update: work that is polled through at full speed is slept through at half.
+	const slowed = (speed) => {
+		const h = harness({ stepCostMs: 2.4, sleepFactor: 3 });
+		h.receive({ type: 'pace', running: true, speed, awake: 'auto' });
+		h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+		h.pass(2000);
+		return h.waits.polled;
+	};
+	const atFull = slowed(1), atHalf = slowed(0.5);
+	check('automatic: at half speed the same work is light', atFull > 100 && atHalf === 0, `${atFull} polls at full speed, ${atHalf} at half`);
+
+	// A phone as measured (record 19): 0.72 ms a step, six times that after a sleep, which is half of
+	// what an update may take, and the automatic cap. A liquid at rest is slept through all the same:
+	// the time of a sleeping device says little about the work.
+	const phone = harness({ stepCostMs: 0.72, sleepFactor: 6 });
+	phone.receive({ type: 'tune', values: { capAutomatic: true } });
+	phone.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	phone.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	const stillPace = paceOver(phone, 5000);
+	check('automatic: a still liquid is slept through where sleeping takes half of an update\'s time', phone.waits.polled === 0 && latest(phone).waiting.polling === false && near(stillPace, 1, 0.01) && latest(phone).cap === 2 && near(latest(phone).stepMs, 4.32, 1e-6),
+		`${phone.waits.polled} polls, pace ${stillPace.toFixed(3)}, cap ${latest(phone).cap}, ${latest(phone).stepMs.toFixed(2)} ms a step`);
+	// One tick of the pretend clock at a time, until the engine has polled once more than before.
+	const untilPolled = (h, most) => { const from = h.waits.polled; let ticks = 0; while (h.waits.polled === from && ticks < most) { h.pass(1000 * UPDATE, 1000 * UPDATE); ticks += 1; } return ticks; };
+	const oneTick = (h, ticks = 1) => h.pass(ticks * 1000 * UPDATE, 1000 * UPDATE);
+	// Shaken, it polls as soon as an update takes the two steps the sleeping cap allows. The cap then
+	// goes by what a step costs while polling (0.72 ms: no cap), not by the slow steps before.
+	phone.receive({ type: 'motion', motion: shaking });
+	const firstWait = untilPolled(phone, 120);
+	oneTick(phone, 10);
+	check('automatic: shaken, it polls within a quarter of a second, and the cap of the sleeping way is gone ten updates later', firstWait < 30 && phone.simulation.options.stepsAtMost === 0, `polled after ${firstWait} ticks, cap ${phone.simulation.options.stepsAtMost}`);
+	phone.pass(1000);
+	check('polling, the cost of a step is the polling one', latest(phone).waiting.polling === true && latest(phone).cap === 0 && near(latest(phone).stepMs, 0.72, 0.05), `${latest(phone).stepMs.toFixed(2)} ms a step, ${latest(phone).steps.mean.toFixed(2)} steps`);
+	// Still again, it sleeps again, and the cap is at once the sleeping way's.
+	phone.receive({ type: 'motion', motion: { ...shaking, shakeG: 0 } });
+	phone.pass(20000);
+	check('still again it sleeps, and the sleeping cap is back', latest(phone).waiting.polling === false && latest(phone).cap === 2 && near(latest(phone).stepMs, 4.32, 0.05), `polling ${latest(phone).waiting.polling}, cap ${latest(phone).cap}, ${latest(phone).stepMs.toFixed(2)} ms a step`);
+	// The second time the polling cost is known: the first update after the switch already runs without the cap.
+	phone.receive({ type: 'motion', motion: shaking });
+	const secondWait = untilPolled(phone, 120);
+	oneTick(phone);
+	check('automatic: shaken a second time, the first polled update already runs without the sleeping cap', secondWait < 30 && phone.simulation.options.stepsAtMost === 0, `polled after ${secondWait} ticks, cap ${phone.simulation.options.stepsAtMost}`);
+
+	// With the automatic step cap: polling comes before the cap thins the liquid out.
+	const capped = (awake) => {
+		const h = harness({ stepCostMs: 1.2, sleepFactor: 3 });
+		h.receive({ type: 'tune', values: { capAutomatic: true } });
+		h.receive({ type: 'pace', running: true, speed: 1, awake });
+		h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+		h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 2, tumbling: false } });
+		h.pass(3000);
+		return latest(h);
+	};
+	const sleeping = capped(false), choosing = capped('auto');
+	check('sleeping, the automatic cap goes down to two steps', sleeping.cap === 2 && sleeping.steps.most <= 2, `cap ${sleeping.cap}, most ${sleeping.steps.most}`);
+	check('automatic: the engine polls instead, and the cap lets go', choosing.waiting.polling === true && (choosing.cap === 0 || choosing.cap >= 4) && choosing.steps.most > 2, `cap ${choosing.cap}, most ${choosing.steps.most}, ${choosing.steps.mean.toFixed(2)} steps`);
+}
+// 17. The round wall: the scene says so, and nothing leaves the circle however it is shaken.
+{
+	const h = harness();
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, shape: 'circle' });
+	h.pass(50);
+	const scene = h.sent.findLast((message) => message.type === 'scene');
+	check('a round scene is announced as round', scene.box.shape === 'circle' && scene.particles === 3499 && h.simulation.options.shape === 'circle', `${scene.box.shape} ${scene.particles}`);
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 0.8, tumbling: true } });
+	let farthest = 0;
+	for (let passed = 0; passed < 3000; passed += 100) {
+		h.pass(100);
+		const { n, x, y } = h.simulation.state;
+		for (let p = 0; p < n; p += 1) farthest = Math.max(farthest, Math.hypot(x[p] - 0.1, y[p] - 0.1));
+	}
+	check('shaken and turned, every particle stays in the circle', farthest <= 0.1 && h.simulation.time > 2.9 && !h.sent.some((message) => message.type === 'failed'), `farthest ${(farthest * 1000).toFixed(3)} mm`);
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+	h.pass(50);
+	check('a scene without a shape is the box', h.sent.findLast((message) => message.type === 'scene').box.shape === 'box' && h.simulation.state.n === 1600);
+}
+// 18. Pipes: the page's pipe reaches the solver, the frames say which liquid each particle is whenever
+// the particles change, and what passes the ports is reported for the page to colour them.
+{
+	const h = harness();
+	const pipe = (flow, moved = 0) => [{ flow, capacity: 0.0005, inlets: [{ x: 0.05 + moved, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.03, radius: 0.01 }] }];
+	h.receive({ type: 'pipes', pipes: pipe(0) });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(500);
+	const quiet = h.sent.filter((message) => message.type === 'frame');
+	check('a stopped pump moves nothing', h.simulation.state.n === 4480 && quiet.every((message) => message.kind === undefined) && h.simulation.pipes.read().pipes[0].held === 0);
+	check('the ports are reported even while the pump is stopped', quiet.at(-1).flow?.rates.length === 2 && quiet.at(-1).flow.held[0] === 0, JSON.stringify(quiet.at(-1).flow?.held));
+	const before = h.sent.length;
+	h.receive({ type: 'pipes', pipes: pipe(0.003) });
+	h.pass(2500);
+	const frames = h.sent.slice(before).filter((message) => message.type === 'frame');
+	const read = h.simulation.pipes.read();
+	check('a running pump keeps every particle, in the box or in the pipe', h.simulation.state.n + read.pipes[0].held === 4480 && h.simulation.state.n < 4480, `${h.simulation.state.n} + ${read.pipes[0].held}`);
+	check('frames carry the liquids whenever the particles change, and as many as positions', frames.filter((message) => message.kind).length > 100 && frames.every((message) => !message.kind || message.kind.length * 2 === message.positions.length) && frames.at(-1).positions.length === 2 * h.simulation.state.n);
+	const flow = frames.at(-1).flow;
+	const sum = (rates) => rates.reduce((total, rate) => total + rate, 0);
+	check('what passes the ports is the pump\'s rate, in and out', Math.abs(sum(flow.rates[0]) / 0.003 - 1) < 0.1 && Math.abs(sum(flow.rates[1]) / 0.003 - 1) < 0.1, `${(sum(flow.rates[0]) * 1e4).toFixed(1)} in, ${(sum(flow.rates[1]) * 1e4).toFixed(1)} out, of 30 cm2/s`);
+	check('the inlet in the syrup takes in syrup, and the pipe holds its volume', flow.rates[0][2] > 0.5 * sum(flow.rates[0]) && Math.abs(flow.held[0] / 0.0005 - 1) < 0.15 && flow.content[0].length === 16 && flow.content[0].every((kind) => kind >= 0 && kind <= 2), `held ${(flow.held[0] * 1e4).toFixed(2)} cm2, content ${flow.content[0].join('')}`);
+	// A port moved while the pump runs (the page sends the pipe again on every move).
+	h.receive({ type: 'pipes', pipes: pipe(0.003, 0.02) });
+	h.pass(300);
+	check('a port can be moved while the pump runs', Math.abs(h.simulation.pipes.read().ports[0].x - 0.07) < 1e-12 && h.simulation.state.n + h.simulation.pipes.read().pipes[0].held === 4480);
+	h.receive({ type: 'pipes', pipes: pipe(0, 0.02) });
+	const stoppedAt = h.simulation.state.exchanges;
+	h.pass(1500);
+	const after = h.sent.findLast((message) => message.type === 'frame');
+	check('stopped again, nothing passes and the pipe keeps what it holds', h.simulation.state.exchanges === stoppedAt && h.simulation.pipes.read().pipes[0].held > 60 && sum(after.flow.rates[0]) < 1e-4, `${h.simulation.pipes.read().pipes[0].held} held`);
+	// Paused: moving a port still shows at once.
+	h.receive({ type: 'pace', running: false, speed: 1, awake: 'auto' });
+	h.pass(50);
+	const paused = h.sent.length;
+	h.receive({ type: 'pipes', pipes: pipe(0, 0.03) });
+	check('while paused a moved port is shown at once', h.sent.slice(paused).some((message) => message.type === 'frame' && message.flow));
+	// A new scene starts with the pipe, empty.
+	h.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	h.receive({ type: 'pipes', pipes: pipe(0.003) });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	h.pass(1000);
+	check('a new scene starts with the pipe set and empty, and fills it', h.simulation.state.n < 3200 && h.simulation.state.n + h.simulation.pipes.read().pipes[0].held === 3200, `${h.simulation.state.n} + ${h.simulation.pipes.read().pipes[0].held}`);
+	// Record 24: the outlet switched to a shower while the pump runs. The page sends the pipe again, with how the outlet lets the liquid out.
+	h.receive({ type: 'pipes', pipes: [{ ...pipe(0.003)[0], outlets: [{ x: 0.15, y: 0.15, radius: 0.01, spread: 0.47, open: 0.2 }] }] });
+	h.pass(2000);
+	const showered = h.simulation.pipes.read(), shower = h.sent.findLast((message) => message.type === 'frame').flow;
+	check('an outlet switched to a shower reaches the solver, and the pump\'s rate still passes', showered.ports[1].spread === 0.47 && showered.ports[1].open === 0.2 && h.simulation.state.n + showered.pipes[0].held === 3200 && Math.abs(sum(shower.rates[1]) / 0.003 - 1) < 0.1, `${(sum(shower.rates[1]) * 1e4).toFixed(1)} out of 30 cm2/s`);
+	h.receive({ type: 'pipes', pipes: [{ flow: 0.003, capacity: 0, inlets: Array.from({ length: 9 }, () => ({ x: 0.1, y: 0.1, radius: 0.01 })), outlets: [] }] });
+	h.pass(50);
+	check('a pipe the solver refuses is reported, not thrown', h.sent.some((message) => message.type === 'failed' && /ports/.test(message.message)));
+}
+
+// 19. Helper threads: the engine tries how many help while the work is heavy, uses the fewest that do
+// nearly as well as the best, and sends them to sleep whenever it sleeps itself.
+{
+	const scene = { type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 };
+	// Three helpers; the third adds 2%, less than a core is worth.
+	const h = harness({ helpers: 3, sharedMs: (count) => [50, 30, 25, 24.5][count] });
+	h.receive(scene);
+	h.pass(400);
+	check('at rest, asleep between updates, no helper is woken', h.crew.uses.length === 0 && h.waits.polled === 0, JSON.stringify(h.crew.uses));
+	h.receive({ type: 'pace', running: true, speed: 1, awake: true });
+	h.pass(1200);
+	const runs = h.crew.uses.map(([count, watch]) => `${count}${watch ? 'w' : 's'}`).join(' ');
+	check('polling, it tries every count from all down to none and settles on the fewest within 3% of the best', runs === '3w 2w 1w 0s 2w', runs);
+	h.pass(600);
+	const report = h.sent.findLast((message) => message.type === 'report');
+	check('the report tells the helpers, those at work and what the trial found', report.threads.helpers === 3 && report.threads.working === 2 && report.threads.allowed === true && report.threads.costs.map((cost) => cost.toFixed(0)).join(' ') === '50 30 25 25', JSON.stringify(report.threads));
+	const before = h.crew.uses.length;
+	h.receive({ type: 'pace', running: true, speed: 1, awake: false });
+	h.pass(100);
+	check('going back to sleeping between updates sends the helpers to sleep', h.crew.uses.length === before + 1 && h.crew.uses.at(-1).join() === '0,false', JSON.stringify(h.crew.uses.slice(before)));
+	h.receive({ type: 'pace', running: true, speed: 1, awake: true });
+	h.pass(100);
+	check('polling again, the number found is used at once, without a new trial', h.crew.uses.at(-1).join() === '2,true' && h.crew.uses.length === before + 2);
+	h.receive({ type: 'tune', values: { helpers: 0 } });
+	h.pass(600);
+	check('told not to use helpers, it sends them to sleep and says so', h.crew.uses.at(-1).join() === '0,false' && h.sent.findLast((message) => message.type === 'report').threads.allowed === false);
+	h.receive({ type: 'tune', values: { helpers: 'auto' } });
+	h.receive({ type: 'pace', running: false, speed: 1, awake: true });
+	h.pass(100);
+	check('paused, the helpers sleep', h.crew.uses.at(-1).join() === '0,false', JSON.stringify(h.crew.uses.slice(-3)));
+	// After twenty seconds of polling the counts are tried again.
+	h.receive({ type: 'pace', running: true, speed: 1, awake: true });
+	const from = h.crew.uses.length;
+	h.pass(21000);
+	check('after twenty seconds of heavy work the counts are tried again', h.crew.uses.slice(from).map(([count]) => count).join(' ') === '2 3 2 1 0 2', h.crew.uses.slice(from).map(([count]) => count).join(' '));
+	// A device on which helpers only get in the way: none is used, and none keeps watch.
+	const slow = harness({ helpers: 2, sharedMs: (count) => [50, 60, 75][count] });
+	slow.receive(scene);
+	slow.receive({ type: 'pace', running: true, speed: 1, awake: true });
+	slow.pass(1500);
+	check('where helpers do not help, none is used and none keeps a core busy', slow.crew.uses.map(([count, watch]) => `${count}${watch ? 'w' : 's'}`).join(' ') === '2w 1w 0s', slow.crew.uses.join(' '));
+	// By its own choice: at rest it sleeps and the helpers with it; under a hard shake it polls and they work.
+	const auto = harness({ stepCostMs: 0.72, sleepFactor: 6, helpers: 3, sharedMs: (count) => [50, 30, 25, 24.5][count] });
+	auto.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	auto.receive({ type: 'tune', values: { capAutomatic: true } });
+	auto.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	auto.pass(2000);
+	check('automatic waiting, liquid at rest: the helpers are left asleep', auto.crew.uses.length === 0, JSON.stringify(auto.crew.uses));
+	auto.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 0.8, tumbling: false } });
+	auto.pass(3000);
+	check('automatic waiting, hard shake: the helpers work', auto.crew.uses.length >= 5 && auto.crew.uses.at(-1).join() === '2,true', auto.crew.uses.map(([count]) => count).join(' '));
+	// A measurement says how many helpers worked.
+	const bench = harness({ stepCostMs: 0.5, helpers: 2, sharedMs: (count) => [50, 30, 20][count] });
+	bench.receive({ type: 'bench' });
+	bench.pass(60000);
+	const done = bench.sent.find((message) => message.type === 'bench' && message.done);
+	check('a measurement reports the helpers at work in each part', Boolean(done) && done.results.every((result) => result.helpers > 0.5 && result.helpers <= 2), done?.results.map((result) => result.helpers.toFixed(2)).join(' '));
+}
+
+console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);
+process.exit(failures === 0 ? 0 : 1);
