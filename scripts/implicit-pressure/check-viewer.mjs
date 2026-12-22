@@ -881,5 +881,109 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 		`${rough.toFixed(2)} mm in 4 s with a coefficient of 0.5, ${slippery.toFixed(1)} mm without`);
 }
 
+// 25. The bag in the liquid (records 32 and 33): a scene whose bag is `immersed` keeps the scene's own liquid
+// around the bag. The frames carry both liquids' particles, the bag's first, and tell how many the bag holds
+// and what lies around it; the tank holds the bag's liquid and none of the liquid around; and a box that is
+// full takes no more.
+{
+	const h = harness();
+	const bag = { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, immersed: true, liquid: 'oil', tank: 2, way: 'stop', flow: 0.002 };
+	const scene = { type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, shape: 'circle' };
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const told = () => h.sent.findLast((message) => message.type === 'scene');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const tankHolds = () => h.simulation.pipes.read().pipes[0].held;
+	/** How high the membrane's middle is, mm. */
+	const height = () => { const { y } = last().bag; return (1000 * y.reduce((sum, value) => sum + value, 0)) / y.length; };
+	const oil = 0;
+	h.receive({ ...scene, bag });
+	const put = height();
+	h.pass(500);
+	const first = told(), shown = last();
+	check('a bag in the liquid: the scene\'s liquid stays around it, in a square box, and the page is told how many particles are whose', first.particles === 4444 && first.around === 3998 && first.box.shape === 'box' && first.kind.length === 4444 && first.kind.subarray(0, 446).every((kind) => kind === oil)
+		&& shown.positions.length === 2 * 4444 && shown.bag.holds === 446 && shown.bag.around.particles === 3998 && h.simulation.state.around === 3998 && !failed(),
+		`${first.particles} particles, ${first.particles - first.around} of them the bag's, ${first.around} around it`);
+	check('the frames tell the pressure within less the pressure without: the pull over the radius', Math.abs(shown.bag.around.jump / (shown.bag.tension / Math.sqrt(shown.bag.area / Math.PI)) - 1) < 0.05, `${shown.bag.around.jump.toFixed(0)} Pa, pull ${shown.bag.tension.toFixed(1)} N/m`);
+	check('its tank holds twice the bag\'s liquid, of the bag\'s liquid alone', tankHolds() === 892 && h.simulation.pipes.content(0, 892).every((kind) => kind === oil) && Math.abs(shown.flow.held[0] - 892 * 6.25e-6) < 1e-12, `${tankHolds()} particles of oil`);
+	// A bag of oil put in the water of three layers rises to the oil.
+	h.pass(6000);
+	check('a bag of oil rises among the layers', put < 75 && height() > 95 && !failed(), `its middle from ${put.toFixed(0)} to ${height().toFixed(0)} mm in 6.5 s`);
+	// Filled: what comes is the bag's, and the page learns the particles' liquids anew, the bag's still first.
+	h.receive({ type: 'tank', way: 'in', flow: 0.002 });
+	h.pass(3500);
+	const kinds = h.sent.findLast((message) => message.type === 'frame' && message.kind), full = last();
+	check('filled from the tank, the bag grows and the liquid around it is kept', full.bag.holds === 1338 && tankHolds() === 0 && full.bag.around.particles === 3998 && full.positions.length === 2 * (1338 + 3998) && full.bag.tension > 25
+		&& Boolean(kinds) && kinds.kind.length === 1338 + 3998 && kinds.kind.subarray(0, 1338).every((kind) => kind === oil) && Math.abs(full.bag.area / full.bag.liquid - 1) < 0.01 && !failed(),
+		`${full.bag.holds} particles in the bag, pull ${full.bag.tension.toFixed(1)} N/m`);
+	// A box that is nearly full: the pump stops when the two liquids take nine tenths of it. The bag holds the scene's own liquids here.
+	h.receive({ ...scene, fill: 0.85, bag: { ...bag, y: 0.085, radius: 0.045, liquid: undefined, way: 'in' } });
+	h.pass(8000);
+	const before = last().bag.holds;
+	h.pass(1000);
+	const tight = last(), all = tight.positions.length / 2, inBag = told().particles - told().around;
+	check('in a box that is nearly full the pump stops: the box takes no more', Math.abs(all * 6.25e-6 - 0.9 * 0.04) < 0.01 * 0.04 && tight.bag.tank.spare < 0.02 && tight.bag.tank.up < 0.02 && tight.bag.holds > inBag && tight.bag.holds === before && tankHolds() > 0 && !failed(),
+		`${all} particles (${(100 * all * 6.25e-6 / 0.04).toFixed(1)}% of the box), ${tight.bag.holds} in the bag of ${inBag} at first, ${tankHolds()} left in the tank`);
+	check('unless the scene names one, the bag holds the scene\'s own liquids', new Set(told().kind.subarray(0, inBag)).size === 3 && new Set(h.simulation.pipes.content(0, 30)).size === 3);
+	// Back in the air: nothing around, and the box is the bag's alone.
+	h.receive({ ...scene, bag: { ...bag, immersed: false, liquid: undefined, tank: 0 } });
+	h.pass(500);
+	check('a bag in the air after one in the liquid has nothing around it', told().around === 0 && told().particles === 446 && last().bag.around === undefined && last().bag.holds === 446 && h.simulation.state.around === 0 && !failed());
+}
+
+// 26. Pipes beside a bag in the liquid (record 34). The page's own pipes work there. A port the page has put in
+// the bag (`bag` on a port of its pipes) sits at the bag's middle, the pump is held to what a bag takes, and the
+// frames tell where the middle is, what the bag gives and takes, and which ports rest. The tank's pipe and port
+// come before the page's.
+{
+	const h = harness();
+	const bag = { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, immersed: true, liquid: 'oil', tank: 2, way: 'stop', flow: 0.001 };
+	const scene = { type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, shape: 'box' };
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const read = () => h.simulation.pipes.read();
+	const pipes = (flow, inletInBag, outletInBag) => ({ type: 'pipes', pipes: [{ flow, capacity: 0, inlets: [{ x: 0.03, y: 0.02, radius: 0.01, ...(inletInBag ? { bag: true } : {}) }], outlets: [{ x: 0.17, y: 0.17, radius: 0.01, spread: 0, open: 1, ...(outletInBag ? { bag: true } : {}) }] }] });
+	// The pump is told before the scene, as the page tells it: 30 cm2/s, its outlet in the bag.
+	h.receive(pipes(0.003, false, true));
+	h.receive({ ...scene, bag });
+	h.pass(250);
+	const told = read(), early = last();
+	check('beside a bag in the liquid the page\'s pipe comes after the tank\'s, and its port in the bag sits at the bag\'s middle', told.pipes.length === 2 && told.ports.length === 3 && told.ports[0].bag && !told.ports[1].bag && told.ports[1].inlet && told.ports[2].bag && !told.ports[2].inlet
+		&& early.flow.pumpAt === 1 && Math.abs(told.ports[2].x - early.bag.port.x) < 1e-9 && Math.abs(told.ports[2].y - early.bag.port.y) < 1e-9 && !failed());
+	check('a pump with a port in the bag runs no faster than 20 cm2/s, against the pressure the tank\'s pump fills against', told.pipes[1].flow === 0.002 && told.pipes[1].push === 3000);
+	h.pass(3000);
+	const full = last();
+	check('it fills the bag with the liquid around it: the frames tell both counts, and every particle is kept', full.bag.holds > 446 + 800 && full.bag.holds + full.bag.around.particles + read().pipes[1].held === 4444 && read().pipes[0].held === 892
+		&& Math.abs(full.bag.area / full.bag.liquid - 1) < 0.01 && full.bag.port.up > 0.5 && !failed(), `${full.bag.holds} particles in the bag, ${full.bag.around.particles} around it`);
+	// The ports change places: the bag is emptied into the box, to the edge of slackness.
+	h.receive(pipes(0.003, true, false));
+	h.pass(6000);
+	const slack = last();
+	check('with the inlet in the bag instead, the bag is emptied into the box until its membrane is about to go slack', slack.bag.holds < 0.75 * 446 && slack.bag.holds > 0.6 * 446 && slack.bag.port.down < 0.02 && read().ports[1].bag && read().ports[1].inlet && !read().ports[2].bag
+		&& slack.bag.holds + slack.bag.around.particles + read().pipes[1].held === 4444 && !failed(), `${slack.bag.holds} particles left in the bag`);
+	// Taken out of the bag, the port is one of the liquid around, and the pump runs as the page set it.
+	h.receive(pipes(0.001, false, false));
+	h.pass(500);
+	check('taken out of the bag, both ports lie in the liquid around and the pump runs as the page set it', read().ports.slice(1).every((port) => !port.bag) && read().pipes[1].flow === 0.001 && read().pipes[1].push === 0 && last().flow.resting.length === 3 && !failed());
+	// A port put where the bag lies has nothing to work on.
+	const middle = last().bag.port;
+	h.receive({ type: 'pipes', pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: middle.x, y: middle.y, radius: 0.01 }], outlets: [{ x: 0.17, y: 0.17, radius: 0.01, spread: 0, open: 1 }] }] });
+	h.pass(300);
+	check('a port the bag lies over is told to rest', last().flow.resting[1] === true && last().flow.resting[2] === false && !failed());
+	// The tank's pump told anew: the page's pipe stays beside it.
+	h.receive({ type: 'tank', way: 'in', flow: 0.001 });
+	h.pass(300);
+	check('the tank told anew leaves the page\'s pipe in its place', read().pipes.length === 2 && read().ports.length === 3 && read().pipes[0].flow === 0.001 && !failed());
+	// With the bag in the air the pipes wait, whatever their ports say. Without a bag, a port that was in the bag is a port where the page last saw it.
+	h.receive(pipes(0.003, false, true));
+	h.receive({ ...scene, bag: { ...bag, immersed: false } });
+	h.pass(300);
+	const inAir = read();
+	h.receive({ ...scene });
+	h.pass(300);
+	const plain = read();
+	check('with the bag in the air the pipes wait, and without a bag a port that was in the bag is a port in the box', inAir.pipes.length === 1 && inAir.ports.length === 1 && plain.pipes.length === 1 && plain.ports.length === 2 && plain.ports.every((port) => !port.bag)
+		&& plain.pipes[0].flow === 0.003 && Math.abs(plain.ports[1].x - 0.17) < 1e-12 && !failed());
+}
+
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);
 process.exit(failures === 0 ? 0 : 1);

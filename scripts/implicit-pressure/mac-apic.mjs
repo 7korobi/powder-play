@@ -21,6 +21,8 @@
 // end in the bag: liquid pumped in from what the pipe holds makes the bag swell, liquid drawn out lets it shrink.
 // Since record 31 the membrane may rub on the wall it lies on (`friction`): a bag left alone then stays where it is,
 // and one that is pushed rolls, the membrane running round the liquid like a track.
+// Since record 32 a bag may lie in the liquid of the box (`immersed`): the two liquids are kept on grids of their own
+// and meet through the membrane, which the pressure within pushes one way and the pressure without the other.
 //
 //   node scripts/implicit-pressure/mac-apic.mjs '{"scenario":"rotating"}'
 //   scenarios: down, column, rotating, shake        arrangements: layered, inverted, columns
@@ -86,7 +88,7 @@ export function createSimulation(userOptions = {}) {
  * `memory` is one SharedArrayBuffer of MEMORY_BYTES. How many helpers work, and whether they keep
  * spinning between pieces or sleep, is set on the simulation's handle (`threads.use`).
  */
-export const MEMORY_BYTES = 3 << 20;
+export const MEMORY_BYTES = 6 << 20;
 let sharedMemory = null;
 export function shareMemory(memory) {
 	if (shared) throw new Error('shareMemory comes before the first createSimulation: the box is already made');
@@ -194,7 +196,7 @@ function build(memory = null) {
 	const kinds = [];
 	// What the loops over the particles need to know of the step in hand (see `scatter`): where every thread can read it.
 	const job = memory ? new Float64Array(memory, 512, 16) : new Float64Array(16);
-	const J_N = 0, J_SEVERAL = 1, J_DT = 2, J_GX = 3, J_GY = 4, J_DRIFT = 5, J_REACH = 6, J_AFFINE = 7, J_ROUND = 8, J_REST = 9, J_STRENGTH = 10;
+	const J_N = 0, J_SEVERAL = 1, J_DT = 2, J_GX = 3, J_GY = 4, J_DRIFT = 5, J_REACH = 6, J_AFFINE = 7, J_ROUND = 8, J_REST = 9, J_STRENGTH = 10, J_LAYER = 11;
 	// The first kilobyte of shared memory is the threads' own (see `crew`); the arrays follow, each on a multiple of 64 bytes.
 	let taken = 1024;
 	const take = (Type, length) => {
@@ -313,7 +315,8 @@ function build(memory = null) {
 	const V = faces(N, N + 1);
 	const cell = () => take(Float64Array, N * N);
 	const cells = { fill: cell(), mass: cell(), viscosity: cell(), count: cell(), density: cell(), distance: cell(), fluid: take(Uint8Array, N * N), held: take(Uint8Array, N * N), loose: take(Uint8Array, N * N), kinds: take(Uint8Array, N * N), kindsAcross: take(Uint8Array, N * N), mixed: take(Uint8Array, N * N), port: take(Uint8Array, N * N), rhs: cell(), p: cell(), diagonal: cell(), normal: cell(), txx: cell(), tyy: cell() };
-	const place = () => take(Int32Array, N * N + 1), entry = () => take(Float64Array, N * N + 1);
+	// (Twice the cells and one: with liquid around a bag the solver lists the cells of both liquids, see `solve`.)
+	const place = () => take(Int32Array, 2 * N * N + 1), entry = () => take(Float64Array, 2 * N * N + 1);
 	const system = { slot: place(), list: place(), west: place(), east: place(), south: place(), north: place(), kw: entry(), ke: entry(), ks: entry(), kn: entry(), dg: entry(), b: entry(), x: entry(), r: entry(), z: entry(), d: entry(), q: entry(), factor: entry(), lw: entry(), ls: entry() };
 	const corners = { shear: take(Float64Array, (N + 1) * (N + 1)), filling: take(Float64Array, (N + 1) * (N + 1)), txy: take(Float64Array, (N + 1) * (N + 1)) };
 	const fine = { fill: take(Float64Array, FINE * FINE), mass: take(Float64Array, FINE * FINE) };
@@ -340,6 +343,42 @@ function build(memory = null) {
 		uShut: new Int32Array(uFaces), uShutX: new Float64Array(uFaces), uShutY: new Float64Array(uFaces), uShutBy: new Float64Array(uFaces), uShutCount: 0,
 		vShut: new Int32Array(vFaces), vShutX: new Float64Array(vFaces), vShutY: new Float64Array(vFaces), vShutBy: new Float64Array(vFaces), vShutCount: 0
 	};
+	/**
+	 * A second set of the same arrays (record 32): the liquid around a bag. A bag's own liquid lies on the
+	 * grids above, as it does when the bag stands in the air. The liquid around it has grids and particles
+	 * of its own: the two meet in the cells the membrane cuts, each on its side of it, each with a velocity
+	 * and a pressure of its own there. The functions of the box work on whichever set is in hand (`use`):
+	 * the arrays of `U`, `V`, `cells`, `fine`, `particles` and of the wall's shares are exchanged, nothing
+	 * is copied. `home` keeps the first set while the other is in hand.
+	 *   The exchange has a price outside this file's control (measured in Node 22, ledger record 32): once it
+	 * has happened, the compiler no longer takes these arrays for constants, and every simulation of the
+	 * same thread, with a bag or without, runs about 15% slower from then on (one that never puts a bag in
+	 * liquid is not touched). A page that cares runs its bags in liquid on a thread of their own.
+	 */
+	const outer = {
+		U: faces(N + 1, N), V: faces(N, N + 1),
+		cells: { fill: cell(), mass: cell(), viscosity: cell(), count: cell(), density: cell(), distance: cell(), fluid: take(Uint8Array, N * N), held: take(Uint8Array, N * N), loose: take(Uint8Array, N * N), kinds: take(Uint8Array, N * N), kindsAcross: take(Uint8Array, N * N), mixed: take(Uint8Array, N * N), port: take(Uint8Array, N * N), rhs: cell(), p: cell(), diagonal: cell(), normal: cell(), txx: cell(), tyy: cell() },
+		fine: { fill: take(Float64Array, FINE * FINE), mass: take(Float64Array, FINE * FINE) },
+		particles: { n: 0, x: particle(), y: particle(), vx: particle(), vy: particle(), cux: particle(), cuy: particle(), cvx: particle(), cvy: particle(), kind: take(Uint8Array, CAPACITY), density: particle(), viscosity: particle() },
+		/** The shares of the faces and cells that lie outside the membrane (see `shapeAround`). */
+		uOpen: new Float64Array(uFaces), vOpen: new Float64Array(vFaces), uPerOpen: new Float64Array(uFaces), vPerOpen: new Float64Array(vFaces), inside: new Uint8Array(N * N), room: new Float64Array(N * N),
+		/** For the filling of the cells that look across the membrane (`fillAround`). */
+		mark: new Uint8Array(N * N), fillNext: new Float64Array(N * N), massNext: new Float64Array(N * N)
+	};
+	const home = { U: { ...U }, V: { ...V }, cells: { ...cells }, fine: { ...fine }, particles: { ...particles }, uOpen: wall.uOpen, vOpen: wall.vOpen, uPerOpen: wall.uPerOpen, vPerOpen: wall.vPerOpen, inside: wall.inside, room: wall.room };
+	const particleArrays = Object.keys(particles).filter((name) => ArrayBuffer.isView(particles[name]));
+	/** Which set is in hand, and a count that goes up whenever particles have moved (for the handle's view of both liquids at once). */
+	let inHand = 0, moves = 0;
+	/** Takes the box's own arrays in hand (0: the liquid of a scene, or of a bag), or those of the liquid around a bag (1). */
+	function use(which) {
+		if (which === inHand) return;
+		const from = inHand === 0 ? home : outer, to = which === 0 ? home : outer;
+		from.particles.n = particles.n;
+		Object.assign(U, to.U); Object.assign(V, to.V); Object.assign(cells, to.cells); Object.assign(fine, to.fine); Object.assign(particles, to.particles);
+		wall.uOpen = to.uOpen; wall.vOpen = to.vOpen; wall.uPerOpen = to.uPerOpen; wall.vPerOpen = to.vPerOpen; wall.inside = to.inside; wall.room = to.room;
+		inHand = which;
+	}
+
 	function shapeWall() {
 		const round = options.shape === 'circle';
 		if (!round && options.shape !== 'box') throw new Error(`unknown shape "${options.shape}" (box or circle)`);
@@ -1262,6 +1301,12 @@ function build(memory = null) {
 	const BAG_SLIVER = 0.02;
 	/** A cell of the bag that sees less of its view within the membrane than this takes its filling for 1 unless it is off by more than BAG_BAND, and then counts only what is beyond that (see `fillInBag`). */
 	const BAG_SEES = 0.999, BAG_BAND = 0.15;
+	/** A cell of the liquid around the bag in which the membrane leaves less room than this share holds no particle of its own: it is liquid where a cell next to it is (`floodAround`). */
+	const BAG_FILM = 0.35;
+	/** The rubber's own density (kg/m^3): a membrane of so many kg/m^2 has the thickness that goes with it, and the liquid around buoys it up accordingly. */
+	const BAG_RUBBER = 1100;
+	/** The liquid around the bag is kept this far outside the membrane, m (`keepAround`): a tenth of a millimetre, as near as makes no difference. */
+	const BAG_CLEAR = 0.0001;
 	/**
 	 * What bounds the liquid a pipe moves into the bag or out of it (record 30).
 	 *   Nothing is drawn out once the bag's liquid is down to BAG_LEAST times the area its membrane would
@@ -1283,6 +1328,8 @@ function build(memory = null) {
 	 * bag was laid with, and the grid has to see the membrane between them), or the bag takes BAG_MOST of the box.
 	 */
 	const BAG_SLACK = 2, BAG_LOOSE = 0.1, BAG_LEAST = 1.02, BAG_THINS = 0.05, BAG_LONGEST = 1.75 * H, BAG_MOST = 0.8 * SIZE * SIZE;
+	/** With liquid around the bag (record 33), the two liquids together take this much of the box at the most: a tank fills the bag no further. */
+	const BOX_MOST = 0.9 * SIZE * SIZE;
 	/**
 	 * A node that the wall holds and that slides along it slower than this (m/s) is rubbed as if it slid
 	 * this fast (record 31): the wall's hold on a node that does not slide is whatever keeps it there, up to
@@ -1329,6 +1376,16 @@ function build(memory = null) {
 		cuts: new Float64Array(2 * N + 4),
 		/** The pieces of the segments, one per cell a segment passes: the cell it counts for, its segment, and its length over h^2 shared between the segment's two nodes. */
 		pieces: 0, pieceCell: new Int32Array(MOST_PIECES), pieceNode: new Int32Array(MOST_PIECES), pieceA: new Float64Array(MOST_PIECES), pieceB: new Float64Array(MOST_PIECES), pieceSlot: new Int32Array(MOST_PIECES),
+		/**
+		 * With liquid around the bag (record 32, `immersed`): the cell each piece lies in, the cell of the liquid
+		 * around that it pushes (-1: none) and that cell's place in the solver's list; how much of each cell's
+		 * view lies within the membrane (for the filling of the liquid around); and counters for checks:
+		 * particles of the liquid around that were found within the membrane (so far), how many the last call
+		 * put back outside, and how many cells without a particle were taken for liquid in the last step.
+		 */
+		immersed: false, pieceOwn: new Int32Array(MOST_PIECES), pieceOut: new Int32Array(MOST_PIECES), pieceOutSlot: new Int32Array(MOST_PIECES), seen: new Float64Array(N * N), entered: 0, pushed: 0, swept: 0, flooded: 0,
+		/** How heavy the liquid around is at each node (kg/m^3; nothing in the air), for the membrane's own buoyancy (`wetNodes`). */
+		wet: perNode(), wetBy: perNode(),
 		/** The segments that pass each cell, for the particles to find the membrane near them. */
 		passes: 0, passCell: new Int32Array(MOST_PIECES), passNode: new Int32Array(MOST_PIECES), bucketStart: new Int32Array(N * N + 1), bucketCursor: new Int32Array(N * N), bucketNode: new Int32Array(MOST_PIECES),
 		/** The closed faces near the membrane that particles still read, with the membrane's outward normal and velocity where it is nearest, and what `slideAlongBag` is about to take out of each. */
@@ -1342,7 +1399,9 @@ function build(memory = null) {
 		 * liquid may be let in and drawn out (1 freely, 0 not at all: see BAG_SLACK); and the pressure the
 		 * membrane's pull puts on the liquid as a round bag of its length would (2 pi times the mean pull over the length, Pa).
 		 */
-		middleX: 0, middleY: 0, flow: 0, up: 1, down: 1, laplace: 0
+		middleX: 0, middleY: 0, flow: 0, up: 1, down: 1, laplace: 0,
+		/** How freely the membrane itself lets liquid in, whatever room the box has (`up` is no more than this): record 34. */
+		full: 1
 	};
 
 	/** The membrane's segments as they lie now: direction, length and pull. */
@@ -1400,10 +1459,15 @@ function build(memory = null) {
 		const least = (BAG_LEAST * (n * bag.rest) ** 2) / (4 * Math.PI);
 		// (By the liquid in the bag, not by the area within the membrane as it lies: shaken, that is off by a few per cent at times.)
 		bag.down = Math.max(0, Math.min(1, (mean - BAG_SLACK) / BAG_SLACK, 1 - loose / (BAG_LOOSE * n), (particles.n * AREA - least) / (BAG_THINS * least)));
-		bag.up = Math.min(room, free);
+		// (The liquid around the bag has to have somewhere to go: record 33.)
+		bag.spare = bag.immersed ? Math.min(1, Math.max(0, (BOX_MOST - 0.5 * twice - outer.particles.n * AREA) / (0.05 * BOX_MOST))) : 1;
+		// (What the membrane allows by itself, and with it what the box has room for.)
+		bag.full = Math.min(room, free);
+		bag.up = Math.min(bag.full, bag.spare);
 		let moved = false;
 		for (let m = 0; m < ports.count; m += 1) if (ports.bag[m]) { ports.x[m] = mx; ports.y[m] = my; moved = true; }
-		if (moved) layPorts();
+		// (With liquid around the bag, `stepBoth` lays the ports once that liquid has its shape for the step.)
+		if (moved && !bag.immersed) layPorts();
 	}
 
 	/**
@@ -1573,7 +1637,7 @@ function build(memory = null) {
 		}
 		bag.cells = count;
 		// The pieces: each segment cut where it crosses the grid's lines.
-		const { pieceCell, pieceNode, pieceA, pieceB, passCell, passNode, bucketStart, bucketCursor, bucketNode } = bag;
+		const { pieceCell, pieceOwn, pieceNode, pieceA, pieceB, passCell, passNode, bucketStart, bucketCursor, bucketNode } = bag;
 		let pieces = 0, passes = 0, lost = 0;
 		for (let k = 0; k < n; k += 1) {
 			const next = k + 1 < n ? k + 1 : 0, ax = bx[k], ay = by[k], ex = bx[next] - ax, ey = by[next] - ay, l = length[k];
@@ -1593,6 +1657,7 @@ function build(memory = null) {
 				if (i < 0) i = 0; else if (i > N - 1) i = N - 1;
 				if (j < 0) j = 0; else if (j > N - 1) j = N - 1;
 				let c = j * N + i;
+				const own = c;
 				if (passes < MOST_PIECES) { passCell[passes] = c; passNode[passes] = k; passes += 1; }
 				if (!type[c]) {
 					// (A cell with slivers of faces only is not the bag's.) The cell next to it inward: across the membrane's normal where that is steeper, else along the other axis, else both.
@@ -1603,7 +1668,7 @@ function build(memory = null) {
 				}
 				if (c >= 0 && pieces < MOST_PIECES) {
 					const share = (to - from) * l * PER_H * PER_H;
-					pieceCell[pieces] = c; pieceNode[pieces] = k; pieceA[pieces] = share * (1 - mid); pieceB[pieces] = share * mid; pieces += 1;
+					pieceCell[pieces] = c; pieceOwn[pieces] = own; pieceNode[pieces] = k; pieceA[pieces] = share * (1 - mid); pieceB[pieces] = share * mid; pieces += 1;
 				} else lost += 1;
 				from = to;
 			}
@@ -1687,6 +1752,174 @@ function build(memory = null) {
 		for (let c = 0; c < N * N; c += 1) { fluid[c] = type[c]; if (type[c]) distance[c] = -1; }
 	}
 
+	/**
+	 * The other side of the membrane (record 32): lays the bag over the grids of the liquid around it, once
+	 * `shapeBag` has laid it over its own. Every face keeps the share of it that lies outside the membrane
+	 * and every cell the room outside it; `seen` is how much of each cell's view lies within the membrane;
+	 * and each piece of the membrane finds the cell of the liquid around that it pushes (`pieceOut`: none
+	 * where only a sliver of a cell lies beyond the membrane and no cell next to it either).
+	 */
+	function shapeAround() {
+		const { uOpen, vOpen, uPerOpen, vPerOpen, inside, room } = outer;
+		const { uCross, vCross, uCount, vCount, covered, seen, i0, i1, j0, j1 } = bag;
+		uOpen.set(wall.uOwn); vOpen.set(wall.vOwn);
+		for (let i = i0 + 1; i <= i1; i += 1) {
+			for (let pair = 0; pair + 1 < uCount[i]; pair += 2) {
+				const from = uCross[i * MOST_CROSSINGS + pair], to = uCross[i * MOST_CROSSINGS + pair + 1];
+				for (let j = Math.max(j0, Math.floor(from * PER_H)), end = Math.min(j1, Math.floor(to * PER_H)); j <= end; j += 1) {
+					const part = (to < (j + 1) * H ? to : (j + 1) * H) - (from > j * H ? from : j * H);
+					if (part > 0) uOpen[j * (N + 1) + i] -= part * PER_H;
+				}
+			}
+		}
+		for (let j = j0 + 1; j <= j1; j += 1) {
+			for (let pair = 0; pair + 1 < vCount[j]; pair += 2) {
+				const from = vCross[j * MOST_CROSSINGS + pair], to = vCross[j * MOST_CROSSINGS + pair + 1];
+				for (let i = Math.max(i0, Math.floor(from * PER_H)), end = Math.min(i1, Math.floor(to * PER_H)); i <= end; i += 1) {
+					const part = (to < (i + 1) * H ? to : (i + 1) * H) - (from > i * H ? from : i * H);
+					if (part > 0) vOpen[j * N + i] -= part * PER_H;
+				}
+			}
+		}
+		for (let k = 0; k < uFaces; k += 1) { const open = uOpen[k]; if (open < BAG_SLIVER) { uOpen[k] = 0; uPerOpen[k] = 0; } else uPerOpen[k] = 1 / open; }
+		for (let k = 0; k < vFaces; k += 1) { const open = vOpen[k]; if (open < BAG_SLIVER) { vOpen[k] = 0; vPerOpen[k] = 0; } else vPerOpen[k] = 1 / open; }
+		inside.set(wall.insideOwn); room.set(wall.roomOwn); seen.fill(0);
+		const a0 = i0 > 0 ? i0 - 1 : 0, a1 = i1 < N - 1 ? i1 + 1 : N - 1, b0 = j0 > 0 ? j0 - 1 : 0, b1 = j1 < N - 1 ? j1 + 1 : N - 1;
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				// What of the cell's view lies within the membrane: the tent of `shapeBag` over the quarter-cell samples.
+				let within = 0;
+				for (let b = 0; b < 8; b += 1) {
+					let row = 4 * j - 2 + b;
+					if (row < 0) row = -1 - row; else if (row >= FINER) row = 2 * FINER - 1 - row;
+					let line = 0;
+					for (let a = 0; a < 8; a += 1) {
+						let column = 4 * i - 2 + a;
+						if (column < 0) column = -1 - column; else if (column >= FINER) column = 2 * FINER - 1 - column;
+						line += TENT[a] * covered[row * FINER + column];
+					}
+					within += TENT[b] * line;
+				}
+				seen[c] = within / 16;
+				if (i < i0 || i > i1 || j < j0 || j > j1) continue;
+				// (A cell of the liquid around has a face open within the box: the box's own edge does not count.)
+				inside[c] = (i > 0 ? uOpen[j * (N + 1) + i] : 0) + (i < N - 1 ? uOpen[j * (N + 1) + i + 1] : 0) + (j > 0 ? vOpen[j * N + i] : 0) + (j < N - 1 ? vOpen[(j + 1) * N + i] : 0) > 0 ? 1 : 0;
+				let area = 0;
+				for (let b = 4 * j; b < 4 * j + 4; b += 1) for (let a = 4 * i; a < 4 * i + 4; a += 1) area += covered[b * FINER + a];
+				const left = wall.roomOwn[c] - area / 16;
+				room[c] = left > 0 ? left : 0;
+			}
+		}
+		const { pieces, pieceOwn, pieceNode, pieceOut, dx, dy } = bag;
+		for (let s = 0; s < pieces; s += 1) {
+			let c = pieceOwn[s];
+			if (!inside[c]) {
+				// The cell next to it outward, found as `shapeBag` finds the one inward.
+				const k = pieceNode[s], outX = dy[k], outY = -dx[k], i = c % N, j = (c - i) / N, si = outX > 0 ? 1 : -1, sj = outY > 0 ? 1 : -1, wide = (outX < 0 ? -outX : outX) >= (outY < 0 ? -outY : outY);
+				const okI = i + si >= 0 && i + si < N, okJ = j + sj >= 0 && j + sj < N;
+				const first = wide ? (okI ? c + si : -1) : (okJ ? c + sj * N : -1), second = wide ? (okJ ? c + sj * N : -1) : (okI ? c + si : -1), third = okI && okJ ? c + sj * N + si : -1;
+				c = first >= 0 && inside[first] ? first : second >= 0 && inside[second] ? second : third >= 0 && inside[third] ? third : -1;
+			}
+			pieceOut[s] = c;
+		}
+	}
+
+	/**
+	 * How full the cells of the liquid around the bag are, where they look across the membrane: the share of
+	 * the part of their view that lies outside it (1 - `seen`), as `fillInBag` reckons the bag's own cells.
+	 * A cell that sees little pools what it sees with the cells of that liquid next to it.
+	 */
+	function fillAround() {
+		const { seen, i0, i1, j0, j1 } = bag;
+		const { inside, mark, fillNext, massNext } = outer, fill = outer.cells.fill, mass = outer.cells.mass;
+		const a0 = i0 > 0 ? i0 - 1 : 0, a1 = i1 < N - 1 ? i1 + 1 : N - 1, b0 = j0 > 0 ? j0 - 1 : 0, b1 = j1 < N - 1 ? j1 + 1 : N - 1;
+		let buried = 0;
+		// (Marks: 3 a cell that is not this liquid's or sees its whole view, 1 one whose filling stands, 2 one about to take a pooled filling, 0 one still to be found.)
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				mark[c] = 3;
+				if (!inside[c] || !(seen[c] > 0)) continue;
+				const own = 1 - seen[c];
+				if (own >= WHEEL_SEES) { mark[c] = 1; continue; }
+				let open = own, sum = fill[c], heavy = mass[c];
+				if (i > 0 && inside[c - 1]) { open += 1 - seen[c - 1]; sum += fill[c - 1]; heavy += mass[c - 1]; }
+				if (i < N - 1 && inside[c + 1]) { open += 1 - seen[c + 1]; sum += fill[c + 1]; heavy += mass[c + 1]; }
+				if (j > 0 && inside[c - N]) { open += 1 - seen[c - N]; sum += fill[c - N]; heavy += mass[c - N]; }
+				if (j < N - 1 && inside[c + N]) { open += 1 - seen[c + N]; sum += fill[c + N]; heavy += mass[c + N]; }
+				if (open < WHEEL_POOL) { mark[c] = 0; buried += 1; }
+				else { fillNext[c] = sum / open; massNext[c] = heavy / open; mark[c] = 2; }
+			}
+		}
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				if (mark[c] === 1) { const scale = 1 / (1 - seen[c]); fill[c] *= scale; mass[c] *= scale; }
+			}
+		}
+		for (let j = b0; j <= b1; j += 1) for (let i = a0; i <= a1; i += 1) { const c = j * N + i; if (mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; } }
+		for (let sweep = 0; sweep < 2 && buried > 0; sweep += 1) {
+			for (let j = b0; j <= b1; j += 1) {
+				for (let i = a0; i <= a1; i += 1) {
+					const c = j * N + i;
+					if (mark[c] !== 0) continue;
+					let sum = 0, heavy = 0, total = 0;
+					if (i > a0 && inside[c - 1] && (mark[c - 1] & 1) !== 0) { sum += fill[c - 1]; heavy += mass[c - 1]; total += 1; }
+					if (i < a1 && inside[c + 1] && (mark[c + 1] & 1) !== 0) { sum += fill[c + 1]; heavy += mass[c + 1]; total += 1; }
+					if (j > b0 && inside[c - N] && (mark[c - N] & 1) !== 0) { sum += fill[c - N]; heavy += mass[c - N]; total += 1; }
+					if (j < b1 && inside[c + N] && (mark[c + N] & 1) !== 0) { sum += fill[c + N]; heavy += mass[c + N]; total += 1; }
+					if (total === 0) continue;
+					fillNext[c] = sum / total; massNext[c] = heavy / total; mark[c] = 2;
+				}
+			}
+			for (let j = b0; j <= b1; j += 1) for (let i = a0; i <= a1; i += 1) { const c = j * N + i; if (mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; buried -= 1; } }
+		}
+	}
+
+	/**
+	 * Cells of the liquid around the bag in which the membrane leaves too little room for a particle (the gap
+	 * between the bag and a wall it lies against, above all) are liquid where a cell next to them is: the
+	 * liquid's pressure reaches into the gap and bears on the membrane there. Called with that liquid in
+	 * hand, once its cells are told apart from the air. (Left as air, the gap under a bag that lies on the
+	 * floor carries no pressure, and the liquid above presses the bag down with its whole weight.)
+	 */
+	function floodAround() {
+		const { i0, i1, j0, j1 } = bag, { fluid, distance, density, fill, mass } = cells, { uOpen, vOpen, inside, room } = wall;
+		const a0 = i0 > 0 ? i0 - 1 : 0, a1 = i1 < N - 1 ? i1 + 1 : N - 1, b0 = j0 > 0 ? j0 - 1 : 0, b1 = j1 < N - 1 ? j1 + 1 : N - 1;
+		const wide = a1 - a0 + 1, count = wide * (b1 - b0 + 1);
+		let flooded = 0;
+		for (let pass = 0; pass < 4; pass += 1) {
+			let changed = 0;
+			for (let turn = 0; turn < count; turn += 1) {
+				// (Forwards and backwards in turn: a gap is filled from either end in two passes.)
+				const at = (pass & 1) === 0 ? turn : count - 1 - turn, i = a0 + (at % wide), j = b0 + (at - (at % wide)) / wide, c = j * N + i;
+				if (!inside[c] || fluid[c] || !(room[c] < BAG_FILM)) continue;
+				const from = i > 0 && uOpen[j * (N + 1) + i] > 0 && fluid[c - 1] ? c - 1 : i < N - 1 && uOpen[j * (N + 1) + i + 1] > 0 && fluid[c + 1] ? c + 1 : j > 0 && vOpen[j * N + i] > 0 && fluid[c - N] ? c - N : j < N - 1 && vOpen[(j + 1) * N + i] > 0 && fluid[c + N] ? c + N : -1;
+				if (from < 0) continue;
+				fluid[c] = 1; distance[c] = -1; density[c] = density[from]; fill[c] = 1; mass[c] = density[from]; changed += 1;
+			}
+			if (changed === 0) break;
+			flooded += changed;
+		}
+		bag.flooded = flooded;
+	}
+
+	/**
+	 * How heavy the liquid around is at each node of the membrane (nothing where air lies around), from the
+	 * cells its pieces push: for the membrane's own buoyancy (`bagAhead`). Called with the bag's liquid in
+	 * hand, once the cells of the liquid around are told apart from the air.
+	 */
+	function wetNodes() {
+		const { n, pieces, pieceNode, pieceOut, pieceA, pieceB, wet, wetBy } = bag, fluid = outer.cells.fluid, density = outer.cells.density;
+		wet.fill(0, 0, n); wetBy.fill(0, 0, n);
+		for (let s = 0; s < pieces; s += 1) {
+			const k = pieceNode[s], next = k + 1 < n ? k + 1 : 0, o = pieceOut[s], heavy = o >= 0 && fluid[o] ? density[o] : 0;
+			wet[k] += pieceA[s] * heavy; wetBy[k] += pieceA[s]; wet[next] += pieceB[s] * heavy; wetBy[next] += pieceB[s];
+		}
+		for (let k = 0; k < n; k += 1) wet[k] = wetBy[k] > 0 ? wet[k] / wetBy[k] : 0;
+	}
+
 	/** Factorises the band `M + dt^2 K` in place (Cholesky; the diagonal is kept as its inverse). */
 	function bandFactor(dof) {
 		const b = bag.band;
@@ -1740,10 +1973,13 @@ function build(memory = null) {
 		const { n, at, band, ahead, dx, dy, length, tension, wx, wy, stuck, goX, goY, fromX, fromY, pressX, pressY } = bag;
 		const mass = bag.mass, dof = 2 * n, dt2 = dt * dt, along = bag.stiffness / bag.rest, gx = job[J_GX], gy = job[J_GY];
 		const { pieces, pieceCell, pieceNode, pieceA, pieceB } = bag, rhs = cells.rhs;
+		// (With liquid around the bag, record 32: what a piece sweeps out of its cell of the bag it sweeps into its cell of the liquid around.)
+		const around = bag.immersed, pieceOut = bag.pieceOut, rhsOut = outer.cells.rhs;
 		if (again) {
 			for (let s = 0; s < pieces; s += 1) {
 				const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k], ny = -dx[k];
 				rhs[pieceCell[s]] += pieceA[s] * (nx * ahead[a] + ny * ahead[a + 1]) + pieceB[s] * (nx * ahead[b] + ny * ahead[b + 1]);
+				if (around && pieceOut[s] >= 0) rhsOut[pieceOut[s]] -= pieceA[s] * (nx * ahead[a] + ny * ahead[a + 1]) + pieceB[s] * (nx * ahead[b] + ny * ahead[b + 1]);
 			}
 		} else {
 			// The velocities the step starts from. (Until record 31 a step that was solved over started the nodes
@@ -1775,6 +2011,8 @@ function build(memory = null) {
 			band[q * BAND] = mass; band[(q + 1) * BAND] = mass;
 			ahead[q] = mass * (fromX[k] + dt * gx); ahead[q + 1] = mass * (fromY[k] + dt * gy);
 		}
+		// (In liquid the membrane weighs less by the liquid its own thickness pushes aside: record 32.)
+		if (around) { const wet = bag.wet; for (let k = 0; k < n; k += 1) { const q = at[k], less = (mass * dt * wet[k]) / BAG_RUBBER; ahead[q] -= less * gx; ahead[q + 1] -= less * gy; } }
 		for (let k = 0; k < n; k += 1) {
 			const pull = tension[k];
 			if (!(pull > 0)) continue;
@@ -1824,6 +2062,7 @@ function build(memory = null) {
 		for (let s = 0; s < pieces; s += 1) {
 			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k], ny = -dx[k];
 			rhs[pieceCell[s]] -= pieceA[s] * (nx * ahead[a] + ny * ahead[a + 1]) + pieceB[s] * (nx * ahead[b] + ny * ahead[b + 1]);
+			if (around && pieceOut[s] >= 0) rhsOut[pieceOut[s]] += pieceA[s] * (nx * ahead[a] + ny * ahead[a + 1]) + pieceB[s] * (nx * ahead[b] + ny * ahead[b + 1]);
 		}
 	}
 
@@ -1857,13 +2096,16 @@ function build(memory = null) {
 	/**
 	 * The bag's part of the pressure equation: adds `sign dt h^2 D W D^T v` to `out`, both listed as the
 	 * solver lists its cells (`pieceSlot`), and returns `v` times what was added, without the sign.
+	 *   With liquid around the bag (record 32) a piece is pushed by the pressure within less the pressure
+	 * without (`pieceOutSlot`), and what is added for its cell of the bag is taken from its cell of the
+	 * liquid around: the two liquids are tied through the membrane and through nothing else.
 	 */
 	function bagTimes(v, out, sign) {
 		const { n, at, work, pieces, pieceSlot, pieceNode, pieceA, pieceB, dx, dy } = bag;
-		const dof = 2 * n, scale = bag.scale;
+		const dof = 2 * n, scale = bag.scale, around = bag.immersed, pieceOutSlot = bag.pieceOutSlot;
 		work.fill(0, 0, dof);
 		for (let s = 0; s < pieces; s += 1) {
-			const value = v[pieceSlot[s]];
+			const value = around ? v[pieceSlot[s]] - v[pieceOutSlot[s]] : v[pieceSlot[s]];
 			if (value === 0) continue;
 			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k] * value, ny = -dx[k] * value;
 			work[a] += pieceA[s] * nx; work[a + 1] += pieceA[s] * ny; work[b] += pieceB[s] * nx; work[b + 1] += pieceB[s] * ny;
@@ -1874,6 +2116,7 @@ function build(memory = null) {
 			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k], ny = -dx[k], m = pieceSlot[s];
 			const more = scale * (pieceA[s] * (nx * work[a] + ny * work[a + 1]) + pieceB[s] * (nx * work[b] + ny * work[b + 1]));
 			out[m] += sign * more; dot += v[m] * more;
+			if (around) { const o = pieceOutSlot[s]; out[o] -= sign * more; dot -= v[o] * more; }
 		}
 		return dot;
 	}
@@ -1903,10 +2146,20 @@ function build(memory = null) {
 		const { n, at, work, ahead, pieces, pieceCell, pieceNode, pieceA, pieceB, dx, dy, wx, wy } = bag;
 		const p = cells.p, held = cells.held, dof = 2 * n, scale = bag.scale;
 		work.fill(0, 0, dof);
+		const around = bag.immersed, pieceOut = bag.pieceOut, heldOut = outer.cells.held, pOut = outer.cells.p;
 		for (let s = 0; s < pieces; s += 1) {
 			const c = pieceCell[s];
-			if (!held[c]) continue;
-			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k] * p[c], ny = -dx[k] * p[c];
+			let press;
+			if (around) {
+				// (With liquid around: the pressure within less the pressure without.)
+				const o = pieceOut[s];
+				press = (held[c] ? p[c] : 0) - (o >= 0 && heldOut[o] ? pOut[o] : 0);
+				if (press === 0) continue;
+			} else {
+				if (!held[c]) continue;
+				press = p[c];
+			}
+			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k] * press, ny = -dx[k] * press;
 			work[a] += pieceA[s] * nx; work[a + 1] += pieceA[s] * ny; work[b] += pieceB[s] * nx; work[b + 1] += pieceB[s] * ny;
 		}
 		bandSolve(work, dof);
@@ -2085,6 +2338,122 @@ function build(memory = null) {
 		bag.put = put;
 	}
 
+	/**
+	 * Keeps the liquid around the bag out of it: a particle within the membrane, or closer to it than
+	 * `BAG_CLEAR`, is put that far outside, and what speed it had towards the membrane it shares with the
+	 * membrane there, as two bodies do that meet and stay together: nothing is given to the pair or taken
+	 * from it. (`keepIn` takes such speed from the bag's own liquid and gives it to nothing. Done to the
+	 * liquid around, that sped up the liquid ahead of a moving bag at no cost to the bag: a floating bag
+	 * went from wall to wall for as long as it was watched. Leaving the speed alone, a drop lying on the
+	 * bag fell faster and faster where it lay; and a gap of half the rest distance kept the liquid astir.
+	 * Ledger record 32.) It also takes the particles out of the films between the membrane and the wall.
+	 * `spread` as in `keepIn`. Called with that liquid in hand.
+	 */
+	function keepAround(spread) {
+		const { x, y, vx, vy, cux, cuy, cvx, cvy, density } = particles;
+		const count = particles.n, n = bag.n, mass = bag.mass;
+		const { type, bucketStart, bucketNode, dx, dy, length, wx, wy } = bag, bx = bag.x, by = bag.y;
+		const gap = BAG_CLEAR, edge = 1e-6, top = SIZE - edge;
+		// (Further than a cell from the cells the membrane passes there is no segment to find.)
+		const a0 = bag.i0 - 1, a1 = bag.i1 + 1, b0 = bag.j0 - 1, b1 = bag.j1 + 1;
+		// A gap between the membrane and a wall thinner than this is a film (see below); out of it a particle goes this far at a time.
+		const thin = BAG_FILM * H, step = 0.25 * SPACING;
+		let midX = 0, midY = 0;
+		for (let k = 0; k < n; k += 1) { midX += bx[k]; midY += by[k]; }
+		midX /= n; midY /= n;
+		let pushed = 0;
+		for (let p = 0; p < count; p += 1) {
+			const px = x[p], py = y[p];
+			let i = Math.floor(px * PER_H), j = Math.floor(py * PER_H);
+			if (i > N - 1) i = N - 1;
+			if (j > N - 1) j = N - 1;
+			if (i < a0 || i > a1 || j < b0 || j > b1) continue;
+			let best = Infinity, which = -1, along = 0;
+			for (let oj = j > 0 ? j - 1 : 0; oj <= j + 1 && oj < N; oj += 1) {
+				for (let oi = i > 0 ? i - 1 : 0; oi <= i + 1 && oi < N; oi += 1) {
+					for (let e = bucketStart[oj * N + oi], end = bucketStart[oj * N + oi + 1]; e < end; e += 1) {
+						const k = bucketNode[e], rx = px - bx[k], ry = py - by[k];
+						let t = rx * dx[k] + ry * dy[k];
+						if (t < 0) t = 0; else if (t > length[k]) t = length[k];
+						const qx = rx - t * dx[k], qy = ry - t * dy[k], d2 = qx * qx + qy * qy;
+						if (d2 < best) { best = d2; which = k; along = t; }
+					}
+				}
+			}
+			if (which < 0) {
+				if (!type[j * N + i]) continue;
+				// Deep within the bag: the nearest of all the segments.
+				for (let k = 0; k < n; k += 1) {
+					const rx = px - bx[k], ry = py - by[k];
+					let t = rx * dx[k] + ry * dy[k];
+					if (t < 0) t = 0; else if (t > length[k]) t = length[k];
+					const qx = rx - t * dx[k], qy = ry - t * dy[k], d2 = qx * qx + qy * qy;
+					if (d2 < best) { best = d2; which = k; along = t; }
+				}
+			}
+			const k = which, next = k + 1 < n ? k + 1 : 0;
+			// Where the membrane is nearest, the way outward from there, and how far outside the particle is (negative: within).
+			let fx, fy, mx, my, clear;
+			if (along > 0 && along < length[k]) {
+				mx = dy[k]; my = -dx[k];
+				clear = (px - bx[k]) * mx + (py - by[k]) * my;
+				fx = bx[k] + along * dx[k]; fy = by[k] + along * dy[k];
+			} else {
+				// Nearest a node, where two segments meet: outward is between their two normals.
+				const v = along > 0 ? next : k, before = v > 0 ? v - 1 : n - 1;
+				let ox = dy[before] + dy[v], oy = -(dx[before] + dx[v]);
+				const ol = Math.sqrt(ox * ox + oy * oy);
+				if (ol > 0) { ox /= ol; oy /= ol; } else { ox = dy[v]; oy = -dx[v]; }
+				const rx = px - bx[v], ry = py - by[v], away = Math.sqrt(best), beyond = rx * ox + ry * oy >= 0;
+				clear = beyond ? away : -away;
+				if (beyond && away > 1e-9) { mx = rx / away; my = ry / away; } else { mx = ox; my = oy; }
+				fx = bx[v]; fy = by[v];
+			}
+			if (clear < 0) bag.entered += 1;
+			// Between the membrane and a wall, where the two are closer than a film: the particle leaves the gap along the
+			// wall, the way the gap opens (where the membrane lies along the wall: away from the bag's middle). Such a gap
+			// is the pressure's business alone (`floodAround`). A particle in it is pushed through the membrane by its own
+			// image in the wall whenever the particles are spread, and put back, and pushed again: under a bag that lay on
+			// the floor that went on for good, and kept the liquid around astir (ledger record 32).
+			let slideX = 0, slideY = 0;
+			if (clear < thin) {
+				const tx = mx > 1e-9 ? (SIZE - fx) / mx : mx < -1e-9 ? -fx / mx : Infinity, ty = my > 1e-9 ? (SIZE - fy) / my : my < -1e-9 ? -fy / my : Infinity;
+				if (ty <= tx ? ty < thin : tx < thin) {
+					if (ty <= tx) slideX = mx > 0.05 ? step : mx < -0.05 ? -step : px >= midX ? step : -step;
+					else slideY = my > 0.05 ? step : my < -0.05 ? -step : py >= midY ? step : -step;
+					bag.swept += 1;
+				}
+			}
+			if (clear >= gap && slideX === 0 && slideY === 0) continue;
+			let nx = (clear < gap ? fx + gap * mx : px) + slideX, ny = (clear < gap ? fy + gap * my : py) + slideY;
+			nx = nx < edge ? edge : nx > top ? top : nx; ny = ny < edge ? edge : ny > top ? top : ny;
+			if (spread) { const ax = nx - px, ay = ny - py; vx[p] += cux[p] * ax + cuy[p] * ay; vy[p] += cvx[p] * ax + cvy[p] * ay; }
+			x[p] = nx; y[p] = ny;
+			if (clear >= gap) continue;
+			pushed += 1;
+			// What speed the particle has towards the membrane the two share, as bodies that meet and stay together do:
+			// the particle is slowed, and the two nodes of the segment are pushed along by what it loses.
+			const share = length[k] > 0 ? along / length[k] : 0, rest = 1 - share;
+			const into = -((vx[p] - rest * wx[k] - share * wx[next]) * mx + (vy[p] - rest * wy[k] - share * wy[next]) * my);
+			if (into > 0) {
+				const light = 1 / (density[p] * AREA), push = into / (light + (rest * rest + share * share) / mass);
+				vx[p] += push * light * mx; vy[p] += push * light * my;
+				wx[k] -= ((push * rest) / mass) * mx; wy[k] -= ((push * rest) / mass) * my;
+				wx[next] -= ((push * share) / mass) * mx; wy[next] -= ((push * share) / mass) * my;
+			}
+		}
+		bag.pushed = pushed;
+	}
+
+	/** The liquid around the bag goes back among the box's own particles, after those in hand (when the membrane is taken away, or a bag is put in anew). */
+	function joinAround() {
+		const others = outer.particles.n, mine = particles.n;
+		if (others === 0) return;
+		if (mine + others > CAPACITY) throw new Error(`${mine + others} particles do not fit the box (${CAPACITY} at most)`);
+		for (const name of particleArrays) particles[name].set(outer.particles[name].subarray(0, others), mine);
+		particles.n = mine + others; outer.particles.n = 0; exchanges += 1; moves += 1;
+	}
+
 	/** Takes the bag off the grids: the faces and cells are the outer wall's own again. */
 	function liftBag() {
 		if (!bag.on) return;
@@ -2099,19 +2468,21 @@ function build(memory = null) {
 	function clearBag() {
 		bag.on = false; bag.n = 0; bag.pieces = 0; bag.passes = 0; bag.i0 = 0; bag.i1 = -1; bag.j0 = 0; bag.j1 = -1;
 		bag.lost = 0; bag.put = 0; bag.escaped = 0; bag.deepest = 0; bag.scale = 0; bag.uShutCount = 0; bag.vShutCount = 0;
-		bag.flow = 0; bag.up = 1; bag.down = 1; bag.laplace = 0;
+		bag.flow = 0; bag.up = 1; bag.down = 1; bag.laplace = 0; bag.spare = 1; bag.full = 1;
 		bag.type.fill(0); bag.covered.fill(0); bag.sums.fill(0); bag.bucketStart.fill(0); bag.stuck.fill(0); bag.reach.fill(0); bag.mark.fill(0);
 		bag.pressX.fill(0); bag.pressY.fill(0); bag.slid.fill(0); bag.friction = 0;
+		bag.immersed = false; bag.entered = 0; bag.pushed = 0; bag.swept = 0; bag.flooded = 0; bag.seen.fill(0);
 	}
 
 	/**
 	 * Takes the bag from what `bag.set` was given (see the handle): every particle in the box goes, and a
-	 * round bag full of liquid is put in.
+	 * round bag full of liquid is put in. With `immersed` (record 32) the liquid of the box stays, but for what
+	 * lies where the bag is put: it is the liquid around the bag from then on, on its own arrays (`outer`).
 	 */
 	function setBag(spec) {
 		// (Pipes are set after the bag and taken out before it: the ports of a bag's pipes lie in the bag.)
 		if (ports.count > 0) throw new Error('take the pipes out before a bag is put in or taken out (pipes.set([]))');
-		if (spec === null || spec === undefined || spec === false) { liftBag(); bag.on = false; bag.n = 0; return; }
+		if (spec === null || spec === undefined || spec === false) { liftBag(); joinAround(); bag.on = false; bag.n = 0; bag.immersed = false; return; }
 		if (wall.round) throw new Error('a bag stands in the box, not in the round wall (stage 1)');
 		if (wheel.on) throw new Error('a bag and a wheel do not go together yet');
 		const number = (value, otherwise) => (value === undefined || value === null ? otherwise : Number(value));
@@ -2122,7 +2493,25 @@ function build(memory = null) {
 		const n = Math.min(MOST_NODES, Math.max(12, Math.round(number(spec.nodes, (2 * Math.PI * radius) / spacing))));
 		const tension = Math.max(0, number(spec.tension, 10)), stiffness = Math.max(1e-3, number(spec.stiffness, 40)), sigma = Math.max(0.01, number(spec.mass, 1)), friction = Math.max(0, number(spec.friction, 0));
 		if (!Number.isFinite(cx + cy + radius + spacing + tension + stiffness + sigma + friction)) throw new Error('a bag needs x, y and radius in metres, tension and stiffness in N/m, mass in kg/m^2 and a friction coefficient');
+		// What the bag holds (record 32): the liquids named, heaviest lowest; unless one is named, every liquid of the simulation, as before.
+		let content = null;
+		if (spec.liquid !== undefined && spec.liquid !== null) {
+			const wanted = [];
+			for (const name of Array.isArray(spec.liquid) ? spec.liquid : [spec.liquid]) {
+				if (!LIQUIDS[name]) throw new Error(`unknown liquid "${name}" for the bag`);
+				if (!wanted.includes(name)) wanted.push(name);
+			}
+			if (kinds.length + wanted.filter((name) => !kinds.some((entry) => entry.name === name)).length > MOST_KINDS) throw new Error(`no more than ${MOST_KINDS} liquids in one box`);
+			content = wanted.map((name) => {
+				let index = kinds.findIndex((entry) => entry.name === name);
+				if (index < 0) { kinds.push({ name, density: LIQUIDS[name].density, viscosity: (options.viscosity[name] ?? LIQUIDS[name].viscosity) * options.viscosityScale }); index = kinds.length - 1; }
+				return index;
+			});
+			if (content.length === 0) content = null;
+		}
+		const immersed = Boolean(spec.immersed);
 		liftBag();
+		joinAround();
 		// The liquid: two rings of particles along the membrane and a lattice within them, as in the round wall (`seedRound`).
 		let seedValue = 0x2468ace1;
 		const random = () => ((seedValue = (Math.imul(seedValue, 1664525) + 1013904223) >>> 0) / 4294967296 - 0.5) * 0.2;
@@ -2144,15 +2533,27 @@ function build(memory = null) {
 		}
 		const count = px.length;
 		if (count > CAPACITY) throw new Error(`${count} particles do not fit the box (${CAPACITY} at most)`);
+		// With `immersed` the box's own liquid stays around the bag: its particles go to their own arrays, but for those where the bag is put.
+		if (immersed) {
+			const ring = Math.sqrt((2 * count * AREA) / (n * Math.sin((2 * Math.PI) / n))), keep2 = (ring + 0.5 * SPACING) ** 2, o = outer.particles;
+			let kept = 0;
+			for (let p = 0; p < particles.n; p += 1) {
+				const ox = particles.x[p] - cx, oy = particles.y[p] - cy;
+				if (ox * ox + oy * oy < keep2) continue;
+				for (const name of particleArrays) o[name][kept] = particles[name][p];
+				kept += 1;
+			}
+			o.n = kept;
+		} else outer.particles.n = 0;
 		const places = px.map((_, index) => index).sort((a, b) => Math.floor(py[a] / SPACING) - Math.floor(py[b] / SPACING) || px[a] - px[b]);
-		const stable = kinds.map((_, index) => index).sort((a, b) => kinds[b].density - kinds[a].density);
+		const stable = (content ?? kinds.map((_, index) => index)).sort((a, b) => kinds[b].density - kinds[a].density);
 		const rank = new Uint32Array(count);
 		[...places].sort((a, b) => py[a] - py[b]).forEach((index, position) => { rank[index] = position; });
 		const s = particles;
 		for (let p = 0; p < count; p += 1) {
 			const index = places[p];
 			s.x[p] = px[index]; s.y[p] = py[index]; s.vx[p] = 0; s.vy[p] = 0; s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
-			s.kind[p] = stable[Math.min(kinds.length - 1, Math.floor((rank[index] * kinds.length) / count))];
+			s.kind[p] = stable[Math.min(stable.length - 1, Math.floor((rank[index] * stable.length) / count))];
 			s.density[p] = kinds[s.kind[p]].density; s.viscosity[p] = kinds[s.kind[p]].viscosity;
 		}
 		s.n = count; exchanges += 1;
@@ -2168,7 +2569,8 @@ function build(memory = null) {
 		const chord = 2 * around * Math.sin(Math.PI / n);
 		bag.rest = chord / (1 + tension / stiffness); bag.stiffness = stiffness; bag.sigma = sigma; bag.mass = sigma * bag.rest; bag.friction = friction;
 		bag.lost = 0; bag.put = 0; bag.escaped = 0; bag.deepest = 0;
-		bag.flow = 0; bag.up = 1; bag.down = 1; bag.laplace = 0; bag.middleX = cx; bag.middleY = cy;
+		bag.flow = 0; bag.up = 1; bag.down = 1; bag.laplace = 0; bag.spare = 1; bag.full = 1; bag.middleX = cx; bag.middleY = cy;
+		bag.immersed = immersed; bag.entered = 0; bag.pushed = 0; bag.swept = 0; bag.flooded = 0; moves += 1;
 		bag.on = true;
 		stretchBag();
 	}
@@ -2190,17 +2592,31 @@ function build(memory = null) {
 		}
 		let sum = 0, low = Infinity, high = -Infinity, count = 0;
 		for (let c = 0; c < N * N; c += 1) { if (!type[c]) continue; const p = cells.p[c]; sum += p; count += 1; if (p < low) low = p; if (p > high) high = p; }
+		// With liquid around (record 32): the pressure within less the pressure without, as the pieces of the membrane feel it on average.
+		let jump = null;
+		if (bag.immersed && bag.pieces > 0) {
+			const { pieces, pieceCell, pieceOut, pieceA, pieceB } = bag, heldIn = cells.held, heldOut = outer.cells.held, pOut = outer.cells.p;
+			let total = 0, along = 0;
+			for (let s = 0; s < pieces; s += 1) { const c = pieceCell[s], o = pieceOut[s], share = pieceA[s] + pieceB[s]; total += share * ((heldIn[c] ? cells.p[c] : 0) - (o >= 0 && heldOut[o] ? pOut[o] : 0)); along += share; }
+			jump = along > 0 ? total / along : null;
+		}
 		return {
 			nodes: n, x: Array.from(x.subarray(0, n)), y: Array.from(y.subarray(0, n)), wx: Array.from(wx.subarray(0, n)), wy: Array.from(wy.subarray(0, n)),
 			area: 0.5 * area, liquid: particles.n * AREA, around, rest: n * bag.rest, stiffness: bag.stiffness, mass: bag.sigma,
 			// The friction's coefficient, and how hard the floor and the ceiling (`borne`) and the walls to the sides (`leant`) pushed the nodes they held in the last step, N per metre of depth.
 			friction: bag.friction, borne, leant,
+			// Whether liquid lies around the bag, how many particles that liquid has, the pressure within less the pressure without along the membrane, and counters for checks (see `bag`).
+			immersed: bag.immersed, outside: outer.particles.n, jump, entered: bag.entered, pushed: bag.pushed, swept: bag.swept, flooded: bag.flooded,
 			tension: { mean: pull / n, least, most }, speed: Math.sqrt(fastest), held,
 			cells: count, pressure: count > 0 ? { mean: sum / count, least: low, most: high } : null,
 			pieces: bag.pieces, lost: bag.lost, put: bag.put, escaped: bag.escaped, deepest: bag.deepest,
 			// For the pipes that end in the bag: the middle of the membrane (as of the last step with such a pipe), the area per
 			// second they asked for in the last step (into the bag positive), and how freely liquid may be let in and drawn out.
-			middle: { x: bag.middleX, y: bag.middleY }, flow: bag.flow, up: bag.up, down: bag.down, laplace: bag.laplace
+			middle: { x: bag.middleX, y: bag.middleY }, flow: bag.flow, up: bag.up, down: bag.down, laplace: bag.laplace,
+			// With liquid around the bag: how much room the box still has for more liquid in the bag (1 plenty, 0 none; `up` is no more than this).
+			spare: bag.spare,
+			// How freely the membrane itself lets liquid in (what a pump that takes its liquid from around the bag goes by: it adds none to the box).
+			full: bag.full
 		};
 	}
 
@@ -2231,7 +2647,14 @@ function build(memory = null) {
 	 * with no other port is a tank: `content` says what it holds to begin with, and it gives or takes
 	 * until it is empty or the bag will not give or take more (BAG_SLACK). `push` is the pressure (Pa) up
 	 * to which the pump still fills a bag: against the last quarter of it the flow thins out, so a bag of
-	 * stiff rubber takes little. While a bag is in the box every port lies in it: there is no liquid outside.
+	 * stiff rubber takes little. While a bag stands in the air every port lies in it: there is no liquid outside.
+	 *   With liquid around the bag (record 34) the other ports lie in that liquid, and a pipe may have its ends on
+	 * either side of the membrane: an inlet in the liquid around and an outlet in the bag fill the bag with what
+	 * is around it, the other way round the bag is emptied into the box, and a pipe with both ends outside is a
+	 * pump as in a box without a bag. What limits a tank limits these too: the bag takes no more than its membrane
+	 * and the pump's `push` allow, and gives none once it is about to go slack; the pump then slows to what passes.
+	 * A port of the liquid around takes the cells that lie at least half outside the membrane. One the bag has
+	 * come to lie over has none: it rests until the bag has moved on (`resting` in what `pipes.read` gives).
 	 */
 	const ports = {
 		count: 0,
@@ -2248,6 +2671,8 @@ function build(memory = null) {
 	};
 	/** A shower lets the liquid out no faster than this (m/s), however small the share of its mouth that is open: faster drops cost steps. */
 	const SHOWER_FASTEST = 1.5;
+	/** The share of a cell that has to lie outside a bag's membrane for a port of the liquid around to take it (record 34). */
+	const PORT_ROOM = 0.5;
 	const coprime = (a, b) => { while (b > 0) { const rest = a % b; a = b; b = rest; } return a === 1; };
 	const pipes = {
 		count: 0,
@@ -2281,7 +2706,7 @@ function build(memory = null) {
 		const loads = list.map((entry) => {
 			for (const port of [...(entry.inlets ?? []), ...(entry.outlets ?? [])]) {
 				if (port.bag && !bag.on) throw new Error('a port in the bag needs a bag in the box');
-				if (!port.bag && bag.on) throw new Error('with a bag in the box, a pipe ends in the bag ({ bag: true }): there is no liquid outside it');
+				if (!port.bag && bag.on && !bag.immersed) throw new Error('with a bag in the air, a pipe ends in the bag ({ bag: true }): there is no liquid outside it');
 			}
 			if (entry.content === undefined || entry.content === null) return null;
 			const load = Array.from(entry.content, (liquid) => (typeof liquid === 'number' ? liquid : kinds.findIndex((kind) => kind.name === liquid)));
@@ -2328,21 +2753,27 @@ function build(memory = null) {
 
 	/** The cells each port's disc covers (the cell of its centre at the least), and where suction is allowed. */
 	function layPorts() {
-		const mark = cells.port, own = bag.type;
+		// With liquid around a bag (record 34) a port that is not the bag's lies in that liquid: its cells and its marks
+		// are that liquid's, as the membrane was last laid over it (`shapeAround`).
+		const around = bag.on && bag.immersed, markAround = outer.cells.port, insideAround = outer.inside, roomAround = outer.room;
+		const mark = around ? home.cells.port : cells.port, own = bag.type;
 		// (What the bag has marked as its cells stays: see `shapeBag`.)
 		for (let c = 0; c < N * N; c += 1) mark[c] &= 4;
+		if (around) markAround.fill(0);
 		for (let m = 0; m < ports.count; m += 1) {
 			const px = ports.x[m], py = ports.y[m], radius = ports.radius[m], reach = radius + 1.5 * H, active = pipes.flow[ports.pipe[m]] > 0;
+			const outside = around && !ports.bag[m], marks = outside ? markAround : mark;
 			const home = Math.min(N - 1, Math.floor(py * PER_H)) * N + Math.min(N - 1, Math.floor(px * PER_H));
 			let count = 0;
 			for (let j = Math.max(0, Math.floor((py - reach) * PER_H)); j <= Math.min(N - 1, Math.floor((py + reach) * PER_H)); j += 1) {
 				for (let i = Math.max(0, Math.floor((px - reach) * PER_H)); i <= Math.min(N - 1, Math.floor((px + reach) * PER_H)); i += 1) {
 					const c = j * N + i, away = Math.hypot((i + 0.5) * H - px, (j + 0.5) * H - py);
 					// (The outer wall's own cells: a wheel that lies over the port now will have turned on by the next step.
-					// For a port in the bag, the bag's cells as it lies in this step.)
-					if (ports.bag[m] ? !own[c] : !wall.insideOwn[c]) continue;
-					if ((away <= radius || c === home) && count < PORT_CELLS) { ports.cells[m * PORT_CELLS + count] = c; count += 1; if (active) mark[c] |= 1; }
-					if (active && ports.inlet[m] && away <= reach) mark[c] |= 2;
+					// For a port in the bag, the bag's cells as it lies in this step.
+					// For a port in the liquid around a bag, the cells of that liquid that lie at least half outside the membrane.)
+					if (ports.bag[m] ? !own[c] : outside ? !(insideAround[c] && roomAround[c] >= PORT_ROOM) : !wall.insideOwn[c]) continue;
+					if ((away <= radius || c === home) && count < PORT_CELLS) { ports.cells[m * PORT_CELLS + count] = c; count += 1; if (active) marks[c] |= 1; }
+					if (active && ports.inlet[m] && away <= reach) marks[c] |= 2;
 				}
 			}
 			ports.cellCount[m] = count;
@@ -2351,12 +2782,15 @@ function build(memory = null) {
 
 	/** What the ports ask of the pressure in this step: added to the right-hand side that `project` has made. */
 	function askPorts(dt) {
-		const { fluid, rhs } = cells;
-		const { uOpen, vOpen } = wall;
+		// (With liquid around a bag, each port asks the liquid it lies in: the bag's own, or the one around it. Record 34.)
+		const around = bag.on && bag.immersed;
 		for (let m = 0; m < ports.count; m += 1) {
 			ports.asked[m] = 0;
 			const pipe = ports.pipe[m], flow = pipes.flow[pipe], count = ports.cellCount[m];
 			if (!(flow > 0) || count === 0) continue;
+			if (around) use(ports.bag[m] ? 0 : 1);
+			const { fluid, rhs } = cells;
+			const { uOpen, vOpen } = wall;
 			let rate;
 			if (ports.inlet[m]) {
 				// (Out of a bag no faster than its membrane allows: see BAG_SLACK.)
@@ -2375,7 +2809,8 @@ function build(memory = null) {
 				// a step can be a millionth of an update long, and the pressure that request took blew the liquid apart.
 				// Into a bag no faster than the bag takes it, and thinning out as the pressure the membrane puts on the
 				// liquid comes within a quarter of what the pump pushes against.
-				const push = pipes.push[pipe], lets = !ports.bag[m] ? 1 : push > 0 ? Math.min(bag.up, Math.max(0, (push - bag.laplace) / (0.25 * push))) : bag.up;
+				// (A tank adds liquid to the box and has to find room there; a pipe that takes its liquid in the box does not: record 34.)
+				const push = pipes.push[pipe], gives = pipes.inlets[pipe] === 0 ? bag.up : bag.full, lets = !ports.bag[m] ? 1 : push > 0 ? Math.min(gives, Math.max(0, (push - bag.laplace) / (0.25 * push))) : gives;
 				const share = (flow * lets) / pipes.outlets[pipe], ready = Math.max(0, pipes.length[pipe] * AREA - pipes.capacity[pipe]) / pipes.outlets[pipe];
 				ports.owed[m] = Math.min(ready, ports.owed[m] + share * dt, 2 * share * MACRO + AREA);
 				rate = Math.min(share, ready / dt);
@@ -2396,6 +2831,7 @@ function build(memory = null) {
 			ports.asked[m] = (rate * reached) / count;
 			if (ports.bag[m]) bag.flow += ports.asked[m];
 		}
+		if (around) use(0);
 	}
 
 	/** Takes out of the box the particles an inlet has drawn in: those nearest its centre, into its pipe. */
@@ -2498,7 +2934,9 @@ function build(memory = null) {
 		};
 		// (In the bag: inside the membrane, no closer to it than the particles are kept: see `keepIn`.)
 		const inBag = ports.bag[m] === 1, skin = 0.5 * options.separation * SPACING + 1e-5;
-		const inside = (sx, sy) => (inBag ? depthInBag(sx, sy) >= skin : (wall.round ? (sx - CENTRE) ** 2 + (sy - CENTRE) ** 2 <= rim2 : sx >= 0.5 * SPACING && sx <= SIZE - 0.5 * SPACING && sy >= 0.5 * SPACING && sy <= SIZE - 0.5 * SPACING) && !(wheel.on && atWheel(sx, sy)));
+		// (In the liquid around a bag: outside the membrane by as much.)
+		const beside = bag.on && bag.immersed && !inBag;
+		const inside = (sx, sy) => (inBag ? depthInBag(sx, sy) >= skin : (wall.round ? (sx - CENTRE) ** 2 + (sy - CENTRE) ** 2 <= rim2 : sx >= 0.5 * SPACING && sx <= SIZE - 0.5 * SPACING && sy >= 0.5 * SPACING && sy <= SIZE - 0.5 * SPACING) && !(wheel.on && atWheel(sx, sy)) && !(beside && depthInBag(sx, sy) > -skin));
 		/** The pipe's next particle, put at (sx, sy). */
 		const put = (sx, sy) => {
 			pick.newX[placed] = sx; pick.newY[placed] = sy;
@@ -2574,9 +3012,9 @@ function build(memory = null) {
 	}
 
 	/** Mean density of the liquid around a point at the scale of one particle spacing; 0 where there is none. */
-	const fineFill = fine.fill, fineMass = fine.mass;
 	function mixture(px, py) {
 		if (px < 0 || px > SIZE || py < 0 || py > SIZE) return 0;
+		const fineFill = fine.fill, fineMass = fine.mass;
 		const fx = px * PER_SPACING - 0.5, fy = py * PER_SPACING - 0.5;
 		const i0 = Math.floor(fx), j0 = Math.floor(fy), tx = fx - i0, ty = fy - j0;
 		// i0 and j0 run from -1 to FINE - 1: columns and rows past a wall repeat the last one.
@@ -2741,7 +3179,19 @@ function build(memory = null) {
 				if (held[c]) { slot[c] = count; list[count] = c; count += 1; }
 			}
 		}
-		for (let m = 0; m < count; m += 1) {
+		// With liquid around a bag (record 32) its cells follow in the list, each with its own neighbours: the
+		// two liquids are tied only through the membrane (`bagTimes`). Their places are kept `base` further on.
+		const own = count, both = bag.immersed, base = N * N;
+		if (both) {
+			const heldOut = outer.cells.held;
+			for (let sum = 0; sum <= 2 * N - 2; sum += 1) {
+				for (let i = sum < N ? 0 : sum - N + 1, last = sum < N ? sum : N - 1; i <= last; i += 1) {
+					const c = (sum - i) * N + i;
+					if (heldOut[c]) { slot[base + c] = count; list[count] = base + c; count += 1; }
+				}
+			}
+		}
+		for (let m = 0; m < own; m += 1) {
 			const c = list[m], i = c % N, j = (c - i) / N;
 			const w = i > 0 && held[c - 1], e = i < N - 1 && held[c + 1], s = j > 0 && held[c - N], n = j < N - 1 && held[c + N];
 			west[m] = w ? slot[c - 1] : count; kw[m] = w ? uk[j * (N + 1) + i] : 0;
@@ -2750,10 +3200,23 @@ function build(memory = null) {
 			north[m] = n ? slot[c + N] : count; kn[m] = n ? vk[(j + 1) * N + i] : 0;
 			dg[m] = diagonal[c]; b[m] = rhs[c]; x[m] = p[c];
 		}
+		if (both) {
+			const { held: heldOut, p: pOut, rhs: rhsOut, diagonal: diagonalOut } = outer.cells, ukOut = outer.U.k, vkOut = outer.V.k;
+			for (let m = own; m < count; m += 1) {
+				const c = list[m] - base, i = c % N, j = (c - i) / N;
+				const w = i > 0 && heldOut[c - 1], e = i < N - 1 && heldOut[c + 1], s = j > 0 && heldOut[c - N], n = j < N - 1 && heldOut[c + N];
+				west[m] = w ? slot[base + c - 1] : count; kw[m] = w ? ukOut[j * (N + 1) + i] : 0;
+				east[m] = e ? slot[base + c + 1] : count; ke[m] = e ? ukOut[j * (N + 1) + i + 1] : 0;
+				south[m] = s ? slot[base + c - N] : count; ks[m] = s ? vkOut[j * N + i] : 0;
+				north[m] = n ? slot[base + c + N] : count; kn[m] = n ? vkOut[(j + 1) * N + i] : 0;
+				dg[m] = diagonalOut[c]; b[m] = rhsOut[c]; x[m] = pOut[c];
+			}
+		}
 		ke[count] = 0; kn[count] = 0; factor[count] = 0; x[count] = 0; z[count] = 0; d[count] = 0;
 		// A bag adds `dt h^2 D W D^T` to the system (see `bag`): the places in the list of the cells its pieces count for.
 		const bagged = bag.on && bag.pieces > 0;
 		if (bagged) { const { pieces, pieceCell, pieceSlot } = bag; for (let s = 0; s < pieces; s += 1) { const c = pieceCell[s]; pieceSlot[s] = held[c] ? slot[c] : count; } }
+		if (bagged && both) { const { pieces, pieceOut, pieceOutSlot } = bag, heldOut = outer.cells.held; for (let s = 0; s < pieces; s += 1) { const c = pieceOut[s]; pieceOutSlot[s] = c >= 0 && heldOut[c] ? slot[base + c] : count; } }
 		// A free wheel adds `pull s s^T` to the system (see `wheel`): the places in the list of the cells it sweeps.
 		const pull = wheel.pull, sweptSlot = wheel.slots, sweptBy = wheel.sweeps;
 		let swept = 0;
@@ -2840,7 +3303,8 @@ function build(memory = null) {
 				for (let m = 0; m < count; m += 1) d[m] = z[m] + beta * d[m];
 			}
 		}
-		for (let m = 0; m < count; m += 1) p[list[m]] = x[m];
+		for (let m = 0; m < own; m += 1) p[list[m]] = x[m];
+		if (both) { const pOut = outer.cells.p; for (let m = own; m < count; m += 1) pOut[list[m] - base] = x[m]; }
 		if (swept > 0) {
 			let turning = 0;
 			for (let e = 0; e < swept; e += 1) turning += sweptBy[e] * x[sweptSlot[e]];
@@ -3043,6 +3507,7 @@ function build(memory = null) {
 	function scatter() {
 		const n = job[J_N], several = job[J_SEVERAL] !== 0;
 		const { x, y, vx, vy, cux, cuy, cvx, cvy, density, viscosity, kind } = particles;
+		const fineFill = fine.fill, fineMass = fine.mass;
 		const uValue = U.value, uMass = U.mass, uVolume = U.volume, vValue = V.value, vMass = V.mass, vVolume = V.volume;
 		const cellFill = cells.fill, cellMass = cells.mass, cellCount = cells.count, cellViscosity = cells.viscosity, cellKinds = cells.kinds;
 		const share = 1 / PER_CELL, W = N + 1;
@@ -3102,6 +3567,7 @@ function build(memory = null) {
 	function scatterPart(which) {
 		const n = job[J_N], several = job[J_SEVERAL] !== 0;
 		const { x, y, vx, vy, cux, cuy, cvx, cvy, density, viscosity, kind } = particles;
+		const fineFill = fine.fill, fineMass = fine.mass;
 		const uValue = U.value, uMass = U.mass, uVolume = U.volume, vValue = V.value, vMass = V.mass, vVolume = V.volume;
 		const cellFill = cells.fill, cellMass = cells.mass, cellCount = cells.count, cellViscosity = cells.viscosity, cellKinds = cells.kinds;
 		const share = 1 / PER_CELL, W = N + 1;
@@ -3261,6 +3727,8 @@ function build(memory = null) {
 	const EPOCH = 0, CLAIM = 1, DONE = 2, WHAT = 3, SPIN = 4, ACTIVE = 5, ALIVE = 6;
 	const PARTS = 4, STRETCHES = 16;
 	function piece(what, index) {
+		// (Which liquid's arrays the job is for: the one in hand on the thread that simulates.)
+		use(job[J_LAYER]);
 		if (what === 1) scatterPart(index);
 		else {
 			const n = job[J_N], size = Math.ceil(n / STRETCHES), from = Math.min(n, index * size), to = Math.min(n, (index + 1) * size);
@@ -3313,7 +3781,205 @@ function build(memory = null) {
 		}
 	}
 
+	/**
+	 * With liquid around a bag (record 32) the pressure is solved for both liquids at once (`projectBoth`).
+	 * The three functions below are `project` cut into the parts that are done for one liquid at a time, the
+	 * one in hand: its pressure equation before anything pushes from outside; letting go of the cells that
+	 * pull; and what is left to do once the pressure is known.
+	 */
+	function pressureOf(dt) {
+		const { fill, fluid, held, loose, p, rhs, diagonal, port } = cells;
+		const sharp = options.surface === 'sharp';
+		const { uOpen, vOpen } = wall;
+		U.k.fill(0); V.k.fill(0);
+		for (let j = 0; j < N; j += 1) {
+			for (let i = 1; i < N; i += 1) {
+				const left = j * N + i - 1, right = left + 1, k = j * (N + 1) + i;
+				if (fluid[left] || fluid[right]) U.k[k] = uOpen[k] * (dt / ((U.volume[k] > 0 ? (U.mass[k] + U.imageMass[k]) / (U.volume[k] + U.imageVolume[k]) : near(left, right)) * H * H * across(sharp, left, right)));
+			}
+		}
+		for (let j = 1; j < N; j += 1) {
+			for (let i = 0; i < N; i += 1) {
+				const below = (j - 1) * N + i, above = below + N, k = j * N + i;
+				if (fluid[below] || fluid[above]) V.k[k] = vOpen[k] * (dt / ((V.volume[k] > 0 ? (V.mass[k] + V.imageMass[k]) / (V.volume[k] + V.imageVolume[k]) : near(below, above)) * H * H * across(sharp, below, above)));
+			}
+		}
+		for (let j = 0; j < N; j += 1) {
+			for (let i = 0; i < N; i += 1) {
+				const c = j * N + i;
+				held[c] = fluid[c] && !(loose[c] && !options.tension && (port[c] & 6) === 0) ? 1 : 0;
+				if (!fluid[c]) { rhs[c] = 0; p[c] = 0; loose[c] = 0; continue; }
+				if (!held[c]) p[c] = 0;
+				diagonal[c] = U.k[j * (N + 1) + i] + U.k[j * (N + 1) + i + 1] + V.k[j * N + i] + V.k[(j + 1) * N + i];
+				const surface = (i > 0 && uOpen[j * (N + 1) + i] > 0 && !fluid[c - 1]) || (i < N - 1 && uOpen[j * (N + 1) + i + 1] > 0 && !fluid[c + 1]) || (j > 0 && vOpen[j * N + i] > 0 && !fluid[c - N]) || (j < N - 1 && vOpen[(j + 1) * N + i] > 0 && !fluid[c + N]);
+				const divergence = (uOpen[j * (N + 1) + i + 1] * U.value[j * (N + 1) + i + 1] - uOpen[j * (N + 1) + i] * U.value[j * (N + 1) + i] + vOpen[(j + 1) * N + i] * V.value[(j + 1) * N + i] - vOpen[j * N + i] * V.value[j * N + i]) / H;
+				const drift = (port[c] & 5) === 1 ? 0 : Math.max(surface ? 0 : -0.5, Math.min(0.5, fill[c] - 1));
+				rhs[c] = -divergence + (options.volumeSeconds > 0 ? (drift / options.volumeSeconds) * wall.room[c] : 0);
+			}
+		}
+	}
+
+	/** Lets go of the cells of the liquid in hand that pull (see `project`), and returns how many they were. */
+	function letGo() {
+		const { held, p, port } = cells;
+		let changed = 0;
+		for (let c = 0; c < N * N; c += 1) if (held[c] && p[c] < -1 && (port[c] & 6) === 0) { held[c] = 0; p[c] = 0; changed += 1; }
+		return changed;
+	}
+
+	/** Once the pressure is known: no pull is left in the liquid in hand, and its faces take the pressure's push. */
+	function pressureDone() {
+		const { fluid, held, loose, p, port } = cells, { uPerOpen, vPerOpen } = wall;
+		if (options.releaseRounds < 3 && !options.tension) {
+			for (let c = 0; c < N * N; c += 1) if (held[c] && p[c] < -1 && (port[c] & 6) === 0) held[c] = 0;
+		}
+		for (let c = 0; c < N * N; c += 1) {
+			if (!fluid[c]) continue;
+			if (!options.tension && p[c] < 0 && (port[c] & 6) === 0) p[c] = 0;
+			loose[c] = held[c] ? 0 : 1;
+			stats.released += loose[c];
+		}
+		for (let j = 0; j < N; j += 1) {
+			for (let i = 1; i < N; i += 1) {
+				const left = j * N + i - 1, k = j * (N + 1) + i;
+				if (U.k[k] > 0) U.value[k] -= U.k[k] * uPerOpen[k] * H * ((fluid[left + 1] ? p[left + 1] : 0) - (fluid[left] ? p[left] : 0));
+			}
+		}
+		for (let j = 1; j < N; j += 1) {
+			for (let i = 0; i < N; i += 1) {
+				const below = (j - 1) * N + i, k = j * N + i;
+				if (V.k[k] > 0) V.value[k] -= V.k[k] * vPerOpen[k] * H * ((fluid[below + N] ? p[below + N] : 0) - (fluid[below] ? p[below] : 0));
+			}
+		}
+	}
+
+	/**
+	 * `project` for a bag with liquid around it: the pressure of the bag's liquid, the pressure of the liquid
+	 * around and the membrane's movement in one solve. A piece of the membrane is pushed by the pressure
+	 * within less the pressure without, and what it sweeps out of a cell of the one liquid it sweeps into
+	 * a cell of the other (see `bagAhead`, `bagTimes`, `bagAfter`). Solved one after the other, with the
+	 * pressure of the last step on the far side, a bag as heavy as the liquid it pushes aside cannot be
+	 * kept steady at any length of step.
+	 */
+	function projectBoth(dt) {
+		for (let which = 1; which >= 0; which -= 1) { use(which); pressureOf(dt); }
+		bag.flow = 0;
+		if (ports.count > 0) askPorts(dt);
+		wetNodes();
+		bagAhead(dt, false);
+		const before = stats.iterations;
+		if (!options.tension) { use(1); takeBack(); use(0); takeBack(); }
+		const rough = options.tension || options.releaseRounds === 0 || !(options.probeTolerance > options.tolerance) ? options.tolerance : options.probeTolerance;
+		let residual = solve(rough);
+		for (let round = 0; round < options.releaseRounds && !options.tension; round += 1) {
+			let changed = 0;
+			for (let which = 1; which >= 0; which -= 1) { use(which); changed += letGo(); changed += takeBack(); }
+			if (changed === 0) break;
+			residual = solve(rough);
+		}
+		if (residual > options.tolerance) residual = solve(options.tolerance);
+		bagAfter();
+		for (let round = 0; round < 3 && bagArrivals(dt) + bagSlips() > 0; round += 1) { bagAhead(dt, true); residual = solve(options.tolerance); bagAfter(); }
+		for (let which = 1; which >= 0; which -= 1) { use(which); pressureDone(); }
+		stats.maxIterations = Math.max(stats.maxIterations, stats.iterations - before);
+		stats.worstResidual = Math.max(stats.worstResidual, residual);
+		if (residual > options.tolerance) stats.unconverged += 1;
+	}
+
+	/**
+	 * `step` for a bag with liquid around it (record 32): everything that `step` does for one liquid is done
+	 * for the liquid around the bag on its own grids (1) and for the bag's liquid on the box's own (0), the
+	 * membrane is laid over both, and the pressure is solved for both at once. It ends with the box's own
+	 * arrays in hand.
+	 */
+	function stepBoth(dt, gx, gy) {
+		let mark = performance.now(), now = mark;
+		const several = kinds.length > 1 && options.driftSeconds > 0, sharp = options.surface === 'sharp';
+		const helped = memory !== null && Atomics.load(ctl, ACTIVE) > 0;
+		for (let which = 1; which >= 0; which -= 1) {
+			use(which);
+			for (const grid of [U, V]) { grid.value.fill(0); grid.mass.fill(0); grid.volume.fill(0); grid.rate.fill(0); }
+			cells.fill.fill(0); cells.mass.fill(0); cells.viscosity.fill(0); cells.count.fill(0); cells.fluid.fill(0);
+			if (several) { fine.fill.fill(0); fine.mass.fill(0); cells.kinds.fill(0); }
+			job[J_N] = particles.n; job[J_LAYER] = which; job[J_SEVERAL] = several ? 1 : 0; job[J_DT] = dt; job[J_GX] = gx; job[J_GY] = gy;
+			job[J_DRIFT] = options.driftSeconds; job[J_REACH] = options.driftReach; job[J_AFFINE] = options.affine; job[J_ROUND] = 0;
+			if (helped) together(1, PARTS);
+			else if (options.pieces) for (let part = 0; part < PARTS; part += 1) piece(1, part);
+			else scatter();
+		}
+		shapeBag(); fillInBag();
+		if (ports.count > 0) portsInBag();
+		shapeAround(); fillAround();
+		if (ports.count > 0) layPorts();
+		now = performance.now(); spent.transfer += now - mark; mark = now;
+		for (let which = 1; which >= 0; which -= 1) {
+			use(which);
+			if (several) {
+				const cellKinds = cells.kinds, mixed = cells.mixed, across = cells.kindsAcross;
+				for (let j = 0; j < N; j += 1) {
+					for (let i = 0; i < N; i += 1) {
+						const c = j * N + i;
+						across[c] = cellKinds[c] | (i > 0 ? cellKinds[c - 1] : 0) | (i > 1 ? cellKinds[c - 2] : 0) | (i < N - 1 ? cellKinds[c + 1] : 0) | (i < N - 2 ? cellKinds[c + 2] : 0);
+					}
+				}
+				for (let j = 0; j < N; j += 1) {
+					for (let i = 0; i < N; i += 1) {
+						const c = j * N + i;
+						const near = across[c] | (j > 0 ? across[c - N] : 0) | (j > 1 ? across[c - 2 * N] : 0) | (j < N - 1 ? across[c + N] : 0) | (j < N - 2 ? across[c + 2 * N] : 0);
+						mixed[c] = (near & (near - 1)) !== 0 ? 1 : 0;
+					}
+				}
+			}
+			for (let c = 0; c < N * N; c += 1) {
+				cells.density[c] = cells.fill[c] > 0 ? cells.mass[c] / cells.fill[c] : LIQUIDS.water.density;
+				const f = Math.min(1, cells.fill[c]);
+				cells.distance[c] = f <= 0.5 ? 1 - Math.sqrt(2 * f) : Math.sqrt(2 * (1 - f)) - 1;
+				cells.fluid[c] = (sharp ? cells.distance[c] < 0 : cells.count[c] > 0) && wall.inside[c] !== 0 ? 1 : 0;
+			}
+			if (which === 0) bagCells();
+			else floodAround();
+			const uValue = U.value, uMass = U.mass, uVolume = U.volume, vValue = V.value, vMass = V.mass, vVolume = V.volume;
+			for (let k = 0; k < uValue.length; k += 1) uValue[k] = uVolume[k] > 0 ? uValue[k] / uMass[k] + dt * gx : 0;
+			for (let k = 0; k < vValue.length; k += 1) vValue[k] = vVolume[k] > 0 ? vValue[k] / vMass[k] + dt * gy : 0;
+			// (As with a bag in the air, the faces of the box's walls are set after the viscosity.)
+			stats.viscousStages += applyViscosity(dt);
+			walls();
+		}
+		now = performance.now(); spent.viscosity += now - mark; mark = now;
+		projectBoth(dt);
+		for (let which = 1; which >= 0; which -= 1) {
+			use(which);
+			extend(U);
+			nearBag(U);
+			extend(V);
+			nearBag(V);
+			walls();
+			slideAlongBag();
+		}
+		now = performance.now(); spent.pressure += now - mark; mark = now;
+		for (let which = 1; which >= 0; which -= 1) {
+			use(which);
+			job[J_N] = particles.n; job[J_LAYER] = which;
+			if (helped) together(2, STRETCHES);
+			else if (options.pieces) for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(2, stretch);
+			else gather(0, particles.n);
+		}
+		moveBag(dt); keepIn(false);
+		use(1); keepAround(false); use(0);
+		job[J_N] = particles.n; job[J_LAYER] = 0;
+		if (ports.count > 0) {
+			// (Each port takes from, and gives to, the liquid it lies in: record 34.)
+			for (let m = 0; m < ports.count; m += 1) if (ports.inlet[m] && pipes.flow[ports.pipe[m]] > 0) { use(ports.bag[m] ? 0 : 1); takeIn(m, dt); }
+			for (let m = 0; m < ports.count; m += 1) if (!ports.inlet[m] && pipes.flow[ports.pipe[m]] > 0) { use(ports.bag[m] ? 0 : 1); letOut(m, gx, gy); }
+			use(0);
+		}
+		moves += 1;
+		now = performance.now(); spent.advect += now - mark; mark = now;
+		stats.steps += 1;
+	}
+
 	function step(dt, gx, gy) {
+		if (bag.immersed) { stepBoth(dt, gx, gy); return; }
 		const { n } = particles;
 		let mark = performance.now(), now = mark;
 		for (const grid of [U, V]) { grid.value.fill(0); grid.mass.fill(0); grid.volume.fill(0); grid.rate.fill(0); }
@@ -3456,7 +4122,7 @@ function build(memory = null) {
 			pushX[p] += ax; pushY[p] += ay;
 		}
 		// The rest is each particle's own business (it reads its neighbours and writes itself), so helpers share it.
-		job[J_N] = n; job[J_REST] = options.separation; job[J_STRENGTH] = options.separationStrength; job[J_ROUND] = wall.round ? 1 : 0;
+		job[J_N] = n; job[J_REST] = options.separation; job[J_STRENGTH] = options.separationStrength; job[J_ROUND] = wall.round ? 1 : 0; job[J_LAYER] = inHand;
 		const helped = memory !== null && Atomics.load(ctl, ACTIVE) > 0;
 		if (helped) { together(3, STRETCHES); together(4, STRETCHES); }
 		else if (options.pieces) { for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(3, stretch); for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(4, stretch); }
@@ -3623,6 +4289,7 @@ function build(memory = null) {
 			let fastest = 0;
 			let checksum = 0;
 			for (let p = 0; p < particles.n; p += 1) { const v2 = vx[p] * vx[p] + vy[p] * vy[p]; checksum += v2; if (v2 > fastest) fastest = v2; }
+			if (bag.immersed) { const ox = outer.particles.vx, oy = outer.particles.vy; for (let p = 0, others = outer.particles.n; p < others; p += 1) { const v2 = ox[p] * ox[p] + oy[p] * oy[p]; checksum += v2; if (v2 > fastest) fastest = v2; } }
 			if (!Number.isFinite(checksum)) throw new Error(`failed at t=${time.toFixed(4)}: a velocity is not finite`);
 			// The tips of the wheel's paddles count as the particles do: neither moves further in a step than the pressure's reach.
 			let quickest = Math.sqrt(fastest);
@@ -3642,11 +4309,13 @@ function build(memory = null) {
 		}
 		updates += 1;
 		if (options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, particles.n)); wheel.wasY.set(particles.y.subarray(0, particles.n)); } separate(); if (wheel.on) keepOut(0, wheel.cos, wheel.sin, 1); if (bag.on) keepIn(true); spent.separate += performance.now() - before; }
+		if (bag.immersed && options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); use(1); separate(); keepAround(true); use(0); job[J_LAYER] = 0; spent.separate += performance.now() - before; }
+		moves += 1;
 		return steps;
 	}
 
 	/** Every array of the box, to wipe when a simulation starts. */
-	const arrays = [U, V, cells, system, corners, fine, pairs, particles].flatMap((group) => Object.values(group).filter((value) => ArrayBuffer.isView(value)));
+	const arrays = [U, V, cells, system, corners, fine, pairs, particles, outer.U, outer.V, outer.cells, outer.fine, outer.particles, outer].flatMap((group) => Object.values(group).filter((value) => ArrayBuffer.isView(value)));
 	arrays.push(known, layer, out);
 	let generation = 0;
 
@@ -3662,6 +4331,7 @@ function build(memory = null) {
 		for (const key of Object.keys(fresh)) options[key] = fresh[key];
 		kinds.length = 0;
 		for (const name of options.liquids) kinds.push({ name, density: LIQUIDS[name].density, viscosity: (options.viscosity[name] ?? LIQUIDS[name].viscosity) * options.viscosityScale });
+		use(0); outer.particles.n = 0; moves += 1;
 		// Nothing of the simulation before is left: a start gives the same particles, bit for bit, as the first.
 		for (const array of arrays) array.fill(0);
 		for (const key of Object.keys(stats)) stats[key] = 0;
@@ -3676,12 +4346,28 @@ function build(memory = null) {
 		// The particles as arrays of their number: made anew, when they are next read, after a pipe has changed that number.
 		const names = Object.keys(particles).filter((name) => ArrayBuffer.isView(particles[name]));
 		let views = null, viewed = -1;
+		// With liquid around a bag (record 32) the handle shows the two liquids as one: the bag's particles first, then
+		// those of the liquid around it. Each array is copied when it is next read after a particle has moved.
+		const joined = {}, joinedAt = {}, shown = {};
 		const view = (name) => {
+			const others = outer.particles.n;
+			if (others > 0) {
+				const mine = particles.n;
+				if (joinedAt[name] !== moves) {
+					joined[name] ??= new particles[name].constructor(CAPACITY);
+					joined[name].set(particles[name].subarray(0, mine)); joined[name].set(outer.particles[name].subarray(0, others), mine);
+					joinedAt[name] = moves;
+				}
+				if (shown[name]?.length !== mine + others) shown[name] = joined[name].subarray(0, mine + others);
+				return shown[name];
+			}
 			if (viewed !== particles.n) { viewed = particles.n; views = Object.fromEntries(names.map((key) => [key, particles[key].subarray(0, viewed)])); }
 			return views[name];
 		};
 		const state = {
-			get n() { return particles.n; },
+			get n() { return particles.n + outer.particles.n; },
+			/** How many of them, the last ones, are the liquid around a bag. */
+			get around() { return outer.particles.n; },
 			/** Goes up whenever a pipe has taken particles out or put some in: the arrays then hold other particles than before. */
 			get exchanges() { return exchanges; }
 		};
@@ -3692,7 +4378,7 @@ function build(memory = null) {
 			/** The particles as arrays of their number (`n`): positions, velocities, velocity gradients, liquid, density, viscosity. */
 			state,
 			/** The grids as the last step left them, for checks: faces, cells and the wall's shares. */
-			inner: { U, V, cells, wall, wheel, bag },
+			inner: { U, V, cells, wall, wheel, bag, outer },
 			/**
 			 * Helper threads (see `shareMemory`). `helpers` is how many have joined; `use(count, watch)` lets
 			 * that many work from the next step on, and tells all of them to keep watch between jobs
@@ -3725,6 +4411,7 @@ function build(memory = null) {
 				if (index < 0) return;
 				kinds[index].viscosity = value * options.viscosityScale;
 				for (let p = 0; p < particles.n; p += 1) if (particles.kind[p] === index) particles.viscosity[p] = kinds[index].viscosity;
+				for (let p = 0; p < outer.particles.n; p += 1) if (outer.particles.kind[p] === index) outer.particles.viscosity[p] = kinds[index].viscosity;
 			},
 			/**
 			 * Pipes that carry liquid from one place in the box to another (see `ports` in `build`).
@@ -3740,6 +4427,9 @@ function build(memory = null) {
 			 * order they leave; this replaces what it held) and `push` (the pressure in Pa up to which its pump
 			 * fills a bag; any, unless said). A pipe with one port in the bag and no other is a tank: as an outlet
 			 * the port fills the bag from it, as an inlet it empties the bag into it.
+			 *   With liquid around the bag (record 34) the ports that do not say `bag` lie in that liquid, so a pipe
+			 * may pump the liquid around into the bag, the bag's liquid out to the box, or the liquid around from
+			 * one place to another. Beside a bag in the air there is nothing to pump: there every port is the bag's.
 			 */
 			pipes: {
 				set(list) { live(); setPipes(list); },
@@ -3750,6 +4440,8 @@ function build(memory = null) {
 						pipes: Array.from({ length: pipes.count }, (_, pipe) => ({ flow: pipes.flow[pipe], capacity: pipes.capacity[pipe], push: pipes.push[pipe], held: pipes.length[pipe] })),
 						ports: Array.from({ length: ports.count }, (_, m) => ({
 							inlet: ports.inlet[m] === 1, pipe: ports.pipe[m], bag: ports.bag[m] === 1, x: ports.x[m], y: ports.y[m], radius: ports.radius[m], spread: ports.spread[m], open: ports.open[m],
+							// Whether the port has no cell to work on: a bag lies over it (record 34), or it lies outside the wall.
+							resting: ports.cellCount[m] === 0,
 							// Area per second the port moved in the last step as the pressure saw it, and the particles that have passed it, per liquid.
 							asked: Math.abs(ports.asked[m]), passed: Array.from(ports.passed.subarray(m * MOST_KINDS, m * MOST_KINDS + kinds.length))
 						}))
@@ -3802,6 +4494,17 @@ function build(memory = null) {
 			 * A bag does not go together with the round wall or a wheel yet. Pipes are set after the bag and taken
 			 * out before it, and end in the bag (see `pipes`): `read()` also gives the middle of the membrane, where
 			 * their ports sit, and how freely liquid may be let in (`up`) and drawn out (`down`).
+			 *   With `immersed: true` (record 32) the liquid of the box stays around the bag, but for what lies where
+			 * the bag is put, and `liquid` names what the bag holds (one of the liquids the prototype knows, or
+			 * several; unless said, the simulation's own). The two liquids then meet through the membrane.
+			 * `state` shows the bag's particles first and those around it after them (`state.around` of them),
+			 * and `read()` also gives `immersed`, `outside` (the particles around), `jump` (the pressure within
+			 * less the pressure without, along the membrane) and more counters for checks: how often a particle
+			 * around was found within the membrane and put back (`entered`), how many were held at the membrane
+			 * in the last step (`pushed`), how often one was taken out of a film between the bag and a wall
+			 * (`swept`), and how many cells of such films counted as liquid in the last step (`flooded`).
+			 * `diagnostics()` then measures the bag's own liquid alone. Pipes other than the bag's tank, the
+			 * wheel and the round wall do not go together with it.
 			 */
 			bag: {
 				set(spec) { live(); setBag(spec); },

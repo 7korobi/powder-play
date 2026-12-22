@@ -2,7 +2,7 @@
 // and the helper threads; for what record 23 put right in how an outlet lets the liquid out; for the
 // outlets of record 24 that scatter it as a shower head does; for the waterwheel of record 25; and for
 // its thin paddles, and the drops that lie on a paddle, of record 26; for the bearing's load of record 27; and
-// for the rubber bag of record 28 (stage 1: a closed bag in the air).
+// for the rubber bag of record 28 (stage 1: a closed bag in the air), and of records 32 and 33 (a bag in the liquid of the box).
 // Run it after changing the solver:
 //
 //   node scripts/implicit-pressure/check-solver.mjs
@@ -768,7 +768,202 @@ const deepest = (simulation) => {
 		check('a simulation started after one with a bag computes the same bits as a fresh one', at < 0, at < 0 ? '' : `differs at update ${at}`);
 	}
 }
-// 9. Helper threads: the same bits as one thread, whoever takes which piece.
+// 9. The bag in the liquid of the box (record 32): the box's liquid stays around the bag as a second liquid
+// with a grid of its own, and the two are tied through the membrane in the one pressure solve.
+{
+	const immersed = (liquid, spec = {}, options = {}) => { const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7, ...options }); simulation.bag.set({ x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, liquid, immersed: true, ...spec }); return simulation; };
+	/** How many particles lie on the wrong side of the membrane: the bag's own outside it, the others within (even-odd rule). */
+	const astray = (simulation) => {
+		const bag = simulation.bag.read(), { n, around, x, y } = simulation.state;
+		let count = 0;
+		for (let p = 0; p < n; p += 1) {
+			let inside = false;
+			for (let k = 0; k < bag.nodes; k += 1) { const m = (k + 1) % bag.nodes; if ((bag.y[k] > y[p]) !== (bag.y[m] > y[p]) && x[p] < bag.x[k] + ((y[p] - bag.y[k]) / (bag.y[m] - bag.y[k])) * (bag.x[m] - bag.x[k])) inside = !inside; }
+			if (inside !== p < n - around) count += 1;
+		}
+		return count;
+	};
+	const middle = (bag) => ({ x: bag.x.reduce((sum, value) => sum + value, 0) / bag.nodes, y: bag.y.reduce((sum, value) => sum + value, 0) / bag.nodes });
+	/** The area of the membrane's polygon that lies below a level. */
+	const below = (bag, level) => {
+		let area = 0;
+		for (let k = 0; k < bag.nodes; k += 1) {
+			const m = (k + 1) % bag.nodes;
+			let x0 = bag.x[k], y0 = bag.y[k], x1 = bag.x[m], y1 = bag.y[m];
+			if (y0 > level && y1 > level) { area += (x0 - x1) * level; continue; }
+			if (y0 > level) { const cut = x1 + ((level - y1) / (y0 - y1)) * (x0 - x1); area += (x0 - cut) * level; x0 = cut; y0 = level; }
+			else if (y1 > level) { const cut = x0 + ((level - y0) / (y1 - y0)) * (x1 - x0); area += (cut - x1) * level; x1 = cut; y1 = level; }
+			area += x0 * y1 - x1 * y0;
+		}
+		return 0.5 * Math.abs(area);
+	};
+	/** What the bag weighs in water, N per metre of depth: its liquid and its membrane, less the water both push aside. */
+	const weight = (bag, density) => (bag.liquid * (density - 998.2) + bag.mass * bag.rest * (1 - 998.2 / 1100)) * G;
+	{
+		const box = solver.createSimulation({ liquids: ['water'], fill: 0.7 }).state.n;
+		const simulation = immersed('syrup'), first = simulation.bag.read(), { n, around } = simulation.state;
+		for (let update = 0; update < 12; update += 1) simulation.update(down);
+		const bag = simulation.bag.read(), bears = bag.tension.mean / Math.sqrt(bag.area / Math.PI);
+		check('a bag put into the liquid takes the place of what lay there, and the rest stays around it', first.immersed === true && n - around > 400 && around > 3900 && n < box && simulation.kinds.map((kind) => kind.name).join() === 'water,syrup' && Math.abs(first.area / first.liquid - 1) < 1e-9 && simulation.state.n === n && simulation.state.around === around && astray(simulation) === 0,
+			`${box} particles in the box; then ${n - around} of syrup in the bag and ${around} of water around it`);
+		check('the membrane bears the pressure within less the pressure without: its pull over its radius', Math.abs(bag.jump / bears - 1) < 0.03, `${bag.jump.toFixed(0)} Pa against ${bears.toFixed(0)}`);
+	}
+	{
+		// Heavier than the water: it sinks and lies on the floor, which bears what the bag weighs in water.
+		const simulation = immersed('syrup');
+		let low = 0, high = 0, most = 0, borne = 0;
+		for (let update = 0; update < 960; update += 1) {
+			most = Math.max(most, simulation.update(down));
+			const bag = simulation.bag.read(), off = bag.area / bag.liquid - 1;
+			low = Math.min(low, off); high = Math.max(high, off);
+			if (update >= 600) borne += bag.borne / 360;
+		}
+		const bag = simulation.bag.read(), at = middle(bag), asked = weight(bag, 1400);
+		check('a bag of syrup sinks in water and lies on the floor, which bears what it weighs in water', at.y < 0.03 && Math.abs(at.x - 0.1) < 0.005 && bag.held >= 4 && Math.abs(borne / asked - 1) < 0.1 && low > -0.005 && high < 0.005 && most <= 2 && astray(simulation) === 0 && simulation.stats.unconverged === 0,
+			`middle at ${(at.x * 1000).toFixed(1)}, ${(at.y * 1000).toFixed(1)} mm; the floor bears ${borne.toFixed(2)} N/m, the bag weighs ${asked.toFixed(2)} N/m in water; area ${(100 * low).toFixed(2)} to ${(100 * high).toFixed(2)}% off`);
+	}
+	{
+		// Lighter: it floats as deep as its weight asks (Archimedes).
+		const simulation = immersed('oil', { y: 0.1175, friction: 0 });
+		let under = 0, wet = 0, most = 0;
+		for (let update = 0; update < 1680; update += 1) {
+			most = Math.max(most, simulation.update(down));
+			if (update < 1440 || update % 24 !== 0) continue;
+			const bag = simulation.bag.read();
+			// The water's level: its own area and what the bag takes below the level fill the box up to it.
+			let level = 0.14;
+			for (let turn = 0; turn < 30; turn += 1) level = (simulation.state.around * AREA + below(bag, level)) / 0.2;
+			under += below(bag, level) / 10; wet += bag.y.filter((value) => value < level).length / bag.nodes / 10;
+		}
+		const bag = simulation.bag.read(), skin = bag.mass * bag.rest, asked = (800 * bag.liquid + skin) / 998.2 - (wet * skin) / 1100;
+		check('a bag of oil floats in water as deep as its weight asks', Math.abs(under / asked - 1) < 0.03 && under < 0.9 * bag.area && most <= 2 && astray(simulation) === 0 && simulation.stats.unconverged === 0, `${(under * 1e6).toFixed(0)} mm^2 of its ${(bag.area * 1e6).toFixed(0)} under the water's level; its weight asks for ${(asked * 1e6).toFixed(0)}`);
+	}
+	{
+		// Of the same liquid as the water around: only the membrane weighs, less what it pushes aside.
+		const simulation = immersed('water', { y: 0.07 });
+		for (let update = 0; update < 180; update += 1) simulation.update(down);
+		const { n, around, vy } = simulation.state;
+		let fall = 0;
+		for (let p = 0; p < n - around; p += 1) fall -= vy[p] / (n - around);
+		check('a bag of water in water sinks by its membrane\'s weight alone', fall > 0.01 && fall < 0.06, `${(fall * 1000).toFixed(0)} mm/s after 1.5 s (a free fall would have 14 715)`);
+	}
+	{
+		// Shaken hard among three liquids: both liquids stay on their sides of the membrane.
+		const simulation = immersed('water', { y: 0.08 }, { liquids: ['oil', 'water', 'syrup'] }), count = simulation.state.n;
+		let low = 0, high = 0, most = 0;
+		for (let update = 0; update < 480; update += 1) { most = Math.max(most, simulation.update(shake(2, 0.8))); const bag = simulation.bag.read(), off = bag.area / bag.liquid - 1; low = Math.min(low, off); high = Math.max(high, off); }
+		check('shaken at 2 g among three liquids the bag keeps its liquid, and the liquids around keep out', low > -0.04 && high < 0.04 && most <= 12 && simulation.state.n === count && astray(simulation) === 0 && simulation.stats.unconverged === 0, `area ${(100 * low).toFixed(1)} to ${(100 * high).toFixed(1)}% off, ${most} steps at the most`);
+	}
+	{
+		// The bag's own tank, with liquid around the bag.
+		const simulation = immersed('oil', { radius: 0.025 }), { n, around } = simulation.state, port = { bag: true, radius: 0.008 };
+		let low = 0, high = 0;
+		const run = (updates) => { for (let update = 0; update < updates; update += 1) { simulation.update(down); const bag = simulation.bag.read(), off = bag.area / bag.liquid - 1; low = Math.min(low, off); high = Math.max(high, off); } };
+		simulation.pipes.set([{ flow: 0.002, capacity: 0, push: 3000, content: Array.from({ length: 300 }, () => 'oil'), outlets: [port] }]);
+		run(180);
+		const full = simulation.state.n - simulation.state.around, pull = simulation.bag.read().tension.mean;
+		simulation.pipes.set([{ flow: 0.002, capacity: 0, push: 3000, inlets: [port] }]);
+		run(180);
+		const less = simulation.state.n - simulation.state.around;
+		check('a tank fills and empties a bag that lies in liquid, and the liquid around is kept', full === n - around + 300 && pull > 15 && less < full - 200 && simulation.state.around === around && low > -0.01 && high < 0.01 && astray(simulation) === 0, `${n - around} particles in the bag, ${full} filled, ${less} emptied again; area ${(100 * low).toFixed(2)} to ${(100 * high).toFixed(2)}% off`);
+		const refused = (act) => { try { act(); return false; } catch { return true; } };
+		// (Until record 34 a pipe of the box's own was refused beside a bag in the liquid. Beside one in the air it still is: see section 8.)
+		check('pipes of the box\'s own are taken beside a bag in the liquid', !refused(() => immersed('water').pipes.set(pipe())));
+	}
+	{
+		// With nothing around it, a bag in the liquid is the bag in the air, bit for bit: the solve of two liquids with one of them empty.
+		const other = await load('./mac-apic.mjs', 'nothing-around');
+		const spec = { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5 }, air = solver.createSimulation({ liquids: ['water'], fill: 0 }), empty = other.createSimulation({ liquids: ['water'], fill: 0 });
+		air.bag.set(spec); empty.bag.set({ ...spec, immersed: true });
+		const at = firstDifference(air, empty, shake(2, 0.8), 240), a = air.bag.read(), b = empty.bag.read();
+		check('with no liquid around, the bag in the liquid computes the same bits as the bag in the air', at < 0 && empty.state.around === 0 && b.immersed === true && a.x.every((value, node) => value === b.x[node] && a.y[node] === b.y[node] && a.wx[node] === b.wx[node] && a.wy[node] === b.wy[node]), at < 0 ? '' : `differs at update ${at}`);
+	}
+	{
+		// The membrane taken away: one liquid again, and a simulation after it is as if there had never been two.
+		const simulation = immersed('oil'), count = simulation.state.n;
+		for (let update = 0; update < 60; update += 1) simulation.update(down);
+		simulation.bag.set(null);
+		const joined = simulation.state.n === count && simulation.state.around === 0 && simulation.bag.read() === null;
+		let most = 0;
+		for (let update = 0; update < 120; update += 1) most = Math.max(most, simulation.update(down));
+		check('the membrane taken away, the two liquids are the box\'s one liquid again', joined && simulation.state.n === count && most <= 2 && simulation.stats.unconverged === 0, `${count} particles`);
+		const fresh = await load('./mac-apic.mjs', 'after-two');
+		const at = firstDifference(solver.createSimulation({ arrangement: 'columns' }), fresh.createSimulation({ arrangement: 'columns' }), shake(2, 0.8), 60);
+		check('a simulation started after one with a bag in the liquid computes the same bits as a fresh one', at < 0, at < 0 ? '' : `differs at update ${at}`);
+	}
+	{
+		// Record 33: a box that is nearly full of liquid. A closed box that is full takes no more, so a tank fills a bag
+		// there only until the two liquids together take nine tenths of the box.
+		const simulation = immersed('water', { y: 0.085, radius: 0.045 }, { liquids: ['oil', 'water', 'syrup'], fill: 0.85 }), first = simulation.state.n - simulation.state.around, port = { bag: true, radius: 0.008 };
+		simulation.pipes.set([{ flow: 0.002, capacity: 0, push: 3000, content: Array.from({ length: 2 * first }, () => 'water'), outlets: [port] }]);
+		let low = 0, high = 0, most = 0;
+		const run = (updates) => { for (let update = 0; update < updates; update += 1) { most = Math.max(most, simulation.update(down)); const bag = simulation.bag.read(), off = bag.area / bag.liquid - 1; low = Math.min(low, off); high = Math.max(high, off); } };
+		run(840);
+		const filled = simulation.state.n - simulation.state.around;
+		run(120);
+		const bag = simulation.bag.read(), all = simulation.state.n, share = (all * AREA) / 0.04;
+		check('in a box that is nearly full, a tank fills the bag until the box has a tenth left, and stops', Math.abs(share - 0.9) < 0.005 && filled > 1.2 * first && all - simulation.state.around === filled && bag.spare < 0.02 && bag.up === Math.min(bag.up, bag.spare) && simulation.pipes.read().pipes[0].held > 0
+			&& simulation.state.x.length === all && low > -0.01 && high < 0.01 && most <= 2 && astray(simulation) === 0 && simulation.stats.unconverged === 0,
+			`${first} particles in the bag at first, ${filled} when the pump stops; the two liquids take ${(100 * share).toFixed(1)}% of the box`);
+		const air = solver.createSimulation({ liquids: ['water'], fill: 0 });
+		air.bag.set({ x: 0.1, y: 0.07, radius: 0.03 });
+		check('a bag in the air has all the room it asks for', air.bag.read().spare === 1 && air.bag.read().up === 1);
+	}
+	{
+		// Record 34: beside a bag in the liquid, pipes of the box's own. A port that does not say `bag` lies in the liquid around
+		// the bag, so a pump may fill the bag with that liquid, empty the bag into the box, or work beside the bag as in any box.
+		const inBag = { bag: true, radius: 0.008 }, low = { x: 0.03, y: 0.02, radius: 0.01 }, high = { x: 0.17, y: 0.17, radius: 0.01 };
+		const within = (simulation) => simulation.state.n - simulation.state.around;
+		const held = (simulation) => simulation.pipes.read().pipes.reduce((sum, pipe) => sum + pipe.held, 0);
+		const watch = (simulation, updates, pull = down) => {
+			let lowest = 0, highest = 0, most = 0;
+			for (let update = 0; update < updates; update += 1) { most = Math.max(most, simulation.update(pull)); const bag = simulation.bag.read(), off = bag.area / bag.liquid - 1; lowest = Math.min(lowest, off); highest = Math.max(highest, off); }
+			return { lowest, highest, most };
+		};
+		const layers = { liquids: ['oil', 'water', 'syrup'], arrangement: 'layered' };
+		{
+			const simulation = immersed('oil', {}, layers), first = within(simulation), all = simulation.state.n;
+			simulation.pipes.set([{ flow: 0.001, capacity: 0, push: 3000, inlets: [low], outlets: [inBag] }]);
+			const filling = watch(simulation, 360), filled = within(simulation), kinds = new Set(simulation.state.kind.subarray(0, filled));
+			check('beside a bag in the liquid, a pump fills the bag with the liquid around it and every particle is kept', filled > first + 440 && filled <= first + 480 && simulation.state.n + held(simulation) === all && kinds.size > 1
+				&& filling.lowest > -0.01 && filling.highest < 0.01 && filling.most <= 2 && astray(simulation) === 0 && simulation.stats.unconverged === 0,
+				`${first} particles in the bag, ${filled} after 3 s at 10 cm2/s; area ${(100 * filling.lowest).toFixed(2)} to ${(100 * filling.highest).toFixed(2)}% off`);
+			// The same pipe the other way round: out of the bag, into the box above the liquid.
+			simulation.pipes.set([{ flow: 0.002, capacity: 0, push: 3000, inlets: [inBag], outlets: [high] }]);
+			const emptying = watch(simulation, 600), left = within(simulation), bag = simulation.bag.read();
+			check('the other way round it empties the bag into the box, and stops before the membrane goes slack', left < 0.75 * first && left > 0.6 * first && bag.down < 0.02 && simulation.state.n + held(simulation) === all
+				&& emptying.lowest > -0.01 && emptying.highest < 0.01 && astray(simulation) === 0 && simulation.stats.unconverged === 0, `${left} particles left of ${first} at first`);
+		}
+		{
+			const simulation = immersed('oil', {}, layers), first = within(simulation), all = simulation.state.n;
+			simulation.pipes.set([{ flow: 0.001, capacity: 0, inlets: [low], outlets: [high] }]);
+			const pumping = watch(simulation, 240), told = simulation.pipes.read().ports, passed = (port) => port.passed.reduce((sum, count) => sum + count, 0);
+			check('a pump with both ports in the liquid around leaves the bag what it holds', within(simulation) === first && passed(told[0]) > 300 && passed(told[1]) > 300 && simulation.state.n + held(simulation) === all
+				&& pumping.lowest > -0.01 && pumping.highest < 0.01 && astray(simulation) === 0, `${passed(told[0])} particles drawn in and ${passed(told[1])} let out in 2 s at 10 cm2/s`);
+		}
+		{
+			// A port the bag lies over has nothing to work on: it rests. (A bag of the water it lies in: it stays where it is put.)
+			const simulation = immersed('water'), first = within(simulation);
+			simulation.pipes.set([{ flow: 0.001, capacity: 0, push: 3000, inlets: [{ x: 0.1, y: 0.06, radius: 0.01 }], outlets: [inBag] }]);
+			watch(simulation, 60);
+			const port = simulation.pipes.read().ports[0];
+			check('a port of the liquid around that the bag lies over rests', port.resting && port.asked === 0 && port.passed.every((count) => count === 0) && within(simulation) === first);
+		}
+		{
+			// A box at its limit (record 33): the tank cannot add to it. A pump that takes its liquid from around the bag adds nothing, and goes on.
+			const simulation = immersed('water', { y: 0.085, radius: 0.045 }, { liquids: ['oil', 'water', 'syrup'], fill: 0.85 }), first = within(simulation);
+			simulation.pipes.set([{ flow: 0.002, capacity: 0, push: 3000, content: Array.from({ length: 2 * first }, () => 'water'), outlets: [inBag] }]);
+			watch(simulation, 840);
+			const capped = within(simulation), bag = simulation.bag.read();
+			simulation.pipes.set([{ flow: 0.002, capacity: 0, push: 3000, outlets: [inBag] }, { flow: 0.001, capacity: 0, push: 3000, inlets: [{ x: 0.02, y: 0.16, radius: 0.01 }], outlets: [inBag] }]);
+			const more = watch(simulation, 240), grown = within(simulation), share = ((simulation.state.n + simulation.pipes.read().pipes[1].held) * AREA) / 0.04;
+			check('in a box at its limit the tank stays stopped, and a pump still fills the bag from the liquid around', bag.spare < 0.02 && bag.full > 0.98 && bag.up < 0.02 && grown > capped + 250 && Math.abs(share - 0.9) < 0.005
+				&& more.lowest > -0.01 && more.highest < 0.01 && astray(simulation) === 0 && simulation.stats.unconverged === 0,
+				`${capped} particles in the bag when the tank stops, ${grown} after 2 s of the pump; the two liquids take ${(100 * share).toFixed(1)}% of the box`);
+		}
+	}
+}
+// 10. Helper threads: the same bits as one thread, whoever takes which piece.
 if (typeof SharedArrayBuffer === 'function') {
 	const shared = await load('./mac-apic.mjs', 'shared');
 	const memory = new SharedArrayBuffer(shared.MEMORY_BYTES);
@@ -814,6 +1009,25 @@ if (typeof SharedArrayBuffer === 'function') {
 		const at = firstDifference(one, many, shake(0.5, 2), 180), a = one.bag.read(), b = many.bag.read();
 		many.threads.use(0, false);
 		check(`with ${wanted} helper(s), the same bits as one thread: bag filled from its tank, shake`, at < 0 && one.state.n > 800 && a.x.every((value, k) => value === b.x[k] && a.y[k] === b.y[k]), at < 0 ? `${one.state.n} particles` : `differs at update ${at}`);
+	}
+	{
+		// With liquid around the bag (record 32): both liquids' particles and the membrane's nodes.
+		const spec = { x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, liquid: 'syrup', immersed: true }, one = solver.createSimulation({ liquids: ['water'], fill: 0.7 }), many = shared.createSimulation({ liquids: ['water'], fill: 0.7 });
+		one.bag.set(spec); many.bag.set(spec);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(2, 0.8), 180), a = one.bag.read(), b = many.bag.read();
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: bag in the liquid, hard shake`, at < 0 && one.state.around === many.state.around && one.state.around > 3900 && a.x.every((value, k) => value === b.x[k] && a.y[k] === b.y[k] && a.wx[k] === b.wx[k] && a.wy[k] === b.wy[k]), at < 0 ? `${one.state.n} particles` : `differs at update ${at}`);
+	}
+	{
+		// With a pump that fills the bag from the liquid around it while the box is shaken (record 34): its ports work on both liquids.
+		const spec = { x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, liquid: 'oil', immersed: true }, pump = [{ flow: 0.002, capacity: 0, push: 3000, inlets: [{ x: 0.03, y: 0.02, radius: 0.01 }], outlets: [{ bag: true, radius: 0.008 }] }];
+		const one = solver.createSimulation({ liquids: ['water'], fill: 0.7 }), many = shared.createSimulation({ liquids: ['water'], fill: 0.7 });
+		one.bag.set(spec); many.bag.set(spec); one.pipes.set(pump); many.pipes.set(pump);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(0.5, 2), 180), a = one.bag.read(), b = many.bag.read(), filled = one.state.n - one.state.around;
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: bag filled by a pump from the liquid around it, shake`, at < 0 && one.state.around === many.state.around && filled > 600 && a.x.every((value, k) => value === b.x[k] && a.y[k] === b.y[k]), at < 0 ? `${filled} particles in the bag` : `differs at update ${at}`);
 	}
 	for (const worker of workers) await worker.terminate();
 } else console.log('skip helper threads: no SharedArrayBuffer here');
