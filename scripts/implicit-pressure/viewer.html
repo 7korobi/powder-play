@@ -11,6 +11,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>陰的圧力の試作を画面で見る（多液体）</title>
+<meta name="claude:search" content="200 mm の容器（四角か円）に入れた油・水・シロップを、圧力を陰的に解く試作の計算で動かして見るページ。容器を傾ける・揺する・転がす、ポンプの入口と出口を置いて液体を流す、水車（羽根は細い板か太い板）を置いて液体やモーターで回す、液体を詰めたゴム袋を箱に落として揺する（床や壁との摩擦のあり・なしを選べる）、箱の外のタンクとつないだポンプで袋を膨らませたり萎ませたりする、計算の重さを測る、といった操作ができる。暗い背景の盤面に黄・青・赤の液面が描かれ、横に操作の欄が並ぶ。流体シミュレーション、液体のサンドボックス、MAC 格子と APIC の実験ページ。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet">
@@ -211,7 +212,23 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 .ports .link { stroke: #f4f1e8; stroke-width: 1px; stroke-dasharray: 2 4; vector-effect: non-scaling-stroke; opacity: 0; }
 .ports.busy .link { opacity: 0.7; }
 .ports .tip { fill: #f4f1e8; stroke: #090c10; stroke-width: 3px; paint-order: stroke; font: 600 7px var(--font-figures); text-anchor: middle; opacity: 0; }
-.ports.busy .tip { opacity: 1; }
+.ports.busy .tip, .ports.moving .tip { opacity: 1; }
+.ports .wheel { pointer-events: all; cursor: grab; touch-action: none; outline: none; }
+.ports .wheel:active { cursor: grabbing; }
+.ports .wheel[hidden] { display: none; }
+.ports .wheel .paddle, .ports .wheel .hub { fill: #d9d3c5; stroke: #090c10; stroke-width: 1.5px; vector-effect: non-scaling-stroke; paint-order: stroke; stroke-linejoin: round; }
+.ports .wheel .mark { fill: #8a7b62; }
+.ports .wheel .axle { fill: #090c10; }
+.ports .wheel:focus-visible .hub { stroke: #ffd166; stroke-width: 3px; }
+.ports .pin[hidden], .ports .link[hidden], .ports .bag[hidden] { display: none; }
+.ports .membrane { fill: none; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.ports .membrane.dark { stroke: #090c10; stroke-width: 5px; }
+.ports .membrane.light { stroke: #f0d9bd; stroke-width: 2.5px; }
+.ports .hose { fill: none; vector-effect: non-scaling-stroke; stroke-linecap: round; }
+.ports .hose.dark { stroke: #090c10; stroke-width: 5px; }
+.ports .hose.light { stroke: #f0d9bd; stroke-width: 2.5px; }
+.ports .mouth { stroke: #090c10; stroke-width: 1.5px; vector-effect: non-scaling-stroke; fill: #f0d9bd; }
+.ports .tank[hidden] { display: none; }
 .strip { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 0.375rem; height: 0.625rem; margin-right: 0.5rem; border: 1px solid var(--line); border-radius: 2px; overflow: hidden; vertical-align: -0.0625rem; }
 .strip i { background: transparent; }
 
@@ -240,7 +257,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 	<header class="masthead">
 		<div>
 			<h1>陰的圧力の試作を画面で見る</h1>
-			<p>200 mm の閉じた容器（四角か円）に複数の液体（40×40 格子・粒子 <span id="particles">–</span> 個）。計算は CPU、表示は現行ラボと同じ液面表示です。</p>
+			<p>200 mm の閉じた容器（四角か円）に複数の液体（40×40 格子・粒子 <span id="particles">–</span>）。計算は CPU、表示は現行ラボと同じ液面表示です。</p>
 		</div>
 		<p class="badge" id="place">準備中</p>
 	</header>
@@ -255,7 +272,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 				</div>
 			</div>
 			<div class="under">
-				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります。入口と出口の丸は、つまんで動かせます。</p>
+				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります。入口と出口の丸と水車は、つまんで動かせます。</p>
 				<ul class="legend" id="legend" aria-label="液体"></ul>
 			</div>
 			<dl class="load">
@@ -369,6 +386,86 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 			</fieldset>
 
 			<fieldset class="group">
+				<legend>水車</legend>
+				<p>羽根に液体が当たると回ります。はじめは出口の下に置くので、ポンプを回すと、落ちてくる液体で回り続けます。つまんで動かせます。モーターで回すと、液体をかき回します。羽根は細い板と太い板から選べます。</p>
+				<div class="row">
+					<button type="button" id="wheel" aria-pressed="false">水車を置く</button>
+				</div>
+				<div class="field">
+					<span class="label" id="wheel-drive-label">回し方</span>
+					<div class="segments" id="wheel-drive" role="radiogroup" aria-labelledby="wheel-drive-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="wheel-load-label">軸の回りにくさ</span>
+					<div class="segments" id="wheel-load" role="radiogroup" aria-labelledby="wheel-load-label"></div>
+					<p>液体で回るときに効きます。重いほど、同じ流れでもゆっくり回ります。</p>
+				</div>
+				<div class="field">
+					<label class="label" for="wheel-speed">モーターの速さ <output id="wheel-speed-value" for="wheel-speed">–</output></label>
+					<input id="wheel-speed" type="range" min="-2" max="2" step="0.1" value="0.5">
+				</div>
+				<div class="field">
+					<span class="label" id="wheel-size-label">水車の半径 <span class="unit">mm</span></span>
+					<div class="segments" id="wheel-size" role="radiogroup" aria-labelledby="wheel-size-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="wheel-paddles-label">羽根の数</span>
+					<div class="segments" id="wheel-paddles" role="radiogroup" aria-labelledby="wheel-paddles-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="wheel-thickness-label">羽根の太さ</span>
+					<div class="segments" id="wheel-thickness" role="radiogroup" aria-labelledby="wheel-thickness-label"></div>
+					<p>細い羽根は、厚みのない板が液体を仕切るものとして計算します（記録26）。太い羽根は、厚みのある板として計算します（記録25）。</p>
+				</div>
+				<dl class="figures">
+					<dt>回る速さ</dt><dd id="wheel-now">–</dd>
+					<dt>回った数</dt><dd id="wheel-turned">–</dd>
+				</dl>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>ゴム袋</legend>
+				<p>液体を詰めた丸いゴムの袋を、箱の中に落とします。傾けたり揺すったりすると、袋ごと動きます。置いているあいだ、容器は四角になり、入口と出口のポンプと水車は休みます。はじめの液体の量は袋の大きさで決まり、タンクとつないだポンプで増やしたり減らしたりできます。床や壁との摩擦を「あり」にしておくと、置いた袋はその場にとどまります（記録28〜31）。</p>
+				<div class="row">
+					<button type="button" id="bag" aria-pressed="false">袋を置く</button>
+				</div>
+				<div class="field">
+					<span class="label" id="bag-size-label">袋の半径 <span class="unit">mm</span></span>
+					<div class="segments" id="bag-size" role="radiogroup" aria-labelledby="bag-size-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="bag-tension-label">ゴムの張り</span>
+					<div class="segments" id="bag-tension" role="radiogroup" aria-labelledby="bag-tension-label"></div>
+					<p>置くときに膜を引っぱっておく強さです。弱いと平たく、強いと丸くなります。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="bag-stiffness-label">ゴムの伸びにくさ</span>
+					<div class="segments" id="bag-stiffness" role="radiogroup" aria-labelledby="bag-stiffness-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="bag-friction-label">床や壁との摩擦</span>
+					<div class="segments" id="bag-friction" role="radiogroup" aria-labelledby="bag-friction-label"></div>
+					<p>「あり」では、床や壁に触れている膜がすべりにくくなります（摩擦係数 0.5）。置いた袋はその場にとどまり、傾けたり押したりすると、膜がキャタピラのように回って転がります。転がりは、押すのをやめるとすぐに止まります。「なし」では、氷の上のようにすべり続けます。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="tank-way-label">タンクとつないだポンプ</span>
+					<div class="segments" id="tank-way" role="radiogroup" aria-labelledby="tank-way-label"></div>
+					<p>袋のまん中に差したホースで、箱の外のタンクから液体を入れたり、タンクへ抜いたりします。タンクには、はじめに袋の 2 倍の液体が入っています。入れると膜が伸びて張力と圧力が上がり、ポンプの押す力（3 kPa）に届くと止まります。抜けるのは、膜がたるむ手前までです。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="tank-flow-label">ポンプの流量 <span class="unit">cm²/s</span></span>
+					<div class="segments" id="tank-flow" role="radiogroup" aria-labelledby="tank-flow-label"></div>
+				</div>
+				<dl class="figures">
+					<dt>膜の張力</dt><dd id="bag-now">–</dd>
+					<dt>中の圧力</dt><dd id="bag-pressure">–</dd>
+					<dt>袋の液体</dt><dd id="bag-holds">–</dd>
+					<dt>タンクの中身</dt><dd><span class="strip" id="tank-strip" aria-hidden="true"></span><span id="tank-now">–</span></dd>
+					<dt>ポンプ</dt><dd id="tank-pump">–</dd>
+				</dl>
+			</fieldset>
+
+			<fieldset class="group">
 				<legend>はじめの状態</legend>
 				<p>切り替えると最初からやり直します。<span id="arrangement-hint"></span></p>
 				<div class="field">
@@ -414,7 +511,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 				<div class="field">
 					<span class="label" id="step-cap-label">1 更新の刻み数</span>
 					<div class="segments" id="step-cap" data-columns="2" role="radiogroup" aria-labelledby="step-cap-label"></div>
-					<p>激しい動きのときの計算を抑えます。自動は、この端末で 1 更新が枠に収まらないときだけ 2 回まで絞ります。1 までは、強く揺すると液体がまばらになります。</p>
+					<p>激しい動きのときの計算を抑えます。自動は、この端末で 1 更新が枠に収まらないときだけ 2 回まで絞ります。1 までは、強く揺すると液体がまばらになります。ゴム袋を置いているあいだは絞りません（絞ると、強く揺すったときに袋の中身が外へ出たり、計算が止まったりします。記録29）。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="release-label">圧力の解き直し</span>
@@ -438,7 +535,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 
 			<fieldset class="group">
 				<legend>計測</legend>
-				<p>決まった 6 場面（3 液体・70%。四角の容器で 4 つ、円い容器の揺らし、ポンプ）を「試作の調整」のいまの設定で測ります。終わると元の場面を最初から始めます。</p>
+				<p>決まった 8 場面（3 液体。四角の容器で 70% を 4 つ、円い容器の揺らし、ポンプ、ポンプの流れで回る水車、ゴム袋の揺らし）を「試作の調整」のいまの設定で測ります。終わると元の場面を最初から始めます。</p>
 				<div class="field">
 					<span class="label">全力で</span>
 					<p>時計に合わせず全力で計算します。十数秒かかります。台帳の表と比べるときは「1 更新の刻み数」を「制限なし」にします。</p>
@@ -501,7 +598,7 @@ const UPDATE_MS = 1000 / 120;
  * Advances the solver in step with the clock and reports what that cost. It runs in a worker (its text
  * is appended to the solver's) and, where a worker cannot be made, on the page's own thread, so it uses
  * nothing from outside itself.
- * Messages in: tune, motion, pace, kick, scene, pipes, bench. Messages out: scene, frame, report, failed, bench.
+ * Messages in: tune, motion, pace, kick, scene, pipes, wheel, bench. Messages out: scene, frame, report, failed, bench.
  */
 function engine(createSimulation, send) {
 	const G = 9.81;
@@ -552,7 +649,11 @@ function engine(createSimulation, send) {
 		// Record 22: the round wall under the same shake as `shake`, and a pump that lifts liquid from the
 		// bottom of the box to an outlet in the air, where it falls back.
 		{ id: 'round', seconds: 3, scenario: 'shake', shape: 'circle' },
-		{ id: 'pump', seconds: 3, scenario: 'down', pipes: [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }] }
+		{ id: 'pump', seconds: 3, scenario: 'down', pipes: [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }] },
+		// Record 25: the same pump with a wheel under its outlet, where the page puts one: the falling liquid turns it.
+		{ id: 'wheel', seconds: 3, scenario: 'down', pipes: [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }], wheel: { x: 0.13, y: 0.128, radius: 0.03, thickness: 0.003, paddles: 6, drive: 'free', friction: 0.5 } },
+		// Record 29: the largest bag the page puts (45 mm, full of the three liquids), lying on the floor, under the same shake as `shake`.
+		{ id: 'bag', seconds: 3, scenario: 'shake', bag: { x: 0.1, y: 0.0456, radius: 0.045, tension: 10, stiffness: 40 } }
 	];
 	/** Seconds over which what passes a port is averaged before the page colours the port by it. */
 	const FLOW_SECONDS = 0.3;
@@ -595,6 +696,22 @@ function engine(createSimulation, send) {
 	let bench = null;
 	/** The pipes the page has set (the solver's `pipes.set`): every scene it starts gets them. */
 	let piping = [];
+	/** The wheel the page has set (the solver's `wheel.set`), or null for none: every scene it starts gets it. */
+	let wheeling = null;
+	/** Whether the scene that runs has a bag (the solver's `bag.set`). It then has neither the pipes nor the wheel: the solver does not take them together yet. */
+	let bagged = false;
+	/** Whether the simulation that runs right now holds a bag: the page's own scene, or the measurement's part. */
+	const holdsBag = () => (bench ? Boolean(bench.plan[bench.index]?.bag) : bagged);
+	// The tank of a bag (record 30): a pipe with one port, in the middle of the bag, and nothing at its other
+	// end but what it holds. As an outlet the port fills the bag from the tank, as an inlet it empties the bag
+	// into it. The pump fills against the pressure of TANK_PUSH at the most.
+	const TANK_RADIUS = 0.008, TANK_PUSH = 3000;
+	/** Which way the tank's pump runs ('in' to the bag, 'out' of it, 'stop') and how fast (m^2/s), as the page last said; and whether the scene that runs has a tank. */
+	let tanking = { way: 'stop', flow: 0.001 }, tanked = false;
+	const tankPipe = () => {
+		const port = { bag: true, radius: TANK_RADIUS };
+		return { flow: tanking.way === 'stop' ? 0 : tanking.flow, capacity: 0, push: TANK_PUSH, inlets: tanking.way === 'out' ? [port] : [], outlets: tanking.way === 'out' ? [] : [port] };
+	};
 	/** What passes each port per liquid, smoothed, with what the pipes hold: for the page to draw the ports by. */
 	let flowing = null;
 	/** The solver's count of exchanges when the particles' liquids were last sent. */
@@ -700,10 +817,20 @@ function engine(createSimulation, send) {
 		for (const { name } of of.kinds) of.setViscosity(name, name === 'water' ? tuning.waterViscosity : of.liquids[name].viscosity);
 	}
 
-	/** A simulation with the tuning in force. */
-	function build(scene, pipesOf = []) {
+	/** A simulation with the tuning in force. With a bag, the bag is all there is in it (see `bagged`). */
+	function build(scene, pipesOf = [], wheelOf = null, bagOf = null) {
 		const made = createSimulation({ ...scene, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
 		applyTuning(made);
+		if (bagOf) {
+			made.bag.set(bagOf);
+			// The tank, if the bag has one: so many times the bag's own liquid, the scene's liquids in turn.
+			if (bagOf.tank > 0) {
+				const names = made.kinds.map(({ name }) => name);
+				made.pipes.set([{ ...tankPipe(), content: Array.from({ length: Math.round(bagOf.tank * made.state.n) }, (_, index) => names[index % names.length]) }]);
+			}
+			return made;
+		}
+		if (wheelOf) made.wheel.set(wheelOf);
 		if (pipesOf.length > 0) made.pipes.set(pipesOf);
 		return made;
 	}
@@ -755,11 +882,32 @@ function engine(createSimulation, send) {
 		if (flowing && flowing.of === of) {
 			message.flow = { rates: flowing.rates, asked: flowing.asked, held: flowing.held, content: flowing.held.map((_, pipe) => of.pipes.content(pipe, 16)) };
 		}
+		// The wheel as it stands and turns, for the page to draw it by.
+		const turning = of.wheel.read();
+		if (turning) message.wheel = turning;
+		// The bag's membrane as it lies (its nodes in order), with its pull and the pressure inside, for the page to draw it by.
+		const held = of.bag.read();
+		if (held) {
+			message.bag = { x: Float32Array.from(held.x), y: Float32Array.from(held.y), tension: held.tension.mean, pressure: held.pressure ? [held.pressure.least, held.pressure.mean, held.pressure.most] : null, area: held.area, liquid: held.liquid, onWall: held.held };
+			// With a tank: where its hose ends in the bag, and how freely the bag takes liquid and gives it (1 freely, 0 not at all).
+			if (of === simulation && tanked) message.bag.tank = { x: held.middle.x, y: held.middle.y, up: Math.min(held.up, Math.max(0, (TANK_PUSH - held.laplace) / (0.25 * TANK_PUSH))), full: held.up, down: held.down, push: TANK_PUSH, way: tanking.way, flow: tanking.flow };
+		}
 		send(message);
 	}
 
 	function start(scene) {
-		simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: scene.fill, shape: scene.shape ?? 'box' }, piping);
+		// A bag brings its own liquid and takes the box to itself: the scene's own filling, the round wall, the pipes and the wheel wait.
+		const bagOf = scene.bag ?? null;
+		if (bagOf?.way) tanking = { way: bagOf.way, flow: bagOf.flow > 0 ? bagOf.flow : tanking.flow };
+		try {
+			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf ? 0 : scene.fill, shape: bagOf ? 'box' : scene.shape ?? 'box' }, piping, wheeling, bagOf);
+		} catch (error) {
+			// What the solver refuses is reported, not thrown: the page tells it and waits for another scene.
+			simulation = null; bagged = false; tanked = false; failed = true;
+			send({ type: 'failed', message: String(error?.message ?? error) });
+			return;
+		}
+		bagged = Boolean(bagOf); tanked = bagged && bagOf.tank > 0;
 		failed = false;
 		owed = 0; last = performance.now();
 		clock = 0; shakePhase = 0; shakeFresh = true; turn = 0; turnFresh = true;
@@ -824,7 +972,8 @@ function engine(createSimulation, send) {
 		const kind = polled ? 'awake' : 'asleep';
 		stepCount[kind] += 1;
 		stepMs[kind] = stepMs[kind] === null ? ms / steps : stepMs[kind] + Math.max(0.05, 1 / stepCount[kind]) * (ms / steps - stepMs[kind]);
-		return { ms, steps, bound: tuning.capAutomatic && of.options.stepsAtMost > 0 && steps >= of.options.stepsAtMost };
+		// (A simulation with a bag takes the steps it needs: the solver sets no cap on them, so none binds it. Record 29.)
+		return { ms, steps, bound: tuning.capAutomatic && !holdsBag() && of.options.stepsAtMost > 0 && steps >= of.options.stepsAtMost };
 	}
 
 	function benchNext() {
@@ -836,7 +985,7 @@ function engine(createSimulation, send) {
 			return;
 		}
 		const part = bench.plan[bench.index];
-		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, scenario: part.scenario, shape: part.shape ?? 'box' }, part.pipes ?? []);
+		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box' }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null);
 		bench.simulation = of;
 		bench.pullAt = part.shakeG
 			? (time) => { pull[0] = part.shakeG * G * Math.sin(2 * Math.PI * part.shakeHz * time); pull[1] = -G; return pull; }
@@ -961,7 +1110,9 @@ function engine(createSimulation, send) {
 			// Simulated and wall seconds since the last report, for the page to judge whether the clock is kept.
 			advanced: previous && running && !failed ? { simulated: simulation.time - previous.time, wall: (now - previous.wall) / 1000 } : null,
 			// The cap the automatic setting has chosen for this device (0: none), and what it measured.
-			cap: tuning.capAutomatic ? simulation.options.stepsAtMost : null,
+			cap: tuning.capAutomatic && !bagged ? simulation.options.stepsAtMost : null,
+			// With a bag the solver sets no cap on the steps, whatever the setting says (record 29).
+			uncapped: bagged && (tuning.capAutomatic || tuning.stepsAtMost > 0),
 			stepMs: stepNow(),
 			// How the engine waits between updates right now, and whether that was its own choice.
 			waiting: { polling: awake === 'auto' ? watch.polling : awake, automatic: awake === 'auto' },
@@ -1013,7 +1164,7 @@ function engine(createSimulation, send) {
 				owed -= UPDATE;
 				advanced = true;
 			}
-			if (advanced && !failed) { if (piping.length > 0) watchPorts(simulation); frame(); }
+			if (advanced && !failed) { if (piping.length > 0 || tanked) watchPorts(simulation); frame(); }
 		}
 		// While nothing moves one report is enough: the next comes when the pace or the scene changes.
 		if (simulation && !failed && (running || mark === null) && now - (mark?.wall ?? -Infinity) >= REPORT_MS) report(now);
@@ -1034,10 +1185,27 @@ function engine(createSimulation, send) {
 		else if (message.type === 'kick') kickPending = true;
 		else if (message.type === 'pipes') {
 			piping = message.pipes;
-			if (simulation && !bench && !failed) {
+			if (simulation && !bench && !failed && !bagged) {
 				try { simulation.pipes.set(piping); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
 				// Shown at once, also while the simulation is paused.
 				watchPorts(simulation);
+				frame();
+			}
+		}
+		else if (message.type === 'tank') {
+			tanking = { way: message.way === 'in' || message.way === 'out' ? message.way : 'stop', flow: message.flow > 0 ? message.flow : tanking.flow };
+			if (simulation && tanked && !bench && !failed) {
+				try { simulation.pipes.set([tankPipe()]); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// Shown at once, also while the simulation is paused.
+				watchPorts(simulation);
+				frame();
+			}
+		}
+		else if (message.type === 'wheel') {
+			wheeling = message.wheel ?? null;
+			if (simulation && !bench && !failed && !bagged) {
+				try { simulation.wheel.set(wheeling); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// Shown at once, also while the simulation is paused.
 				frame();
 			}
 		}
@@ -1386,9 +1554,43 @@ const SHOWERS = {
 	shower: { label: 'シャワー', spread: 0.47, open: 0.2, rays: 26 },
 	wide: { label: '広く散らす', spread: 1.2, open: 0.15, rays: 50 }
 };
+// The wheel of this page (record 25): its axle in millimetres with y up, as the ports are; the motor's
+// speed in turns a second, counter-clockwise positive, as the solver turns; and the load on its bearing.
+// The load is a braking torque per unit of speed (the solver's `load`), given here per square metre of
+// the wheel's radius so that wheels of every size are slowed alike: under the pump at the wheel's first
+// place, the three leave it about 0.7, 0.4 and 0.1 turns a second (record 27). Until then they were rates
+// at which a wheel slows down in the air (0.5, 5 and 20 a second), which the liquid's own drag hid: with
+// thin paddles the wheel turned at 0.73, 0.71 and 0.65. It starts
+// under the outlet's place and a little to the left, where the falling liquid meets its right side.
+// Its paddles are thin plates (3 mm, which the solver lays on its grid as sheets, record 26) or the thick
+// ones of record 25 (8 mm).
+const WHEEL_START = { box: { x: 130, y: 128 }, circle: { x: 115, y: 118 } };
+const THICKNESSES = { thin: { label: '細い（3 mm）', mm: 3 }, thick: { label: '太い（8 mm）', mm: 8 } };
+const LOADS = { light: { label: '軽い', load: 0 }, middle: { label: '中', load: 8 }, heavy: { label: '重い', load: 28 } };
+/** What the bearing does to a wheel in the air with no load on it: the rate at which it slows down, in 1/s. */
+const WHEEL_FRICTION = 0.5;
+const wheeling = { on: false, ...WHEEL_START.box, radius: 30, paddles: 6, thickness: 'thin', drive: 'free', turns: 0.5, load: 'light' };
+// The bag of this page (records 28 and 29): a round rubber bag full of the scene's liquids, heaviest lowest,
+// let go in the middle of the box with its lowest point BAG_DROP millimetres above the floor. `tension` is
+// the pull along the membrane as it is put in (N/m) and `stiffness` the pull per unit of stretch (N/m): a
+// bag on the floor lies flatter than round, so its membrane is longer there and pulls harder, the more so
+// the stiffer it is. While a bag is in the box there is neither the scene's own liquid nor the round wall,
+// the pipes or the wheel: the solver's first bag is a closed one, alone in the box, with air around it.
+// Since record 31 the membrane may rub on the floor and the walls (`friction`, the coefficient): the bag then
+// stays where it is put, and rolls instead of sliding when the box is tilted.
+const BAG_TENSIONS = { loose: { label: 'ゆるい', tension: 3 }, middle: { label: 'ふつう', tension: 10 }, tight: { label: '強い', tension: 30 } };
+const BAG_STIFFNESSES = { soft: { label: '伸びやすい', stiffness: 40 }, stiff: { label: '伸びにくい', stiffness: 1000 } };
+const BAG_FRICTIONS = { none: { label: 'なし', friction: 0 }, some: { label: 'あり', friction: 0.5 } };
+const BAG_DROP = 40;
+// The bag's tank (record 30): a pump moves liquid between the bag and a tank outside the box, through a hose
+// that ends in the middle of the bag. The tank holds TANK_HOLDS times the bag's own liquid to begin with.
+const TANK_WAYS = [{ value: 'in', label: '入れる' }, { value: 'stop', label: '止める' }, { value: 'out', label: '抜く' }];
+const TANK_FLOWS = [5, 10, 20];
+const TANK_HOLDS = 2;
+const bagging = { on: false, radius: 30, tension: 'middle', stiffness: 'soft', friction: 'some', way: 'stop', flow: 10 };
 const tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto' };
-const BENCH_LABELS = { rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）' };
-const BENCH_SHORT = { rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ' };
+const BENCH_LABELS = { rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）', wheel: '水車（ポンプ 30 cm²/s の流れで回る）', bag: 'ゴム袋（半径 45 mm）の揺らし 0.5 g・2 Hz' };
+const BENCH_SHORT = { rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ', wheel: '水車', bag: 'ゴム袋' };
 const WAIT_LABELS = { rest: '休む', poll: '休まない', auto: '自動' };
 const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
 /**
@@ -1396,7 +1598,7 @@ const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
  * of the page's version. (A version published again with nothing but a comment changed keeps its
  * number, so the artifact's own count of publications runs one ahead since the twelfth.)
  */
-const REVISION = '記録24・第13版';
+const REVISION = '記録31・第19版';
 const play = { paused: false, speed: 1, awake: 'auto' };
 const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null };
 const view = { mode: 'liquid', scale: 1 };
@@ -1407,6 +1609,9 @@ let helpersWanted = 0, helpersStarted = 0;
 let renderer = null;
 let shown = null; // the scene on screen: channels per particle, box, liquids
 let flowShown = null; // what the engine last told about the ports and the pipe
+let wheelShown = null; // the wheel as the engine last told it: where it stands, how it turns
+let bagShown = null; // the bag as the engine last told it: its membrane's nodes, its pull, the pressure inside
+let bagFirst = 0; // the particles the bag held when it was put in
 let waiting = null; // positions not yet uploaded
 let pull = [0, -1];
 let dirty = false;
@@ -1489,7 +1694,7 @@ function showReport(report) {
 		meter.lastElementChild.style.left = `${Math.min(99, (report.update.p95 / UPDATE_MS) * 100)}%`;
 		meter.toggleAttribute('data-late', report.update.p95 > UPDATE_MS);
 		element('steps').textContent = report.steps.mean.toFixed(2);
-		element('steps-note').textContent = `最大 ${report.steps.most}${report.cap ? `・自動で ${report.cap} 回まで` : ''}`;
+		element('steps-note').textContent = `最大 ${report.steps.most}${report.cap ? `・自動で ${report.cap} 回まで` : ''}${report.uncapped ? '・袋があるあいだは絞らない' : ''}`;
 	}
 	if (report.advanced) paceSamples = [...paceSamples.slice(-3), report.advanced];
 	showPace();
@@ -1503,14 +1708,30 @@ function showReport(report) {
 	element('rms').textContent = `${(report.speed * 1000).toFixed(0)} mm/s`;
 }
 
+/**
+ * The number of particles: those in the box and those a pipe holds between its inlet and its outlet. The
+ * box's own count went up and down by one while the pump ran, as particles left by the inlet and came back
+ * by the outlet at their own moments, which read as particles lost and found (record 27).
+ */
+let countShown = '';
+function showCount() {
+	if (!shown) return;
+	const each = shown.box.spacing * shown.box.spacing, inPipes = flowShown ? Math.round(flowShown.held.reduce((sum, area) => sum + area, 0) / each) : 0;
+	const told = `${(shown.channels.length + inPipes).toLocaleString('ja-JP')} 個${inPipes > 0 ? `、うち ${inPipes.toLocaleString('ja-JP')} 個は${bagging.on ? 'タンク' : '管'}の中` : ''}`;
+	if (told !== countShown) { countShown = told; element('particles').textContent = told; }
+}
+
 function handle(message) {
 	if (message.type === 'scene') {
 		const channelOf = message.liquids.map(({ name }) => LIQUIDS.findIndex(({ id }) => id === name));
 		shown = { channelOf, channels: Uint8Array.from(message.kind, (kind) => channelOf[kind]), box: message.box, liquids: message.liquids };
 		renderer?.setScene(shown.channels, shown.box);
-		element('particles').textContent = message.particles.toLocaleString('ja-JP');
 		element('frame').classList.toggle('round', shown.box.shape === 'circle');
 		flowShown = null;
+		wheelShown = null;
+		bagShown = null;
+		bagFirst = message.particles;
+		showCount();
 		legend();
 		if (renderer) notice(null);
 	} else if (message.type === 'frame') {
@@ -1518,11 +1739,13 @@ function handle(message) {
 			// A pipe has changed which particles are in the box: their liquids come with the positions.
 			shown.channels = Uint8Array.from(message.kind, (kind) => shown.channelOf[kind]);
 			renderer?.setScene(shown.channels, shown.box);
-			element('particles').textContent = shown.channels.length.toLocaleString('ja-JP');
 		}
 		waiting = message.positions;
 		pull = message.gravity;
 		flowShown = message.flow ?? null;
+		wheelShown = message.wheel ?? null;
+		bagShown = message.bag ?? null;
+		showCount();
 		dirty = true;
 	} else if (message.type === 'report') showReport(message);
 	else if (message.type === 'bench') showBench(message);
@@ -1589,6 +1812,8 @@ function draw(now) {
 	dirty = false;
 	showPull();
 	showPorts();
+	showWheel(now);
+	showBag(now);
 	if (!renderer || !shown) return;
 	if (waiting) renderer.setPositions(waiting);
 	renderer.draw(view.mode, pull);
@@ -1668,13 +1893,28 @@ const sendPace = () => {
 	showPace();
 };
 const sendTuning = () => { post({ type: 'tune', values: tuning }); legend(); };
-const restart = () => { if (benching) endBench(); paceSamples = []; post({ type: 'scene', ...scene }); };
+/** The scene to start: with the bag, if one is to lie in the box. */
+const restart = () => {
+	if (benching) endBench();
+	paceSamples = [];
+	const bag = bagging.on ? { x: 0.1, y: (bagging.radius + BAG_DROP) / 1000, radius: bagging.radius / 1000, tension: BAG_TENSIONS[bagging.tension].tension, stiffness: BAG_STIFFNESSES[bagging.stiffness].stiffness, friction: BAG_FRICTIONS[bagging.friction].friction, tank: TANK_HOLDS, way: bagging.way, flow: bagging.flow * 1e-4 } : null;
+	post({ type: 'scene', ...scene, bag });
+};
+/** Which way the tank's pump runs, and how fast. */
+const sendTank = () => post({ type: 'tank', way: bagging.way, flow: bagging.flow * 1e-4 });
 const sendPipes = () => {
 	post({ type: 'pipes', pipes: [{
 		flow: piping.on ? piping.flow * 1e-4 : 0, capacity: piping.capacity * 1e-4,
 		inlets: [{ x: piping.inlet.x / 1000, y: piping.inlet.y / 1000, radius: piping.inlet.radius / 1000 }],
 		outlets: [{ x: piping.outlet.x / 1000, y: piping.outlet.y / 1000, radius: piping.outlet.radius / 1000, spread: SHOWERS[piping.outlet.shower].spread, open: SHOWERS[piping.outlet.shower].open }]
 	}] });
+	dirty = true;
+};
+const sendWheel = () => {
+	post({ type: 'wheel', wheel: wheeling.on ? {
+		x: wheeling.x / 1000, y: wheeling.y / 1000, radius: wheeling.radius / 1000, thickness: THICKNESSES[wheeling.thickness].mm / 1000, paddles: wheeling.paddles,
+		drive: wheeling.drive, speed: 2 * Math.PI * wheeling.turns, friction: WHEEL_FRICTION, load: LOADS[wheeling.load].load * (wheeling.radius / 1000) ** 2
+	} : null });
 	dirty = true;
 };
 
@@ -1693,7 +1933,16 @@ const pins = ['inlet', 'outlet'].map((role, index) => {
 	return { role, index, group, ...parts, drawn: '' };
 });
 const portLink = svg('line', { class: 'link' }), portTip = svg('text', { class: 'tip' });
-portsLayer.append(portLink, ...pins.map((pin) => pin.group), portTip);
+// The wheel lies under the ports, so that a port on it can still be taken hold of.
+const wheelPin = { group: svg('g', { class: 'wheel', tabindex: '0', role: 'button', 'aria-roledescription': 'つまみ', hidden: '' }), hit: svg('circle', { class: 'hit' }), body: svg('g'), shape: '', placed: '', turnedTo: '', told: 0, smooth: 0 };
+wheelPin.group.append(wheelPin.hit, wheelPin.body);
+// The bag's membrane: one closed line through its nodes, light on dark so that it shows on every liquid.
+const bagMark = { group: svg('g', { class: 'bag', role: 'img', hidden: '' }), dark: svg('path', { class: 'membrane dark' }), light: svg('path', { class: 'membrane light' }), told: 0 };
+// The tank's hose: a line from the top of the box to its end in the bag, where a dot takes the colour of the liquid that passes.
+const tankMark = { group: svg('g', { class: 'tank', hidden: '' }), dark: svg('line', { class: 'hose dark' }), light: svg('line', { class: 'hose light' }), mouth: svg('circle', { class: 'mouth', r: '3' }) };
+tankMark.group.append(tankMark.dark, tankMark.light, tankMark.mouth);
+bagMark.group.append(bagMark.dark, bagMark.light, tankMark.group);
+portsLayer.append(portLink, bagMark.group, wheelPin.group, ...pins.map((pin) => pin.group), portTip);
 let grabbed = null;
 
 /** Keeps a port within the wall of the scene, three millimetres from it at the least. */
@@ -1749,6 +1998,10 @@ function showPorts() {
 	const hidden = benching || !shown;
 	portsLayer.toggleAttribute('hidden', hidden);
 	if (hidden) return;
+	// While a bag lies in the box the pipes rest, and the ports are not shown.
+	for (const pin of pins) pin.group.toggleAttribute('hidden', bagging.on);
+	portLink.toggleAttribute('hidden', bagging.on);
+	if (bagging.on) return;
 	const hit = (22 * 200) / Math.max(1, canvas.clientWidth);
 	const turn = (Math.atan2(-pull[0], -pull[1]) * 180) / Math.PI;
 	const setting = piping.flow * 1e-4;
@@ -1776,7 +2029,7 @@ function showPorts() {
 	}
 	for (const [name, value] of [['x1', piping.inlet.x], ['y1', 200 - piping.inlet.y], ['x2', piping.outlet.x], ['y2', 200 - piping.outlet.y]]) portLink.setAttribute(name, value.toFixed(1));
 	if (grabbed) {
-		const port = piping[grabbed.role];
+		const port = grabbed.role === 'wheel' ? wheeling : piping[grabbed.role];
 		portTip.setAttribute('x', Math.min(178, Math.max(22, port.x)).toFixed(1));
 		portTip.setAttribute('y', (200 - port.y - port.radius - 6 < 8 ? 200 - port.y + port.radius + 11 : 200 - port.y - port.radius - 6).toFixed(1));
 		portTip.textContent = `左から ${port.x.toFixed(0)}・下から ${port.y.toFixed(0)} mm`;
@@ -1802,6 +2055,112 @@ function showPorts() {
 		const name = kind >= 0 ? shown.liquids[kind]?.name : null;
 		cell.style.background = name ? `rgb(${LIQUIDS.find(({ id }) => id === name).color.map((part) => Math.round(part * 255)).join(' ')})` : 'transparent';
 	});
+}
+
+/**
+ * The wheel on the picture, as the engine last told it: where its axle is and where its first paddle
+ * points. Before the engine has answered it is drawn where the page has put it.
+ */
+function showWheel(time) {
+	// (While a bag lies in the box the wheel rests, as the pipes do.)
+	const on = wheeling.on && !bagging.on;
+	const pin = wheelPin, now = on ? wheelShown : null;
+	pin.group.toggleAttribute('hidden', !on);
+	if (!on) {
+		if (pin.told !== -1) { pin.told = -1; element('wheel-now').textContent = '–'; element('wheel-turned').textContent = '–'; }
+		return;
+	}
+	const x = now ? now.x * 1000 : wheeling.x, y = now ? now.y * 1000 : wheeling.y, radius = now ? now.radius * 1000 : wheeling.radius;
+	const thickness = now ? now.thickness * 1000 : THICKNESSES[wheeling.thickness].mm, paddles = now ? now.paddles : wheeling.paddles;
+	// The solver widens the hub to where a particle fits between two paddles (a cell, between thin ones); until it says how far, the same rule here.
+	const hub = now ? now.hub * 1000 : Math.min(radius - 5, (0.5 * thickness + (thickness < 7.5 ? 2.5 : 1.25)) / Math.sin(Math.PI / paddles));
+	const shape = [radius, hub, thickness, paddles].map((value) => value.toFixed(2)).join('|');
+	if (shape !== pin.shape) {
+		pin.shape = shape;
+		const parts = [];
+		for (let k = 0; k < paddles; k += 1) parts.push(svg('rect', { class: 'paddle', x: 0, y: (-thickness / 2).toFixed(2), width: radius.toFixed(2), height: thickness.toFixed(2), transform: `rotate(${((-360 * k) / paddles).toFixed(2)})` }));
+		parts.push(svg('circle', { class: 'hub', r: hub.toFixed(2) }));
+		// One paddle carries a mark, so that the turning shows: a stripe along a thick one, most of a thin one's width.
+		const stripe = thickness < 5 ? thickness - 1.2 : thickness / 3;
+		parts.push(svg('rect', { class: 'mark', x: (hub + 0.25 * (radius - hub)).toFixed(2), y: (-stripe / 2).toFixed(2), width: (0.5 * (radius - hub)).toFixed(2), height: stripe.toFixed(2), rx: Math.min(0.8, stripe / 2).toFixed(2) }));
+		parts.push(svg('circle', { class: 'axle', r: Math.min(2.2, 0.3 * hub).toFixed(2) }));
+		pin.body.replaceChildren(...parts);
+	}
+	const hit = (22 * 200) / Math.max(1, canvas.clientWidth);
+	const placed = [x.toFixed(2), y.toFixed(2), radius, hit.toFixed(1)].join('|');
+	if (placed !== pin.placed) {
+		pin.placed = placed;
+		pin.group.setAttribute('transform', `translate(${x.toFixed(2)} ${(200 - y).toFixed(2)})`);
+		pin.hit.setAttribute('r', Math.max(radius, hit).toFixed(2));
+		pin.group.setAttribute('aria-label', `水車。軸は左から ${x.toFixed(0)} mm、下から ${y.toFixed(0)} mm。矢印キーで動かせます。`);
+	}
+	// The solver's y points up: its counter-clockwise turn is a turn the other way in the picture's own frame.
+	const turnedTo = now ? (-(Math.atan2(now.sin, now.cos) * 180) / Math.PI).toFixed(1) : '0';
+	if (turnedTo !== pin.turnedTo) { pin.turnedTo = turnedTo; pin.body.setAttribute('transform', `rotate(${turnedTo})`); }
+	// The panel: the speed, smoothed over a few frames, five times a second.
+	const turns = now ? now.speed / (2 * Math.PI) : 0;
+	pin.smooth += 0.2 * (turns - pin.smooth);
+	if (pin.told >= 0 && time - pin.told < 200) return;
+	pin.told = time;
+	const way = (value) => (value > 0 ? '反時計回り' : '時計回り');
+	element('wheel-now').textContent = !now ? '–' : Math.abs(pin.smooth) < 0.005 ? '止まっている' : `毎秒 ${Math.abs(pin.smooth).toFixed(2)} 回転・${way(pin.smooth)}`;
+	const turned = now ? now.turned / (2 * Math.PI) : 0;
+	element('wheel-turned').textContent = !now ? '–' : Math.abs(turned) < 0.05 ? '0.0 回転' : `${Math.abs(turned).toFixed(1)} 回転（${way(turned)}）`;
+}
+
+/**
+ * The bag on the picture: its membrane as the engine last told it, a closed line through the nodes. The
+ * panel tells the membrane's pull and the pressure inside, five times a second.
+ */
+function showBag(time) {
+	const mark = bagMark, now = bagging.on ? bagShown : null;
+	mark.group.toggleAttribute('hidden', !now);
+	if (!now) {
+		if (mark.told !== -1) {
+			mark.told = -1;
+			for (const id of ['bag-now', 'bag-pressure', 'bag-holds', 'tank-now', 'tank-pump']) element(id).textContent = '–';
+			element('tank-strip').replaceChildren();
+		}
+		return;
+	}
+	// The hose, from the top of the box straight down to where it ends in the bag.
+	const tank = now.tank ?? null;
+	tankMark.group.toggleAttribute('hidden', !tank);
+	if (tank) {
+		const px = (tank.x * 1000).toFixed(2), py = (200 - tank.y * 1000).toFixed(2);
+		for (const line of [tankMark.dark, tankMark.light]) { line.setAttribute('x1', px); line.setAttribute('y1', '0'); line.setAttribute('x2', px); line.setAttribute('y2', py); }
+		tankMark.mouth.setAttribute('cx', px); tankMark.mouth.setAttribute('cy', py);
+	}
+	let line = '';
+	for (let k = 0; k < now.x.length; k += 1) line += `${k === 0 ? 'M' : 'L'}${(now.x[k] * 1000).toFixed(2)} ${(200 - now.y[k] * 1000).toFixed(2)}`;
+	line += 'Z';
+	mark.dark.setAttribute('d', line);
+	mark.light.setAttribute('d', line);
+	if (mark.told >= 0 && time - mark.told < 200) return;
+	mark.told = time;
+	mark.group.setAttribute('aria-label', `ゴム袋。膜の張力 ${now.tension.toFixed(1)} N/m。`);
+	element('bag-now').textContent = `${now.tension.toFixed(1)} N/m`;
+	element('bag-pressure').textContent = now.pressure ? `${Math.round(now.pressure[0]).toLocaleString('ja-JP')}〜${Math.round(now.pressure[2]).toLocaleString('ja-JP')} Pa` : '–';
+	const inBag = shown.channels.length;
+	element('bag-holds').textContent = `${inBag.toLocaleString('ja-JP')} 個${bagFirst > 0 ? `（置いたときの ${(inBag / bagFirst).toFixed(2)} 倍）` : ''}`;
+	if (!tank) { element('tank-now').textContent = '–'; element('tank-pump').textContent = '–'; element('tank-strip').replaceChildren(); return; }
+	// The tank: what it holds, and what the pump does. The rate is what has passed the hose's end lately.
+	const each = shown.box.spacing * shown.box.spacing, held = Math.round((flowShown?.held?.[0] ?? 0) / each), rates = flowShown?.rates?.[0] ?? [];
+	const passing = rates.reduce((sum, rate) => sum + Math.max(0, rate), 0), setting = tank.flow;
+	element('tank-now').textContent = `${held.toLocaleString('ja-JP')} 個`;
+	const rate = `${(passing * 1e4).toFixed(1)} / ${(setting * 1e4).toFixed(0)} cm²/s`;
+	element('tank-pump').textContent = tank.way === 'stop' ? '止めています'
+		: tank.way === 'in' ? (held === 0 ? 'タンクが空です' : tank.full < 0.02 ? 'これ以上は入りません（袋が大きすぎます）' : tank.up < 0.02 ? 'これ以上は入りません（ポンプの押す力に届きました）' : `${rate} で入れています`)
+			: tank.down < 0.02 ? 'これ以上は抜けません（膜がたるむ手前です）' : `${rate} で抜いています`;
+	// The dot at the hose's end: the liquid that passes most, while any does.
+	let most = -1;
+	rates.forEach((value, kind) => { if (value > 0.02 * setting && (most < 0 || value > rates[most])) most = kind; });
+	const colourOf = (kind) => { const name = kind >= 0 ? shown.liquids[kind]?.name : null; return name ? `rgb(${LIQUIDS.find(({ id }) => id === name).color.map((part) => Math.round(part * 255)).join(' ')})` : ''; };
+	tankMark.mouth.style.fill = colourOf(most);
+	const strip = element('tank-strip'), content = flowShown?.content?.[0] ?? [];
+	if (strip.childElementCount !== 16) strip.replaceChildren(...Array.from({ length: 16 }, () => document.createElement('i')));
+	// What leaves the tank next is on the right.
+	Array.from(strip.children).forEach((cell, index) => { cell.style.background = colourOf(content[15 - index] ?? -1) || 'transparent'; });
 }
 
 /** Where on the picture a pointer is, in the solver's millimetres. */
@@ -1843,22 +2202,66 @@ for (const pin of pins) {
 	});
 }
 
+/** Keeps the wheel's axle where the whole wheel is clear of the wall by a particle's spacing, as the solver does. */
+function wheelIntoWall() {
+	const clear = Math.hypot(wheeling.radius, THICKNESSES[wheeling.thickness].mm / 2) + 2.5;
+	if (scene.shape === 'circle') {
+		const dx = wheeling.x - 100, dy = wheeling.y - 100, far = Math.hypot(dx, dy), most = Math.max(0, 100 - clear);
+		if (far > most) { wheeling.x = 100 + (dx * most) / far; wheeling.y = 100 + (dy * most) / far; }
+	} else {
+		wheeling.x = Math.min(200 - clear, Math.max(clear, wheeling.x));
+		wheeling.y = Math.min(200 - clear, Math.max(clear, wheeling.y));
+	}
+}
+function moveWheel(x, y) {
+	wheeling.x = x; wheeling.y = y;
+	wheelIntoWall();
+	sendWheel();
+}
+wheelPin.group.addEventListener('pointerdown', (event) => {
+	event.preventDefault();
+	wheelPin.group.setPointerCapture?.(event.pointerId);
+	wheelPin.group.focus({ preventScroll: true });
+	const at = millimetres(event);
+	grabbed = { role: 'wheel', dx: wheeling.x - at.x, dy: wheeling.y - at.y };
+	portsLayer.classList.add('moving');
+	dirty = true;
+});
+wheelPin.group.addEventListener('pointermove', (event) => {
+	if (grabbed?.role !== 'wheel') return;
+	const at = millimetres(event);
+	moveWheel(at.x + grabbed.dx, at.y + grabbed.dy);
+});
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+	wheelPin.group.addEventListener(type, () => { if (grabbed?.role === 'wheel') { grabbed = null; portsLayer.classList.remove('moving'); dirty = true; } });
+}
+wheelPin.group.addEventListener('keydown', (event) => {
+	const step = event.shiftKey ? 10 : 2.5;
+	const by = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[event.key];
+	if (!by) return;
+	event.preventDefault();
+	moveWheel(wheeling.x + by[0], wheeling.y + by[1]);
+});
+
 // Controls.
 choices('speed', [{ value: 1, label: '等速' }, { value: 0.5, label: '1/2' }, { value: 0.25, label: '1/4' }], play.speed, (value) => { play.speed = value; sendPace(); });
 choices('awake', [{ value: 'auto', label: '自動' }, { value: false, label: '休む' }, { value: true, label: '休まない' }], play.awake, (value) => { play.awake = value; sendPace(); });
 const helpersChoice = choices('helpers', [{ value: 'auto', label: '自動' }, { value: 0, label: '使わない' }], tuning.helpers, (value) => { tuning.helpers = value; sendTuning(); });
 const showArrangement = () => { element('arrangement-hint').textContent = ARRANGEMENTS.find(({ value }) => value === scene.arrangement).hint; };
-choices('arrangement', ARRANGEMENTS, scene.arrangement, (value) => { scene.arrangement = value; showArrangement(); restart(); });
+const arrangementChoice = choices('arrangement', ARRANGEMENTS, scene.arrangement, (value) => { scene.arrangement = value; showArrangement(); restart(); });
 showArrangement();
-choices('shape', [{ value: 'box', label: '四角' }, { value: 'circle', label: '円' }], scene.shape, (value) => {
+const shapeChoice = choices('shape', [{ value: 'box', label: '四角' }, { value: 'circle', label: '円' }], scene.shape, (value) => {
 	scene.shape = value;
-	// The ports go to their places for the new wall; the pipe keeps its settings.
+	// The ports and the wheel go to their places for the new wall; the pipe and the wheel keep their settings.
 	Object.assign(piping.inlet, PIPE_START[value].inlet);
 	Object.assign(piping.outlet, PIPE_START[value].outlet);
+	Object.assign(wheeling, WHEEL_START[value]);
+	wheelIntoWall();
 	sendPipes();
+	sendWheel();
 	restart();
 });
-choices('fill', [0.25, 0.5, 0.7, 0.85].map((value) => ({ value, label: `${Math.round(value * 100)}%` })), scene.fill, (value) => { scene.fill = value; restart(); });
+const fillChoice = choices('fill', [0.25, 0.5, 0.7, 0.85].map((value) => ({ value, label: `${Math.round(value * 100)}%` })), scene.fill, (value) => { scene.fill = value; restart(); });
 choices('inlet-size', [5, 10, 15, 20].map((value) => ({ value, label: String(value) })), piping.inlet.radius, (value) => { piping.inlet.radius = value; sendPipes(); });
 choices('outlet-size', [5, 10, 15].map((value) => ({ value, label: String(value) })), piping.outlet.radius, (value) => { piping.outlet.radius = value; sendPipes(); });
 choices('outlet-shower', Object.entries(SHOWERS).map(([value, { label }]) => ({ value, label })), piping.outlet.shower, (value) => { piping.outlet.shower = value; sendPipes(); });
@@ -1878,6 +2281,46 @@ element('pump-flow').addEventListener('input', (event) => {
 	element('pump-flow-value').textContent = `${piping.flow} cm²/s`;
 	sendPipes();
 });
+const loadChoice = choices('wheel-load', Object.entries(LOADS).map(([value, { label }]) => ({ value, label })), wheeling.load, (value) => { wheeling.load = value; sendWheel(); });
+/** The wheel's controls as the wheel is set: the motor's speed only counts with the motor, the bearing's load only without. */
+const showWheelControls = () => {
+	element('wheel').setAttribute('aria-pressed', String(wheeling.on));
+	element('wheel').textContent = wheeling.on ? '水車を外す' : '水車を置く';
+	element('wheel-speed').disabled = wheeling.drive !== 'motor';
+	loadChoice.enable(() => wheeling.drive === 'free');
+	element('wheel-speed-value').textContent = wheeling.turns === 0 ? '止める' : `毎秒 ${Math.abs(wheeling.turns).toFixed(1)} 回転・${wheeling.turns > 0 ? '反時計回り' : '時計回り'}`;
+};
+element('wheel').addEventListener('click', () => { wheeling.on = !wheeling.on; showWheelControls(); sendWheel(); });
+choices('wheel-drive', [{ value: 'free', label: '液体で回る' }, { value: 'motor', label: 'モーターで回す' }], wheeling.drive, (value) => { wheeling.drive = value; showWheelControls(); sendWheel(); });
+element('wheel-speed').addEventListener('input', (event) => { wheeling.turns = Number(event.target.value); showWheelControls(); sendWheel(); });
+choices('wheel-size', [20, 30, 40].map((value) => ({ value, label: String(value) })), wheeling.radius, (value) => { wheeling.radius = value; wheelIntoWall(); sendWheel(); });
+choices('wheel-paddles', [4, 6, 8].map((value) => ({ value, label: String(value) })), wheeling.paddles, (value) => { wheeling.paddles = value; sendWheel(); });
+choices('wheel-thickness', Object.entries(THICKNESSES).map(([value, { label }]) => ({ value, label })), wheeling.thickness, (value) => { wheeling.thickness = value; wheelIntoWall(); sendWheel(); });
+showWheelControls();
+/** The bag's controls, and those of what waits while a bag lies in the box: the pipes, the wheel, the wall's shape and the scene's own liquid. */
+const showBagControls = () => {
+	element('bag').setAttribute('aria-pressed', String(bagging.on));
+	element('bag').textContent = bagging.on ? '袋を外す' : '袋を置く';
+	for (const id of ['pump', 'swap-ports', 'wheel']) element(id).disabled = bagging.on;
+	shapeChoice.enable(() => !bagging.on);
+	fillChoice.enable(() => !bagging.on);
+	arrangementChoice.enable(() => !bagging.on);
+	if (bagging.on) {
+		for (const id of ['inlet-now', 'outlet-now', 'pipe-now']) element(id).textContent = '袋があるあいだは休み';
+		element('pipe-strip').replaceChildren();
+	}
+	tankWay.enable(() => bagging.on);
+	tankFlow.enable(() => bagging.on);
+	dirty = true;
+};
+const tankWay = choices('tank-way', TANK_WAYS, bagging.way, (value) => { bagging.way = value; sendTank(); });
+const tankFlow = choices('tank-flow', TANK_FLOWS.map((value) => ({ value, label: String(value) })), bagging.flow, (value) => { bagging.flow = value; sendTank(); });
+element('bag').addEventListener('click', () => { bagging.on = !bagging.on; showBagControls(); restart(); });
+choices('bag-size', [20, 30, 45].map((value) => ({ value, label: String(value) })), bagging.radius, (value) => { bagging.radius = value; if (bagging.on) restart(); });
+choices('bag-tension', Object.entries(BAG_TENSIONS).map(([value, { label }]) => ({ value, label })), bagging.tension, (value) => { bagging.tension = value; if (bagging.on) restart(); });
+choices('bag-stiffness', Object.entries(BAG_STIFFNESSES).map(([value, { label }]) => ({ value, label })), bagging.stiffness, (value) => { bagging.stiffness = value; if (bagging.on) restart(); });
+choices('bag-friction', Object.entries(BAG_FRICTIONS).map(([value, { label }]) => ({ value, label })), bagging.friction, (value) => { bagging.friction = value; if (bagging.on) restart(); });
+showBagControls();
 choices('liquids', LIQUID_SETS, scene.liquids, (value) => { scene.liquids = value; restart(); });
 const waterChoice = choices('water-viscosity', [0, 0.1, 0.5, 1].map((value) => ({ value, label: String(value) })), tuning.waterViscosity, (value) => { tuning.waterViscosity = value; sendTuning(); });
 choices('viscous', [{ value: 1, label: 'あり' }, { value: 0, label: 'なし' }], tuning.viscosityScale, (value) => {
@@ -1992,6 +2435,7 @@ if (!globalThis.implicitPressure) {
 	sendMotion();
 	sendPace();
 	sendPipes();
+	sendWheel();
 	restart();
 }
 </script>

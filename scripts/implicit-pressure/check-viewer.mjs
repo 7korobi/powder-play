@@ -253,12 +253,27 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const done = during.find((message) => message.type === 'bench' && message.done);
 	const parts = during.filter((message) => message.type === 'bench' && !message.done).map((message) => message.id);
 	const scenes = during.filter((message) => message.type === 'scene');
-	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump' && scenes.every((message) => message.particles === (message.box.shape === 'circle' ? 3499 : 4480)), `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
-	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box');
-	check('measurement reports six scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump');
+	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
+	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box');
+	check('measurement reports eight scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag');
 	if (done) {
-		const [rest, shake, rotating, hard, round, pump] = done.results;
-		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360);
+		const [rest, shake, rotating, hard, round, pump, wheel, bag] = done.results;
+		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360);
+		// Record 29: the last scene is a bag of 45 mm on the floor, shaken as the box of `shake` is. Only its
+		// frames tell of a bag; it keeps its area, and takes little more than a step an update (the box of
+		// liquid takes two under the same shake: the bag's liquid has nowhere to fall from).
+		const membranes = during.filter((message) => message.type === 'frame' && message.bag);
+		const firstBag = during.findIndex((message) => message.type === 'frame' && message.bag), bagAnnounced = during.findIndex((message) => message.type === 'bench' && message.id === 'bag');
+		const areas = membranes.map((message) => message.bag.area / message.bag.liquid - 1);
+		check('the scene with the bag shakes it whole', membranes.length >= 5 && firstBag > bagAnnounced && membranes.every((message) => message.bag.x.length === message.bag.y.length && message.bag.x.length > 60 && message.wheel === undefined && message.flow === undefined && message.positions.length === 2 * 1012) && Math.max(...areas.map(Math.abs)) < 0.02 && bag.steps < 1.3,
+			`${membranes.length} frames with the bag of ${membranes[0]?.bag.x.length} nodes, area ${(100 * Math.min(...areas)).toFixed(2)} to ${(100 * Math.max(...areas)).toFixed(2)}%, ${bag.steps.toFixed(2)} steps an update`);
+		// Record 25: the last scene has a wheel under the pump's outlet. Only its frames tell of a wheel, and
+		// by the end of its three seconds the falling liquid has turned it clockwise, in about one step an update.
+		const turned = during.filter((message) => message.type === 'frame' && message.wheel);
+		const first = during.findIndex((message) => message.type === 'frame' && message.wheel), announced = during.findIndex((message) => message.type === 'bench' && message.id === 'wheel');
+		check('the scene with the wheel turns it by what the pump lets fall', turned.length >= 5 && first > announced && turned.at(-1).wheel.turned < -2 * Math.PI && turned.at(-1).wheel.drive === 'free' && wheel.steps < 1.3, `${turned.length} frames with the wheel, turned ${(turned.at(-1)?.wheel.turned / (2 * Math.PI)).toFixed(2)} turns, ${wheel.steps.toFixed(2)} steps an update`);
+		// Record 26: it is the wheel the page puts, with thin paddles.
+		check('the measured wheel has the page\'s thin paddles', turned.length > 0 && turned.every((message) => message.wheel.thickness === 0.003));
 		// The pump lifts liquid to an outlet in the air, from where it falls a few centimetres: at that speed
 		// one step an update is enough (record 23; it took three while the outlet shot the liquid out at 3 m/s).
 		// The frames tell what passes the two ports. The round wall shakes like the box.
@@ -324,13 +339,13 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	};
 	const { h, marks, done } = run(2);
 	const parts = marks.filter(({ message }) => !message.done).map(({ message }) => `${message.id}/${message.wait}`);
-	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
+	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
 	check('and reports all three', Boolean(done) && done.paced === true && done.results.map((result) => `${result.id}/${result.wait}`).join(' ') === parts.slice(1).join(' '));
 	if (done) {
 		// At 2 ms a step the falling stream of the pump (up to five steps an update) is more than this device has time for.
 		check('a device with time to spare keeps the pace either way', done.results.every((result) => result.pace > (result.id === 'pump' ? 0.9 : 0.99) && result.pace <= 1 + 1e-9), done.results.map((result) => result.pace.toFixed(3)).join(' '));
 		check('the cost is still steps times the cost of a step', done.results.every((result) => near(result.secondsPerSecond, (result.steps * 2 * 120) / 1000, 1e-9)));
-		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump'].includes(result.id) ? 360 : 480)));
+		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump', 'wheel', 'bag'].includes(result.id) ? 360 : 480)));
 		// Between the announcements of two parts the engine waited the way the part asked.
 		const waited = marks.slice(1).map(({ message, waits }, index) => ({ wait: marks[index].message.wait, slept: waits.slept - marks[index].waits.slept, polled: waits.polled - marks[index].waits.polled, id: message.id }));
 		check('resting parts sleep and polling parts poll', waited.every(({ wait, slept, polled }) => wait === 'none' || wait === 'auto' || (wait === 'rest' ? polled <= 1 && slept > 200 : slept <= 1 && polled > 200)), waited.map(({ wait, slept, polled }) => `${wait} ${slept}/${polled}`).join(' '));
@@ -585,6 +600,92 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	check('a pipe the solver refuses is reported, not thrown', h.sent.some((message) => message.type === 'failed' && /ports/.test(message.message)));
 }
 
+// 20. The waterwheel (record 25): the page's wheel reaches the solver, the frames tell where it stands
+// and how it turns, and it can be moved, driven by a motor and taken out while the simulation runs.
+{
+	const h = harness();
+	const pump = [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }];
+	const wheel = (extra = {}) => ({ x: 0.13, y: 0.128, radius: 0.03, thickness: 0.008, paddles: 6, drive: 'free', speed: 0, friction: 0.5, ...extra });
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(200);
+	check('without a wheel the frames tell of none', h.sent.filter((message) => message.type === 'frame').every((message) => message.wheel === undefined));
+	// Set before a scene, the scene starts with it; the pump's stream then turns it clockwise.
+	h.receive({ type: 'wheel', wheel: wheel() });
+	check('a wheel put while the simulation runs is shown at once', last().wheel?.x === 0.13 && last().wheel.cos === 1 && last().wheel.paddles === 6 && last().wheel.hub > 0.01);
+	h.receive({ type: 'pipes', pipes: pump });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(3000);
+	const turned = last().wheel, held = () => h.simulation.pipes.read().pipes[0].held;
+	check('a new scene starts with the wheel, and what the pump lets fall turns it clockwise', turned.turned < -2 * Math.PI && turned.speed < 0 && turned.drive === 'free' && h.simulation.state.n + held() === 4480, `${(turned.turned / (2 * Math.PI)).toFixed(2)} turns in 3 s, now ${(turned.speed / (2 * Math.PI)).toFixed(2)} turns a second`);
+	check('the frames tell where the wheel stands as the solver has it', turned.cos === h.simulation.wheel.read().cos && turned.sin === h.simulation.wheel.read().sin && Math.abs(Math.hypot(turned.cos, turned.sin) - 1) < 1e-12);
+	// Moved while it turns (the page sends the wheel again on every move): it keeps how it stands and turns.
+	const before = h.simulation.wheel.read();
+	h.receive({ type: 'wheel', wheel: wheel({ x: 0.06, y: 0.15 }) });
+	const moved = last().wheel;
+	check('a wheel can be moved while it turns, and keeps its turn', moved.x === 0.06 && moved.y === 0.15 && moved.cos === before.cos && moved.speed === before.speed && h.simulation.state.n + held() === 4480);
+	h.pass(500);
+	check('nothing fails after the move', !h.sent.some((message) => message.type === 'failed') && h.simulation.state.n + held() === 4480);
+	// A motor holds its speed; the page's turns a second arrive as radians a second.
+	h.receive({ type: 'wheel', wheel: wheel({ x: 0.1, y: 0.1, drive: 'motor', speed: 2 * Math.PI }) });
+	const from = h.simulation.wheel.read().turned, since = h.simulation.time;
+	h.pass(1000);
+	const motor = last().wheel;
+	check('a motor turns the wheel at the speed the page asks for', motor.drive === 'motor' && motor.speed === 2 * Math.PI && near((motor.turned - from) / (2 * Math.PI), h.simulation.time - since, 1e-9), `${((motor.turned - from) / (2 * Math.PI)).toFixed(3)} turns in ${(h.simulation.time - since).toFixed(3)} s`);
+	// Paused: a move still shows at once.
+	h.receive({ type: 'pace', running: false, speed: 1, awake: 'auto' });
+	h.pass(50);
+	const paused = h.sent.length;
+	h.receive({ type: 'wheel', wheel: wheel({ x: 0.14, y: 0.1, drive: 'motor', speed: 2 * Math.PI }) });
+	check('while paused a moved wheel is shown at once', h.sent.slice(paused).some((message) => message.type === 'frame' && message.wheel?.x === 0.14));
+	h.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	// Taken out: the frames tell of none again, and the simulation goes on.
+	h.receive({ type: 'wheel', wheel: null });
+	const out = h.simulation.time;
+	h.pass(500);
+	check('a wheel taken out is gone from the frames, and the simulation goes on', last().wheel === undefined && h.simulation.wheel.read() === null && h.simulation.time > out + 0.4 && !h.sent.some((message) => message.type === 'failed'));
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	h.pass(100);
+	check('and the next scene starts without one', h.simulation.wheel.read() === null && last().wheel === undefined);
+	h.receive({ type: 'wheel', wheel: wheel({ paddles: 7 }) });
+	h.pass(50);
+	check('a wheel the solver refuses is reported, not thrown', h.sent.some((message) => message.type === 'failed' && /paddles/.test(message.message)));
+}
+
+// 21. Thin paddles (record 26): the page's wheel has paddles 3 mm thick unless the thick ones are chosen.
+// The solver lays them as sheets; the frames tell the thickness and the hub it gave the wheel.
+{
+	const h = harness();
+	const pump = [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }];
+	const wheel = (extra = {}) => ({ x: 0.13, y: 0.128, radius: 0.03, thickness: 0.003, paddles: 6, drive: 'free', speed: 0, friction: 0.5, ...extra });
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	h.receive({ type: 'wheel', wheel: wheel() });
+	h.receive({ type: 'pipes', pipes: pump });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(100);
+	// Between six thin paddles the hub leaves a cell's width: (1.5 + 2.5) mm over the sine of 30 degrees.
+	check('a wheel with thin paddles is shown as the solver has it', last().wheel?.thickness === 0.003 && near(last().wheel.hub, 0.008, 1e-12) && h.simulation.inner.wheel.thin === true);
+	h.pass(3000);
+	const turned = last().wheel, held = () => h.simulation.pipes.read().pipes[0].held, updates = Math.round(h.simulation.time * 120);
+	check('what the pump lets fall turns the thin paddles clockwise, in a step an update', turned.turned < -2 * Math.PI && turned.speed < 0 && h.simulation.state.n + held() === 4480 && updates > 300 && h.simulation.stats.steps <= 1.1 * updates, `${(turned.turned / (2 * Math.PI)).toFixed(2)} turns in ${(updates / 120).toFixed(2)} s, ${(h.simulation.stats.steps / updates).toFixed(2)} steps an update`);
+	// The thick paddles in their place while it turns: the wheel keeps how it stands and turns.
+	const before = h.simulation.wheel.read();
+	h.receive({ type: 'wheel', wheel: wheel({ thickness: 0.008 }) });
+	const thick = last().wheel;
+	check('the paddles can be changed for thick ones while the wheel turns', thick.thickness === 0.008 && thick.cos === before.cos && thick.speed === before.speed && thick.hub > 0.01 && h.simulation.inner.wheel.thin === false);
+	h.pass(500);
+	h.receive({ type: 'wheel', wheel: wheel({ drive: 'motor', speed: 0 }) });
+	h.pass(1500);
+	check('and back, held still by the motor: nothing fails and no particle is lost', !h.sent.some((message) => message.type === 'failed') && last().wheel.thickness === 0.003 && last().wheel.speed === 0 && h.simulation.state.n + held() === 4480);
+	// Record 27: the page's load on the bearing is a braking torque, which the solver turns into a rate by the wheel's inertia.
+	h.receive({ type: 'wheel', wheel: wheel({ load: 0.0072 }) });
+	const loaded = last().wheel;
+	check('the load on the bearing reaches the solver', loaded.load === 0.0072 && near(loaded.friction, 0.5 + 0.0072 / loaded.inertia, 1e-9) && loaded.drive === 'free');
+	// The frames tell how much the pipe holds, in the box's units: with the particles in the box, the page shows the number in all.
+	const frame = last(), inPipe = Math.round(frame.flow.held[0] / (0.0025 * 0.0025));
+	check('the particles in the box and in the pipe make up the number the scene began with', inPipe === held() && inPipe > 60 && h.simulation.state.n + inPipe === 4480, `${h.simulation.state.n} in the box and ${inPipe} in the pipe`);
+}
+
 // 19. Helper threads: the engine tries how many help while the work is heavy, uses the fewest that do
 // nearly as well as the best, and sends them to sleep whenever it sleeps itself.
 {
@@ -642,6 +743,142 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	bench.pass(60000);
 	const done = bench.sent.find((message) => message.type === 'bench' && message.done);
 	check('a measurement reports the helpers at work in each part', Boolean(done) && done.results.every((result) => result.helpers > 0.5 && result.helpers <= 2), done?.results.map((result) => result.helpers.toFixed(2)).join(' '));
+}
+
+// 22. The rubber bag (records 28 and 29): a scene with a bag holds the bag and nothing else, in the box
+// whatever the scene's wall; the frames carry its membrane; the pipes and the wheel wait until it is
+// taken out; and no cap is set on its steps.
+{
+	const h = harness();
+	const pump = [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }];
+	const wheel = (extra = {}) => ({ x: 0.13, y: 0.128, radius: 0.03, thickness: 0.003, paddles: 6, drive: 'free', speed: 0, friction: 0.5, ...extra });
+	const bag = { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40 };
+	const scene = { type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7, shape: 'box' };
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const report = () => h.sent.findLast((message) => message.type === 'report');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	h.receive({ type: 'pipes', pipes: pump });
+	h.receive({ type: 'wheel', wheel: wheel() });
+	h.receive(scene);
+	h.pass(300);
+	check('without a bag the frames tell of none', h.sent.filter((message) => message.type === 'frame').every((message) => message.bag === undefined) && h.simulation.bag.read() === null && h.simulation.wheel.read() !== null);
+	// The page asks for the bag with the scene, here with a round wall chosen: the bag comes in the box.
+	h.receive({ ...scene, shape: 'circle', bag });
+	h.pass(1000);
+	const announced = h.sent.findLast((message) => message.type === 'scene'), read = h.simulation.bag.read();
+	check('a scene with a bag holds the bag alone, in the box', announced.particles === 446 && announced.box.shape === 'box' && h.simulation.state.n === 446 && h.simulation.options.shape === 'box' && h.simulation.wheel.read() === null && h.simulation.pipes.read().ports.length === 0 && new Set(announced.kind).size === 3,
+		`${announced.particles} particles in the ${announced.box.shape}, ${new Set(announced.kind).size} liquids`);
+	const shown = last().bag;
+	check('the frames carry the membrane as the solver has it', Boolean(shown) && shown.x.length === read.nodes && shown.y.length === read.nodes && shown.x.every((x, node) => Math.abs(x - read.x[node]) < 1e-7 && Math.abs(shown.y[node] - read.y[node]) < 1e-7) && shown.tension === read.tension.mean && shown.pressure.length === 3 && shown.pressure[0] <= shown.pressure[1] && shown.pressure[1] <= shown.pressure[2] && shown.area === read.area && last().wheel === undefined && last().flow === undefined,
+		`${shown?.x.length} nodes, pull ${shown?.tension.toFixed(2)} N/m, ${shown?.pressure.map((value) => value.toFixed(0)).join(' / ')} Pa`);
+	check('after a second the bag lies on the floor, whole', Math.min(...shown.y) < 0.001 && Math.abs(shown.area / shown.liquid - 1) < 0.005 && shown.onWall > 3 && !failed(), `lowest ${(1000 * Math.min(...shown.y)).toFixed(2)} mm, area ${(100 * (shown.area / shown.liquid - 1)).toFixed(3)}%, ${shown.onWall} nodes on the wall`);
+	// Pipes and a wheel set meanwhile are kept for the next scene without a bag; the simulation is not touched.
+	h.receive({ type: 'pipes', pipes: pump });
+	h.receive({ type: 'wheel', wheel: wheel({ x: 0.06 }) });
+	h.pass(500);
+	check('pipes and a wheel set meanwhile wait, and nothing fails', !failed() && h.simulation.wheel.read() === null && h.simulation.pipes.read().ports.length === 0 && h.simulation.state.n === 446 && last().wheel === undefined);
+	// A cap of two steps an update, and a shake that asks for more: the bag takes the steps it needs.
+	h.receive({ type: 'tune', values: { stepsAtMost: 2, capAutomatic: false } });
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 0.8, tumbling: false } });
+	let low = 0, high = 0;
+	for (let passed = 0; passed < 4000; passed += 100) { h.pass(100); const { area, liquid } = last().bag; low = Math.min(low, area / liquid - 1); high = Math.max(high, area / liquid - 1); }
+	check('shaken hard under a cap of two steps, the bag takes the steps it needs and keeps its area', h.simulation.options.stepsAtMost === 2 && report().steps.most > 2 && report().uncapped === true && report().cap === null && low > -0.02 && high < 0.02 && !failed() && h.simulation.state.n === 446,
+		`most ${report().steps.most} steps, area ${(100 * low).toFixed(2)} to ${(100 * high).toFixed(2)}%`);
+	h.receive({ type: 'tune', values: { stepsAtMost: 0, capAutomatic: true } });
+	h.pass(600);
+	check('with the automatic cap the report tells of none for a bag', report().cap === null && report().uncapped === true);
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: false } });
+	// Taken out: the next scene has its own liquid again, with the pipes and the wheel as they were last set.
+	h.receive(scene);
+	h.pass(600);
+	const back = h.sent.findLast((message) => message.type === 'scene');
+	check('taken out, the next scene has its own liquid, the pipes and the wheel as last set', back.particles === 4480 && h.simulation.bag.read() === null && last().bag === undefined && h.simulation.wheel.read()?.x === 0.06 && h.simulation.state.n + h.simulation.pipes.read().pipes[0].held === 4480 && report().uncapped === false && !failed(),
+		`${h.simulation.state.n} in the box and ${h.simulation.pipes.read().pipes[0].held} in the pipe`);
+	// A bag the solver refuses is reported, not thrown.
+	h.receive({ ...scene, bag: { ...bag, radius: Number.NaN } });
+	h.pass(100);
+	check('a bag the solver refuses is reported, not thrown', h.sent.some((message) => message.type === 'failed' && /bag/.test(message.message)), h.sent.findLast((message) => message.type === 'failed')?.message);
+	h.receive(scene);
+	h.pass(300);
+	check('and the next scene runs', h.simulation.state.n + h.simulation.pipes.read().pipes[0].held === 4480 && h.simulation.time > 0.2 && h.sent.filter((message) => message.type === 'failed').length === 1);
+}
+
+// 23. The bag's tank (record 30): a scene with a bag and a tank holds the bag's liquid in the box and the
+// tank's outside it; the pump moves liquid between them at the rate the page says, the bag's area follows
+// its liquid, the frames tell where the hose ends and what passes, and nothing is lost on the way.
+{
+	const h = harness();
+	const bag = { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, tank: 2, way: 'stop', flow: 0.001 };
+	const scene = { type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7, shape: 'box' };
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const tankHolds = () => h.simulation.pipes.read().pipes[0].held;
+	const off = () => { const { area, liquid } = last().bag; return area / liquid - 1; };
+	h.receive({ ...scene, bag });
+	h.pass(1500);
+	const read = h.simulation.pipes.read();
+	check('a bag with a tank: twice the bag\'s liquid waits outside the box, the liquids in turn', h.simulation.state.n === 446 && read.pipes.length === 1 && read.pipes[0].held === 892 && read.pipes[0].flow === 0 && read.ports.length === 1 && read.ports[0].bag === true && h.simulation.pipes.content(0, 892).slice(0, 6).join('') === '012012' && h.simulation.kinds.map(({ name }) => name).join(' ') === 'oil water syrup',
+		`${h.simulation.state.n} in the bag, ${read.pipes[0].held} in the tank`);
+	const told = last().bag.tank, middle = h.simulation.bag.read().middle;
+	check('the frames tell where the hose ends and what the tank holds', Boolean(told) && told.x === middle.x && told.y === middle.y && told.way === 'stop' && told.up === 1 && told.down === 1 && Math.abs(last().flow.held[0] - 892 * 6.25e-6) < 1e-12 && last().flow.content[0].length === 16,
+		`at ${(1000 * told?.x).toFixed(1)}, ${(1000 * told?.y).toFixed(1)} mm`);
+	// In: the bag takes ten square centimetres a second, and its area follows its liquid.
+	h.receive({ type: 'tank', way: 'in', flow: 0.001 });
+	let low = 0, high = 0;
+	const follow = (milliseconds) => { for (let passed = 0; passed < milliseconds; passed += 100) { h.pass(100); low = Math.min(low, off()); high = Math.max(high, off()); } };
+	follow(3000);
+	const grown = h.simulation.state.n, pull = last().bag.tension;
+	check('pumped in, the bag takes what the tank gives, at the rate said', Math.abs(grown - 446 - 480) <= 4 && grown + tankHolds() === 1338 && last().positions.length === 2 * grown && last().bag.tank.way === 'in' && Math.abs(last().flow.rates[0].reduce((sum, rate) => sum + rate, 0) - 0.001) < 5e-5 && !failed(),
+		`${grown - 446} particles in 3 s (480 is 10 cm^2/s), ${tankHolds()} left in the tank`);
+	check('the bag swells with its liquid, and its membrane pulls harder', low > -0.01 && high < 0.01 && pull > 25 && last().bag.liquid === grown * 6.25e-6, `area ${(100 * low).toFixed(2)} to ${(100 * high).toFixed(2)}% off the liquid's, pull ${pull.toFixed(1)} N/m`);
+	// The page learns the liquids of the particles anew whenever some have come or gone.
+	const kinds = h.sent.findLast((message) => message.type === 'frame' && message.kind);
+	check('the particles\' liquids are told anew as they come', Boolean(kinds) && kinds.kind.length === kinds.positions.length / 2 && kinds.kind.length > 446);
+	// Until the tank is empty: three times the liquid the bag was put in with.
+	follow(4000);
+	check('the tank runs empty and the pump stops by itself', h.simulation.state.n === 1338 && tankHolds() === 0 && last().flow.held[0] === 0 && h.simulation.pipes.read().ports[0].asked === 0 && low > -0.01 && high < 0.01 && !failed(), `${h.simulation.state.n} in the bag, area ${(100 * low).toFixed(2)} to ${(100 * high).toFixed(2)}%`);
+	// Out: down to the area the membrane encloses at rest, and no further.
+	h.receive({ type: 'tank', way: 'out', flow: 0.002 });
+	follow(9000);
+	const least = h.simulation.state.n;
+	h.pass(1000);
+	check('pumped out, the bag gives liquid until its membrane would go slack, and no more', least < 0.7 * 446 && least > 0.55 * 446 && h.simulation.state.n === least && least + tankHolds() === 1338 && last().bag.tank.down < 0.02 && last().bag.tension > 2 && low > -0.01 && high < 0.01 && !failed(),
+		`${least} particles left (${(least / 446).toFixed(2)} of what it was put in with), pull ${last().bag.tension.toFixed(1)} N/m`);
+	// Stopped, nothing moves between them; and a change of the rate alone keeps the way.
+	h.receive({ type: 'tank', way: 'stop', flow: 0.0005 });
+	h.pass(500);
+	check('stopped, nothing passes', h.simulation.state.n === least && h.simulation.pipes.read().pipes[0].flow === 0 && last().bag.tank.way === 'stop' && last().bag.tank.flow === 0.0005);
+	// A scene started while the pump runs takes the page's setting with it; without a tank the bag is closed.
+	h.receive({ ...scene, bag: { ...bag, way: 'in', flow: 0.002 } });
+	h.pass(1000);
+	check('a new scene starts with the pump as the page has it', h.simulation.pipes.read().pipes[0].flow === 0.002 && h.simulation.state.n > 446 + 200 && h.simulation.state.n + tankHolds() === 1338 && !failed(), `${h.simulation.state.n} in the bag after a second`);
+	h.receive({ ...scene, bag: { ...bag, tank: 0 } });
+	h.pass(500);
+	h.receive({ type: 'tank', way: 'in', flow: 0.001 });
+	h.pass(500);
+	check('a bag without a tank stays closed, whatever the pump is told', h.simulation.pipes.read().ports.length === 0 && h.simulation.state.n === 446 && last().bag.tank === undefined && last().flow === undefined && !failed());
+	// Back to a scene without a bag: the page's own pipes, and no tank.
+	h.receive({ type: 'pipes', pipes: [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }] });
+	h.receive(scene);
+	h.pass(500);
+	check('without the bag the page\'s own pipes are back', h.simulation.pipes.read().ports.length === 2 && h.simulation.pipes.read().ports.every((port) => !port.bag) && last().bag === undefined && h.simulation.state.n + tankHolds() === 4480 && !failed());
+}
+
+// 24. The bag's friction (record 31): a bag rubs on the floor and the walls as its scene says, and not at
+// all when the scene says nothing of it (as the measurement's bag).
+{
+	const h = harness();
+	const bag = { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40 };
+	const scene = { type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7, shape: 'box' };
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	/** Where the membrane's middle is, mm from the left wall. */
+	const middle = () => { const { x } = last().bag; return (1000 * x.reduce((sum, value) => sum + value, 0)) / x.length; };
+	/** How far a bag dropped from 40 mm moves between its second and its sixth second. (Without friction it slides on with what speed its landing left it: 7.4 mm on one machine, 3.2 mm on another.) */
+	const moves = (friction) => { h.receive({ ...scene, bag: friction === undefined ? bag : { ...bag, friction } }); h.pass(2000); const from = middle(); h.pass(4000); return middle() - from; };
+	const rough = moves(0.5), told = h.simulation.bag.read().friction, slippery = moves(undefined), untold = h.simulation.bag.read().friction;
+	check('a bag whose scene gives it friction stays where it lies; one whose scene says nothing of it slides', told === 0.5 && untold === 0 && Math.abs(rough) < 0.1 && Math.abs(slippery) > 0.5 && !failed(),
+		`${rough.toFixed(2)} mm in 4 s with a coefficient of 0.5, ${slippery.toFixed(1)} mm without`);
 }
 
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);

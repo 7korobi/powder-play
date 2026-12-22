@@ -12,6 +12,15 @@
 // Since ledger record 22 the outer wall may also be a circle (`shape`), pipes may carry liquid from
 // inlets to outlets anywhere in the box (`pipes` on a simulation's handle), and helper threads may share
 // the loops over the particles (`shareMemory`, `serveHelper`); check-solver.mjs checks all three.
+// Since record 25 a waterwheel may stand in the box (`wheel` on the handle): a wall that turns about a
+// fixed axle, driven by a motor or by the liquid that meets its paddles. Since record 26 its paddles may
+// be thin plates (3 mm, against a cell of 5 mm), which the grid holds as sheets without thickness.
+// Since record 28 a rubber bag may hold the liquid (`bag` on the handle): a closed membrane in the air whose
+// nodes move with the liquid, solved together with the pressure (stage 1). Since record 29 the page puts such
+// a bag in the box; a bag takes the steps it needs whatever `stepsAtMost` says. Since record 30 a pipe may
+// end in the bag: liquid pumped in from what the pipe holds makes the bag swell, liquid drawn out lets it shrink.
+// Since record 31 the membrane may rub on the wall it lies on (`friction`): a bag left alone then stays where it is,
+// and one that is pushed rolls, the membrane running round the liquid like a track.
 //
 //   node scripts/implicit-pressure/mac-apic.mjs '{"scenario":"rotating"}'
 //   scenarios: down, column, rotating, shake        arrangements: layered, inverted, columns
@@ -109,7 +118,7 @@ function defaults() {
 		courant: 1.6,
 		/** Force at least this many steps per 1/120 s update (to study what many transfers do). */
 		stepsAtLeast: 1,
-		/** Take the rest of an update in one step once this many are done, however fast the liquid is; 0 sets no cap. */
+		/** Take the rest of an update in one step once this many are done, however fast the liquid is; 0 sets no cap. Not applied while a bag is in the box (see `update`). */
 		stepsAtMost: 0,
 		/** Time constant that pulls the particle density back to the seeded one; 0 turns it off. */
 		volumeSeconds: 0.05,
@@ -325,6 +334,8 @@ function build(memory = null) {
 		uOpen: new Float64Array(uFaces), vOpen: new Float64Array(vFaces), uPerOpen: new Float64Array(uFaces), vPerOpen: new Float64Array(vFaces),
 		/** Cells with a face that liquid can cross, and the share of each cell's area that lies within the wall. */
 		inside: new Uint8Array(N * N), room: new Float64Array(N * N),
+		/** The same four as the outer wall alone leaves them: what they go back to where a wheel has lain over them (see `wheel`). */
+		uOwn: new Float64Array(uFaces), vOwn: new Float64Array(vFaces), insideOwn: new Uint8Array(N * N), roomOwn: new Float64Array(N * N),
 		/** The faces the wall closes that particles next to it still read, with the wall's outward normal there. */
 		uShut: new Int32Array(uFaces), uShutX: new Float64Array(uFaces), uShutY: new Float64Array(uFaces), uShutBy: new Float64Array(uFaces), uShutCount: 0,
 		vShut: new Int32Array(vFaces), vShutX: new Float64Array(vFaces), vShutY: new Float64Array(vFaces), vShutBy: new Float64Array(vFaces), vShutCount: 0
@@ -360,6 +371,7 @@ function build(memory = null) {
 				wall.room[c] = within / 64;
 			}
 		}
+		wall.uOwn.set(uOpen); wall.vOwn.set(vOpen); wall.insideOwn.set(inside); wall.roomOwn.set(wall.room);
 		wall.uShutCount = 0; wall.vShutCount = 0;
 		if (!round) return;
 		// A particle at the wall reads faces up to a cell and a half beyond it.
@@ -484,6 +496,1715 @@ function build(memory = null) {
 	}
 
 	/**
+	 * The waterwheel (`wheel.set` on the handle, ledger record 25): a hub with straight paddles that turns
+	 * about an axle fixed anywhere in the box. It is a wall that moves, and the loops read it the way they
+	 * read the outer wall: by the share of each face it leaves open (`wall.uOpen`, `vOpen`), laid over the
+	 * outer wall's own shares at every step (`shapeWheel`). On top of that:
+	 *   The pressure equation counts what the wheel's part of each face sweeps along (`uSweep`, `vSweep`:
+	 * the flow through the closed part of the face per unit of the wheel's speed, exact for a rigid turn),
+	 * so the liquid makes way for a paddle and follows behind it.
+	 *   A free wheel is turned by the pressure on it. Its speed is one more unknown of the pressure
+	 * equation: a wheel far lighter than the liquid in its buckets cannot be pushed step by step, the two
+	 * have to agree within the step. That adds one row and column to the system, `pull s s^T` with `s`
+	 * the sweep of each cell, which the conjugate gradients take in passing (`solve`). With
+	 * `drive: 'motor'` the wheel turns at a set speed whatever the liquid does.
+	 *   Particles that fly into the wheel (drops the grid does not see) are stopped at its faces and
+	 * pass their momentum on to it (`keepOut`).
+	 *   Open shares alone hold the liquid back only where a paddle is thicker than a cell is wide from corner
+	 * to corner (7.1 mm): a thinner one leaves cells with an opening on either side, and the liquid runs
+	 * through them. A thin paddle (`wheel.thin`, record 26) is therefore also a sheet without thickness along
+	 * its middle: every face whose two cells have their centres on different sides of that sheet is closed
+	 * whole (`shutAcross`), which leaves no way round but past the tip, and each cell counts for its filling
+	 * only the particles on its own side of the sheet (`forgetBehind`, `narrowView`). The particles
+	 * themselves meet the paddle's real faces (`keepOut`). A thick paddle is laid as it was in record 25.
+	 * Nothing here uses a sine or a cosine, which differ in their last bits between engines: the wheel's
+	 * position is the unit vector along its first paddle, turned by a rational rotation at every step.
+	 */
+	const MOST_PADDLES = 12;
+	const FINER = 4 * N;
+	/** A cell that sees less open space than this share of its view pools it with its four neighbours' (see `fillAtWheel`); with less than WHEEL_POOL between the five, it takes its neighbours' filling. */
+	const WHEEL_SEES = 0.8, WHEEL_POOL = 0.5;
+	const TENT = Float64Array.of(0.125, 0.375, 0.625, 0.875, 0.875, 0.625, 0.375, 0.125);
+	// The cosine and sine of a full turn divided by the number of paddles, from square roots alone.
+	const PADDLE_TURN = {
+		2: [-1, 0], 3: [-0.5, Math.sqrt(3) / 2], 4: [0, 1], 5: [(Math.sqrt(5) - 1) / 4, Math.sqrt(10 + 2 * Math.sqrt(5)) / 4], 6: [0.5, Math.sqrt(3) / 2],
+		8: [Math.sqrt(0.5), Math.sqrt(0.5)], 10: [(1 + Math.sqrt(5)) / 4, Math.sqrt(10 - 2 * Math.sqrt(5)) / 4], 12: [Math.sqrt(3) / 2, 0.5]
+	};
+	const wheel = {
+		on: false, free: true,
+		/** Whether the paddles are too thin for open shares alone to hold the liquid back (see above). */
+		thin: false,
+		/** The axle, the paddles' length from it, the hub's radius, half a paddle's thickness, how far the corners of a paddle's tip lie from the axle, and the number of paddles. */
+		x: 0, y: 0, radius: 0, hub: 0, half: 0, outer: 0, count: 0,
+		/** Where the first paddle points (a unit vector), the speed in rad/s (counter-clockwise, y up), the speed a motor holds, and the turns so far in radians. */
+		cos: 1, sin: 0, speed: 0, held: 0, turned: 0,
+		/** Moment of inertia per metre of depth (kg m), the material's density it came from, the rate at which the bearing slows a free wheel (1/s), and the part of that rate given as a braking torque per unit of speed (N s per metre of depth; see `setWheel`). */
+		inertia: 1, density: 0, friction: 0, load: 0,
+		/** The last step's torque on the wheel per metre of depth (N): from the pressure, and from the particles it stopped. */
+		torque: 0, struck: 0,
+		/** In the step at hand: the speed the wheel would have if the liquid did not push it, the change of speed per unit of the pressure's sum over `s`, and that change as the last solve left it. */
+		ahead: 0, pull: 0, lift: 0,
+		/** The paddles' directions in the wheel's own frame and, as it stands now, in the box. */
+		ex: new Float64Array(MOST_PADDLES), ey: new Float64Array(MOST_PADDLES), dx: new Float64Array(MOST_PADDLES), dy: new Float64Array(MOST_PADDLES),
+		/** The cells the wheel lies over on the grids, if it has been laid on them. */
+		laid: false, i0: 0, i1: 0, j0: 0, j1: 0,
+		uSweep: new Float64Array(uFaces), vSweep: new Float64Array(vFaces), s: new Float64Array(N * N),
+		/** How much of a quarter-cell sample the wheel covers, and the share of what each cell looks at for its filling that the wheel leaves open. */
+		covered: new Float64Array(FINER * FINER), reach: new Float64Array(N * N).fill(1),
+		mark: new Uint8Array(N * N).fill(1), fillNext: new Float64Array(N * N), massNext: new Float64Array(N * N),
+		/** The faces the wheel closes, with its outward normal there (in the box's frame) and what `slideAlongWheel` is about to take out of each. */
+		uShut: new Int32Array(uFaces), uShutX: new Float64Array(uFaces), uShutY: new Float64Array(uFaces), uShutBy: new Float64Array(uFaces), uShutCount: 0,
+		vShut: new Int32Array(vFaces), vShutX: new Float64Array(vFaces), vShutY: new Float64Array(vFaces), vShutBy: new Float64Array(vFaces), vShutCount: 0,
+		uShutMark: new Uint8Array(uFaces), vShutMark: new Uint8Array(vFaces),
+		/** Where the particles were before they last moved (a step, or the spreading at the end of an update), for `keepOut` to see who went through a paddle. */
+		wasX: new Float64Array(CAPACITY), wasY: new Float64Array(CAPACITY),
+		/** The paddles near the cell or particle at hand (`narrowView`, `forgetBehind`): which, and where it lies along and across each. */
+		nearby: new Int32Array(MOST_PADDLES), nearAlong: new Float64Array(MOST_PADDLES), nearAcross: new Float64Array(MOST_PADDLES),
+		/** The cells that carry pressure and that the wheel sweeps, as places in the solver's list. */
+		slots: new Int32Array(N * N), sweeps: new Float64Array(N * N)
+	};
+	const facing = { d: 0, x: 0, y: 0 };
+	const spans = new Float64Array(2 * (MOST_PADDLES + 1));
+	const covering = { length: 0, moment: 0 };
+
+	/**
+	 * The wheel's face nearest a point, given in the wheel's own frame from the axle: into `facing` go how
+	 * far outside the wheel the point is (negative inside) and the outward normal there, in the same frame.
+	 */
+	function nearestFace(lx, ly) {
+		const R = wheel.radius, w = wheel.half, count = wheel.count, ex = wheel.ex, ey = wheel.ey;
+		const r = Math.sqrt(lx * lx + ly * ly);
+		let best = r - wheel.hub, nx = r > 1e-12 ? lx / r : 1, ny = r > 1e-12 ? ly / r : 0;
+		for (let k = 0; k < count; k += 1) {
+			// The paddle runs from the axle to its tip; its end at the axle lies in the hub.
+			const along = lx * ex[k] + ly * ey[k];
+			if (along <= 0) continue;
+			const side = ex[k] * ly - ey[k] * lx, across = (side < 0 ? -side : side) - w;
+			if (across >= best) continue;
+			const beyond = along - R;
+			if (beyond >= best) continue;
+			if (across <= 0 && beyond <= 0) {
+				// Inside this paddle: out by its side or by its tip, whichever is nearer.
+				if (across > beyond) { best = across; nx = side < 0 ? ey[k] : -ey[k]; ny = side < 0 ? -ex[k] : ex[k]; }
+				else { best = beyond; nx = ex[k]; ny = ey[k]; }
+			} else {
+				const ox = beyond > 0 ? beyond : 0, oy = across > 0 ? across : 0, away = Math.sqrt(ox * ox + oy * oy);
+				if (away >= best) continue;
+				best = away;
+				const oys = side < 0 ? -oy : oy;
+				nx = (ox * ex[k] - oys * ey[k]) / away; ny = (ox * ey[k] + oys * ex[k]) / away;
+			}
+		}
+		facing.d = best; facing.x = nx; facing.y = ny;
+	}
+
+	/**
+	 * The part of a grid face the wheel covers. `fixed` is the face's place across its own length, `lo`
+	 * and `hi` are its ends along it, all measured from the axle; `upright` says the face stands upright
+	 * (it carries the horizontal velocity). Into `covering` go the covered length and its first moment
+	 * about the axle, the integral of the place along the face over the covered part.
+	 */
+	function cover(fixed, lo, hi, upright) {
+		const R = wheel.radius, w = wheel.half;
+		const closest = lo > 0 ? lo : hi < 0 ? hi : 0;
+		covering.length = 0; covering.moment = 0;
+		if (fixed * fixed + closest * closest >= wheel.outer * wheel.outer) return;
+		let count = 0;
+		const hub2 = wheel.hub * wheel.hub - fixed * fixed;
+		if (hub2 > 0) {
+			const half = Math.sqrt(hub2), a = lo > -half ? lo : -half, b = hi < half ? hi : half;
+			if (b > a) { spans[0] = a; spans[1] = b; count = 1; }
+		}
+		const middle = 0.5 * (lo + hi), halfLength = 0.5 * (hi - lo);
+		for (let k = 0; k < wheel.count; k += 1) {
+			const ex = wheel.dx[k], ey = wheel.dy[k];
+			// Along the paddle and across it the place t on the face lies at aA + t bA and aB + t bB.
+			const aA = upright ? fixed * ex : fixed * ey, bA = upright ? ey : ex, aB = upright ? -fixed * ey : fixed * ex, bB = upright ? ex : -ey;
+			const reachB = halfLength * (bB < 0 ? -bB : bB), midB = aB + middle * bB;
+			if (midB > w + reachB || midB < -w - reachB) continue;
+			const reachA = halfLength * (bA < 0 ? -bA : bA), midA = aA + middle * bA;
+			if (midA > R + reachA || midA < -reachA) continue;
+			let a = lo, b = hi;
+			if (bA > 1e-12) { const from = -aA / bA, to = (R - aA) / bA; if (from > a) a = from; if (to < b) b = to; }
+			else if (bA < -1e-12) { const from = (R - aA) / bA, to = -aA / bA; if (from > a) a = from; if (to < b) b = to; }
+			else if (aA < 0 || aA > R) continue;
+			if (bB > 1e-12) { const from = (-w - aB) / bB, to = (w - aB) / bB; if (from > a) a = from; if (to < b) b = to; }
+			else if (bB < -1e-12) { const from = (w - aB) / bB, to = (-w - aB) / bB; if (from > a) a = from; if (to < b) b = to; }
+			else if (aB < -w || aB > w) continue;
+			if (!(b > a)) continue;
+			// Kept in the order of their starts.
+			let at = count;
+			while (at > 0 && spans[2 * at - 2] > a) { spans[2 * at] = spans[2 * at - 2]; spans[2 * at + 1] = spans[2 * at - 1]; at -= 1; }
+			spans[2 * at] = a; spans[2 * at + 1] = b; count += 1;
+		}
+		if (count === 0) return;
+		let length = 0, moment = 0, from = spans[0], to = spans[1];
+		for (let m = 1; m < count; m += 1) {
+			if (spans[2 * m] > to) { length += to - from; moment += 0.5 * (to * to - from * from); from = spans[2 * m]; to = spans[2 * m + 1]; }
+			else if (spans[2 * m + 1] > to) to = spans[2 * m + 1];
+		}
+		covering.length = length + to - from; covering.moment = moment + 0.5 * (to * to - from * from);
+	}
+
+	/** Takes the wheel off the grids: the cells it lay over are the outer wall's alone again. */
+	function liftWheel() {
+		if (!wheel.laid) return;
+		const { uOpen, vOpen, uPerOpen, vPerOpen, inside, room, uOwn, vOwn, insideOwn, roomOwn } = wall;
+		const { i0, i1, j0, j1, uSweep, vSweep, s, reach, mark, covered } = wheel;
+		for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1 + 1; i += 1) { const k = j * (N + 1) + i; uOpen[k] = uOwn[k]; uPerOpen[k] = uOwn[k] > 0 ? 1 / uOwn[k] : 0; uSweep[k] = 0; }
+		for (let j = j0; j <= j1 + 1; j += 1) for (let i = i0; i <= i1; i += 1) { const k = j * N + i; vOpen[k] = vOwn[k]; vPerOpen[k] = vOwn[k] > 0 ? 1 / vOwn[k] : 0; vSweep[k] = 0; }
+		for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; inside[c] = insideOwn[c]; room[c] = roomOwn[c]; s[c] = 0; }
+		for (let j = j0 > 0 ? j0 - 1 : 0; j <= j1 + 1 && j < N; j += 1) for (let i = i0 > 0 ? i0 - 1 : 0; i <= i1 + 1 && i < N; i += 1) { reach[j * N + i] = 1; mark[j * N + i] = 1; }
+		for (let b = 4 * j0; b < 4 * j1 + 4; b += 1) covered.fill(0, b * FINER + 4 * i0, b * FINER + 4 * i1 + 4);
+		for (let m = 0; m < wheel.uShutCount; m += 1) wheel.uShutMark[wheel.uShut[m]] = 0;
+		for (let m = 0; m < wheel.vShutCount; m += 1) wheel.vShutMark[wheel.vShut[m]] = 0;
+		wheel.uShutCount = 0; wheel.vShutCount = 0;
+		wheel.laid = false;
+	}
+
+	/** Marks the quarter-cell samples that a paddle or the hub covers (by how much, at its edge), within the cells the wheel lies over. */
+	function paint(fromX, toX, fromY, toY, k) {
+		const { covered, i0, i1, j0, j1 } = wheel;
+		const quarter = 0.25 * H, perQuarter = 4 * PER_H, cx = wheel.x, cy = wheel.y, R = wheel.radius, w = wheel.half, hub = wheel.hub;
+		let a0 = Math.floor((cx + fromX - quarter) * perQuarter - 0.5), a1 = Math.ceil((cx + toX + quarter) * perQuarter - 0.5), b0 = Math.floor((cy + fromY - quarter) * perQuarter - 0.5), b1 = Math.ceil((cy + toY + quarter) * perQuarter - 0.5);
+		if (a0 < 4 * i0) a0 = 4 * i0; if (a1 > 4 * i1 + 3) a1 = 4 * i1 + 3; if (b0 < 4 * j0) b0 = 4 * j0; if (b1 > 4 * j1 + 3) b1 = 4 * j1 + 3;
+		const ex = k < 0 ? 0 : wheel.dx[k], ey = k < 0 ? 0 : wheel.dy[k];
+		for (let b = b0; b <= b1; b += 1) {
+			const ry = (b + 0.5) * quarter - cy;
+			for (let a = a0; a <= a1; a += 1) {
+				const rx = (a + 0.5) * quarter - cx;
+				let outside;
+				if (k < 0) outside = Math.sqrt(rx * rx + ry * ry) - hub;
+				else {
+					const along = rx * ex + ry * ey, side = ex * ry - ey * rx, across = (side < 0 ? -side : side) - w, beyond = along - R;
+					outside = across > beyond ? across : beyond;
+					if (-along > outside) outside = -along;
+				}
+				const share = 0.5 - outside * perQuarter;
+				if (share > covered[b * FINER + a]) covered[b * FINER + a] = share > 1 ? 1 : share;
+			}
+		}
+	}
+
+	/**
+	 * Lays the wheel, as it stands now, over the grids: the faces' open shares and what their closed
+	 * parts sweep, the cells' room, and the share of each cell's view that is not wheel.
+	 */
+	function shapeWheel() {
+		liftWheel();
+		const { uOpen, vOpen, uPerOpen, vPerOpen, inside, room, uOwn, vOwn, roomOwn } = wall;
+		const { uSweep, vSweep, s, reach, covered, ex, ey, dx, dy } = wheel;
+		const cx = wheel.x, cy = wheel.y, R = wheel.radius, w = wheel.half, cos = wheel.cos, sin = wheel.sin, quarter = 0.25 * H;
+		for (let k = 0; k < wheel.count; k += 1) { dx[k] = ex[k] * cos - ey[k] * sin; dy[k] = ex[k] * sin + ey[k] * cos; }
+		const span = wheel.outer + quarter;
+		const i0 = Math.max(0, Math.floor((cx - span) * PER_H)), i1 = Math.min(N - 1, Math.floor((cx + span) * PER_H));
+		const j0 = Math.max(0, Math.floor((cy - span) * PER_H)), j1 = Math.min(N - 1, Math.floor((cy + span) * PER_H));
+		wheel.i0 = i0; wheel.i1 = i1; wheel.j0 = j0; wheel.j1 = j1; wheel.laid = true;
+		let uShutCount = 0, vShutCount = 0;
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1 + 1; i += 1) {
+				const k = j * (N + 1) + i, lo = j * H - cy, hi = lo + H, fixed = i * H - cx;
+				cover(fixed, lo, hi, true);
+				if (covering.length === 0) continue;
+				// A sliver of a face carries no flow worth having: the wheel then closes the face whole, and sweeps with all of it.
+				let open = 1 - covering.length * PER_H, moment = covering.moment;
+				if (open < 0.1) {
+					open = 0; moment = 0.5 * (hi * hi - lo * lo);
+					const mid = lo + 0.5 * H;
+					nearestFace(fixed * cos + mid * sin, mid * cos - fixed * sin);
+					wheel.uShut[uShutCount] = k; wheel.uShutX[uShutCount] = facing.x * cos - facing.y * sin; wheel.uShutY[uShutCount] = facing.x * sin + facing.y * cos; uShutCount += 1;
+					wheel.uShutMark[k] = 1;
+				}
+				const share = uOwn[k] * open;
+				uOpen[k] = share < 0.1 ? 0 : share; uPerOpen[k] = share < 0.1 ? 0 : 1 / share;
+				uSweep[k] = -moment * PER_H * PER_H;
+			}
+		}
+		for (let j = j0; j <= j1 + 1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const k = j * N + i, lo = i * H - cx, hi = lo + H, fixed = j * H - cy;
+				cover(fixed, lo, hi, false);
+				if (covering.length === 0) continue;
+				let open = 1 - covering.length * PER_H, moment = covering.moment;
+				if (open < 0.1) {
+					open = 0; moment = 0.5 * (hi * hi - lo * lo);
+					const mid = lo + 0.5 * H;
+					nearestFace(mid * cos + fixed * sin, fixed * cos - mid * sin);
+					wheel.vShut[vShutCount] = k; wheel.vShutX[vShutCount] = facing.x * cos - facing.y * sin; wheel.vShutY[vShutCount] = facing.x * sin + facing.y * cos; vShutCount += 1;
+					wheel.vShutMark[k] = 1;
+				}
+				const share = vOwn[k] * open;
+				vOpen[k] = share < 0.1 ? 0 : share; vPerOpen[k] = share < 0.1 ? 0 : 1 / share;
+				vSweep[k] = moment * PER_H * PER_H;
+			}
+		}
+		wheel.uShutCount = uShutCount; wheel.vShutCount = vShutCount;
+		if (wheel.thin) shutAcross();
+		paint(-wheel.hub, wheel.hub, -wheel.hub, wheel.hub, -1);
+		for (let k = 0; k < wheel.count; k += 1) {
+			const tipX = R * dx[k], tipY = R * dy[k], wideX = w * (dy[k] < 0 ? -dy[k] : dy[k]), wideY = w * (dx[k] < 0 ? -dx[k] : dx[k]);
+			paint((tipX < 0 ? tipX : 0) - wideX, (tipX > 0 ? tipX : 0) + wideX, (tipY < 0 ? tipY : 0) - wideY, (tipY > 0 ? tipY : 0) + wideY, k);
+		}
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const c = j * N + i;
+				inside[c] = uOpen[j * (N + 1) + i] + uOpen[j * (N + 1) + i + 1] + vOpen[j * N + i] + vOpen[(j + 1) * N + i] > 0 ? 1 : 0;
+				let solid = 0;
+				for (let b = 4 * j; b < 4 * j + 4; b += 1) for (let a = 4 * i; a < 4 * i + 4; a += 1) solid += covered[b * FINER + a];
+				room[c] = roomOwn[c] * (1 - solid / 16);
+				s[c] = uSweep[j * (N + 1) + i + 1] - uSweep[j * (N + 1) + i] + vSweep[(j + 1) * N + i] - vSweep[j * N + i];
+			}
+		}
+		// What a cell looks at for its filling is a tent two cells wide; past the box's edge it sees the box mirrored.
+		for (let j = j0 > 0 ? j0 - 1 : 0; j <= j1 + 1 && j < N; j += 1) {
+			for (let i = i0 > 0 ? i0 - 1 : 0; i <= i1 + 1 && i < N; i += 1) {
+				let solid = 0;
+				for (let b = 0; b < 8; b += 1) {
+					let row = 4 * j - 2 + b;
+					if (row < 0) row = -1 - row; else if (row >= FINER) row = 2 * FINER - 1 - row;
+					let line = 0;
+					for (let a = 0; a < 8; a += 1) {
+						let column = 4 * i - 2 + a;
+						if (column < 0) column = -1 - column; else if (column >= FINER) column = 2 * FINER - 1 - column;
+						line += TENT[a] * covered[row * FINER + column];
+					}
+					solid += TENT[b] * line;
+				}
+				reach[j * N + i] = 1 - solid / 16;
+			}
+		}
+		if (wheel.thin) narrowView();
+	}
+
+	/**
+	 * A thin paddle as a sheet along its middle, from the axle to the tip: closes whole every face whose two
+	 * cells have their centres on different sides of it, with the sheet between the two. The sheet passes
+	 * between two neighbouring centres once in every row of cells it runs through (a face of the horizontal
+	 * velocity) and once in every column (one of the vertical), so each paddle closes a staircase of faces:
+	 * liquid that goes from cell to cell cannot get to the other side but past the tip. Such a face sweeps
+	 * with all of itself, as the faces do that the wheel covers but for a sliver.
+	 *   A centre that lies on the sheet counts as on the side where `across` is negative, here and wherever
+	 * else a side is asked for (`narrowView`, `forgetBehind`): the three have to agree, or a cell would
+	 * count as its own the liquid of a side it has no open face to.
+	 *   The staircase changes a face at a time as the wheel turns, where a thick paddle's shares change
+	 * smoothly. A wheel at rest can stand right where a centre changes sides, and trembles there (0.1 to
+	 * 0.2 rad/s, in place) while a cell at a paddle in the liquid's surface is liquid at one step and air
+	 * at the next. (Tried against it: a centre inside a paddle kept its side until the paddle had passed
+	 * it with all its thickness. That cell was quiet, but a wheel of four paddles half in water then swung
+	 * to and fro at 3 rad/s without end, where it had trembled at 0.3; taken out again, record 26.)
+	 */
+	function shutAcross() {
+		const { uOpen, vOpen, uPerOpen, vPerOpen } = wall;
+		const { uSweep, vSweep, uShut, vShut, uShutX, uShutY, vShutX, vShutY, uShutMark, vShutMark, dx, dy, i0, i1, j0, j1 } = wheel;
+		const cx = wheel.x, cy = wheel.y, R = wheel.radius;
+		let uShutCount = wheel.uShutCount, vShutCount = wheel.vShutCount;
+		for (let k = 0; k < wheel.count; k += 1) {
+			const ex = dx[k], ey = dy[k], tipX = cx + R * ex, tipY = cy + R * ey;
+			// The cells whose centres lie about the sheet, one more on every side.
+			let a0 = Math.floor((cx < tipX ? cx : tipX) * PER_H - 0.5), a1 = Math.ceil((cx < tipX ? tipX : cx) * PER_H - 0.5) + 1;
+			let b0 = Math.floor((cy < tipY ? cy : tipY) * PER_H - 0.5), b1 = Math.ceil((cy < tipY ? tipY : cy) * PER_H - 0.5) + 1;
+			if (a0 < i0) a0 = i0; if (a1 > i1) a1 = i1; if (b0 < j0) b0 = j0; if (b1 > j1) b1 = j1;
+			for (let j = b0; j <= b1; j += 1) {
+				const py = (j + 0.5) * H - cy;
+				for (let i = a0; i <= a1; i += 1) {
+					const px = (i + 0.5) * H - cx, across = ex * py - ey * px, along = px * ex + py * ey;
+					if (i > a0) {
+						// The face to the left: between this cell and the one before it in the row.
+						const qx = (i - 0.5) * H - cx, other = ex * py - ey * qx;
+						if ((other > 0) !== (across > 0)) {
+							const at = along + (across / (across - other)) * (qx * ex + py * ey - along), m = j * (N + 1) + i;
+							if (at >= 0 && at <= R && !uShutMark[m]) {
+								const lo = j * H - cy, hi = lo + H;
+								uOpen[m] = 0; uPerOpen[m] = 0; uSweep[m] = -(0.5 * (hi * hi - lo * lo)) * PER_H * PER_H;
+								uShut[uShutCount] = m; uShutX[uShutCount] = -ey; uShutY[uShutCount] = ex; uShutCount += 1; uShutMark[m] = 1;
+							}
+						}
+					}
+					if (j > b0) {
+						// The face below: between this cell and the one under it.
+						const qy = (j - 0.5) * H - cy, other = ex * qy - ey * px;
+						if ((other > 0) !== (across > 0)) {
+							const at = along + (across / (across - other)) * (px * ex + qy * ey - along), m = j * N + i;
+							if (at >= 0 && at <= R && !vShutMark[m]) {
+								const lo = i * H - cx, hi = lo + H;
+								vOpen[m] = 0; vPerOpen[m] = 0; vSweep[m] = 0.5 * (hi * hi - lo * lo) * PER_H * PER_H;
+								vShut[vShutCount] = m; vShutX[vShutCount] = -ey; vShutY[vShutCount] = ex; vShutCount += 1; vShutMark[m] = 1;
+							}
+						}
+					}
+				}
+			}
+		}
+		wheel.uShutCount = uShutCount; wheel.vShutCount = vShutCount;
+	}
+
+	/**
+	 * Takes out of a cell's view what lies behind a thin paddle: a quarter-cell sample on the other side
+	 * of the paddle's sheet from the cell's centre, with the sheet between the two. The cell does not count
+	 * the particles there either (`forgetBehind`), so its filling stays that of its own side: without
+	 * this, liquid on one side of a paddle and air on the other read as half a filling on both.
+	 */
+	function narrowView() {
+		const { reach, covered, dx, dy, nearby, nearAlong, nearAcross, i0, i1, j0, j1 } = wheel;
+		const cx = wheel.x, cy = wheel.y, R = wheel.radius, count = wheel.count, quarter = 0.25 * H;
+		for (let j = j0 > 0 ? j0 - 1 : 0; j <= j1 + 1 && j < N; j += 1) {
+			for (let i = i0 > 0 ? i0 - 1 : 0; i <= i1 + 1 && i < N; i += 1) {
+				// The paddles whose sheet passes through what the cell looks at: a square of two cells about its centre.
+				const px = (i + 0.5) * H - cx, py = (j + 0.5) * H - cy;
+				let near = 0;
+				for (let k = 0; k < count; k += 1) {
+					const ex = dx[k], ey = dy[k], across = ex * py - ey * px, wide = H * ((ex < 0 ? -ex : ex) + (ey < 0 ? -ey : ey));
+					if (across >= wide || across <= -wide) continue;
+					const along = px * ex + py * ey;
+					if (along <= -wide || along >= R + wide) continue;
+					nearby[near] = k; nearAlong[near] = along; nearAcross[near] = across; near += 1;
+				}
+				if (near === 0) continue;
+				let hidden = 0;
+				for (let b = 0; b < 8; b += 1) {
+					let row = 4 * j - 2 + b;
+					if (row < 0) row = -1 - row; else if (row >= FINER) row = 2 * FINER - 1 - row;
+					const sy = (row + 0.5) * quarter - cy;
+					for (let a = 0; a < 8; a += 1) {
+						let column = 4 * i - 2 + a;
+						if (column < 0) column = -1 - column; else if (column >= FINER) column = 2 * FINER - 1 - column;
+						const open = 1 - covered[row * FINER + column];
+						if (open <= 0) continue;
+						const sx = (column + 0.5) * quarter - cx;
+						for (let e = 0; e < near; e += 1) {
+							const k = nearby[e], across = dx[k] * sy - dy[k] * sx, from = nearAcross[e];
+							if ((across > 0) === (from > 0)) continue;
+							const at = nearAlong[e] + (from / (from - across)) * (sx * dx[k] + sy * dy[k] - nearAlong[e]);
+							if (at < 0 || at > R) continue;
+							hidden += TENT[b] * TENT[a] * open;
+							break;
+						}
+					}
+				}
+				const left = reach[j * N + i] - hidden / 16;
+				reach[j * N + i] = left > 0 ? left : 0;
+			}
+		}
+	}
+
+	/**
+	 * Takes back, from the cells' filling and weight, what the particles gave to cells on the other side of
+	 * a thin paddle (see `narrowView`): a particle gives to the four cells whose centres surround it
+	 * (`scatter`), and a cell whose centre lies across the paddle's sheet from the particle is not to count it.
+	 */
+	function forgetBehind(n) {
+		const { x, y, density } = particles;
+		const { dx, dy } = wheel;
+		const cellFill = cells.fill, cellMass = cells.mass, share = 1 / PER_CELL;
+		const cx = wheel.x, cy = wheel.y, R = wheel.radius, count = wheel.count, reach2 = (wheel.outer + 1.5 * H) ** 2;
+		let taken = false;
+		for (let p = 0; p < n; p += 1) {
+			const rx = x[p] - cx, ry = y[p] - cy;
+			if (rx * rx + ry * ry >= reach2) continue;
+			let hide00 = false, hide10 = false, hide01 = false, hide11 = false, any = false;
+			// The cells' centres as `scatter` has them.
+			const hx = x[p] * PER_H - 0.5, hy = y[p] * PER_H - 0.5, hi = Math.floor(hx), hj = Math.floor(hy), tx = hx - hi, ty = hy - hj;
+			const c0 = hi < 0 ? 0 : hi, c1 = hi + 1 > N - 1 ? N - 1 : hi + 1, r0 = hj < 0 ? 0 : hj, r1 = hj + 1 > N - 1 ? N - 1 : hj + 1;
+			const px0 = (c0 + 0.5) * H - cx, px1 = (c1 + 0.5) * H - cx, py0 = (r0 + 0.5) * H - cy, py1 = (r1 + 0.5) * H - cy;
+			for (let k = 0; k < count; k += 1) {
+				const ex = dx[k], ey = dy[k], across = ex * ry - ey * rx, wide = H * ((ex < 0 ? -ex : ex) + (ey < 0 ? -ey : ey));
+				if (across >= wide || across <= -wide) continue;
+				const along = rx * ex + ry * ey;
+				if (along <= -wide || along >= R + wide) continue;
+				const side = across > 0;
+				// Each centre in turn: across the sheet from the particle, with the sheet between the two?
+				let other = ex * py0 - ey * px0;
+				if (!hide00 && (other > 0) !== side) { const at = along + (across / (across - other)) * (px0 * ex + py0 * ey - along); if (at >= 0 && at <= R) { hide00 = true; any = true; } }
+				other = ex * py0 - ey * px1;
+				if (!hide10 && (other > 0) !== side) { const at = along + (across / (across - other)) * (px1 * ex + py0 * ey - along); if (at >= 0 && at <= R) { hide10 = true; any = true; } }
+				other = ex * py1 - ey * px0;
+				if (!hide01 && (other > 0) !== side) { const at = along + (across / (across - other)) * (px0 * ex + py1 * ey - along); if (at >= 0 && at <= R) { hide01 = true; any = true; } }
+				other = ex * py1 - ey * px1;
+				if (!hide11 && (other > 0) !== side) { const at = along + (across / (across - other)) * (px1 * ex + py1 * ey - along); if (at >= 0 && at <= R) { hide11 = true; any = true; } }
+			}
+			if (!any) continue;
+			taken = true;
+			const rho = density[p];
+			if (hide00) { const w = (1 - tx) * (1 - ty) * share; cellFill[r0 * N + c0] -= w; cellMass[r0 * N + c0] -= w * rho; }
+			if (hide10) { const w = tx * (1 - ty) * share; cellFill[r0 * N + c1] -= w; cellMass[r0 * N + c1] -= w * rho; }
+			if (hide01) { const w = (1 - tx) * ty * share; cellFill[r1 * N + c0] -= w; cellMass[r1 * N + c0] -= w * rho; }
+			if (hide11) { const w = tx * ty * share; cellFill[r1 * N + c1] -= w; cellMass[r1 * N + c1] -= w * rho; }
+		}
+		if (!taken) return;
+		// Taking back what was added leaves crumbs of rounding where nothing is left: a filling of 1e-17 with a
+		// weight of its own, whose quotient (the cell's density) is anything at all. An empty cell is empty.
+		const a0 = wheel.i0 > 0 ? wheel.i0 - 1 : 0, a1 = wheel.i1 < N - 1 ? wheel.i1 + 1 : N - 1, b0 = wheel.j0 > 0 ? wheel.j0 - 1 : 0, b1 = wheel.j1 < N - 1 ? wheel.j1 + 1 : N - 1;
+		for (let j = b0; j <= b1; j += 1) for (let i = a0; i <= a1; i += 1) { const c = j * N + i; if (cellFill[c] < 1e-9) { cellFill[c] = 0; cellMass[c] = 0; } }
+	}
+
+	/**
+	 * Next to the wheel a cell's share of the liquid falls short, because part of what the cell looks at
+	 * is wheel, and would read as a free surface. The outer walls mirror the liquid (see `mirrorFill`);
+	 * here the share is taken of the part that is not wheel, which comes to the same.
+	 *   A cell that sees little open space sees few particles, and its share of them alone is rough: with
+	 * a third of its view open it came out under one half, which reads as air, once in sixty steps beside
+	 * a turning wheel, and the liquid around it rushed into the hole at three times the wheel's speed. Such
+	 * a cell pools what it and its four neighbours see. Cells that see almost nothing but wheel take the
+	 * mean of their neighbours, so that the spreading of the particles (`settle`) finds no surface along a
+	 * wheel that stands in liquid.
+	 */
+	function fillAtWheel() {
+		const { reach, mark, fillNext, massNext } = wheel;
+		const fill = cells.fill, mass = cells.mass;
+		const a0 = wheel.i0 > 0 ? wheel.i0 - 1 : 0, a1 = wheel.i1 < N - 1 ? wheel.i1 + 1 : N - 1, b0 = wheel.j0 > 0 ? wheel.j0 - 1 : 0, b1 = wheel.j1 < N - 1 ? wheel.j1 + 1 : N - 1;
+		// Across a thin paddle the neighbour is on the other side: a cell pools only with those it has an open face to.
+		const thin = wheel.thin, uOpen = wall.uOpen, vOpen = wall.vOpen;
+		let buried = 0;
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				if (reach[c] >= WHEEL_SEES) { mark[c] = 1; continue; }
+				let open = reach[c], sum = fill[c], heavy = mass[c];
+				if (i > 0 && (!thin || uOpen[j * (N + 1) + i] > 0)) { open += reach[c - 1]; sum += fill[c - 1]; heavy += mass[c - 1]; }
+				if (i < N - 1 && (!thin || uOpen[j * (N + 1) + i + 1] > 0)) { open += reach[c + 1]; sum += fill[c + 1]; heavy += mass[c + 1]; }
+				if (j > 0 && (!thin || vOpen[j * N + i] > 0)) { open += reach[c - N]; sum += fill[c - N]; heavy += mass[c - N]; }
+				if (j < N - 1 && (!thin || vOpen[(j + 1) * N + i] > 0)) { open += reach[c + N]; sum += fill[c + N]; heavy += mass[c + N]; }
+				if (open < WHEEL_POOL) { mark[c] = 0; buried += 1; }
+				else { fillNext[c] = sum / open; massNext[c] = heavy / open; mark[c] = 2; }
+			}
+		}
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				if (mark[c] === 1 && reach[c] < 1) { const scale = 1 / reach[c]; fill[c] *= scale; mass[c] *= scale; }
+			}
+		}
+		for (let j = b0; j <= b1; j += 1) for (let i = a0; i <= a1; i += 1) { const c = j * N + i; if (mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; } }
+		for (let sweep = 0; sweep < 2 && buried > 0; sweep += 1) {
+			for (let j = b0; j <= b1; j += 1) {
+				for (let i = a0; i <= a1; i += 1) {
+					const c = j * N + i;
+					if (mark[c] !== 0) continue;
+					let sum = 0, heavy = 0, total = 0;
+					if (i > 0 && mark[c - 1] === 1 && (!thin || uOpen[j * (N + 1) + i] > 0)) { sum += fill[c - 1]; heavy += mass[c - 1]; total += 1; }
+					if (i < N - 1 && mark[c + 1] === 1 && (!thin || uOpen[j * (N + 1) + i + 1] > 0)) { sum += fill[c + 1]; heavy += mass[c + 1]; total += 1; }
+					if (j > 0 && mark[c - N] === 1 && (!thin || vOpen[j * N + i] > 0)) { sum += fill[c - N]; heavy += mass[c - N]; total += 1; }
+					if (j < N - 1 && mark[c + N] === 1 && (!thin || vOpen[(j + 1) * N + i] > 0)) { sum += fill[c + N]; heavy += mass[c + N]; total += 1; }
+					if (total === 0) continue;
+					fillNext[c] = sum / total; massNext[c] = heavy / total; mark[c] = 2;
+				}
+			}
+			for (let j = b0; j <= b1; j += 1) for (let i = a0; i <= a1; i += 1) { const c = j * N + i; if (mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; buried -= 1; } }
+		}
+	}
+
+	/**
+	 * The faces the wheel closes hold what the liquid next to them does (see `extend`), for the particles
+	 * at the wheel to read. As at the round wall (`slideAlongWall`), what crosses the wheel's face is
+	 * taken out of them, here measured against the wheel's own movement: the particles slide along a
+	 * paddle and move with it.
+	 */
+	function slideAlongWheel() {
+		const { uShut, uShutX, uShutY, uShutBy, vShut, vShutX, vShutY, vShutBy, uShutCount, vShutCount } = wheel;
+		const u = U.value, v = V.value, cx = wheel.x, cy = wheel.y, speed = wheel.speed;
+		for (let m = 0; m < uShutCount; m += 1) {
+			const k = uShut[m], i = k % (N + 1), j = (k - i) / (N + 1), a = i > 0 ? i - 1 : 0, b = i < N ? i : N - 1;
+			const rx = i * H - cx, ry = (j + 0.5) * H - cy;
+			const into = (u[k] + speed * ry) * uShutX[m] + (0.25 * (v[j * N + a] + v[j * N + b] + v[(j + 1) * N + a] + v[(j + 1) * N + b]) - speed * rx) * uShutY[m];
+			uShutBy[m] = into * uShutX[m];
+		}
+		for (let m = 0; m < vShutCount; m += 1) {
+			const k = vShut[m], i = k % N, j = (k - i) / N, a = (j > 0 ? j - 1 : 0) * (N + 1) + i, b = (j < N ? j : N - 1) * (N + 1) + i;
+			const rx = (i + 0.5) * H - cx, ry = j * H - cy;
+			const into = (0.25 * (u[a] + u[a + 1] + u[b] + u[b + 1]) + speed * ry) * vShutX[m] + (v[k] - speed * rx) * vShutY[m];
+			vShutBy[m] = into * vShutY[m];
+		}
+		for (let m = 0; m < uShutCount; m += 1) u[uShut[m]] -= uShutBy[m];
+		for (let m = 0; m < vShutCount; m += 1) v[vShut[m]] -= vShutBy[m];
+	}
+
+	/**
+	 * Turns the wheel by its speed times `dt`. The turn is the rational rotation with tangent of half
+	 * the angle `speed dt / 2`: an exact rotation, short of the true angle by its cube over 12.
+	 */
+	function turnWheel(dt) {
+		const t = 0.5 * wheel.speed * dt, scale = 1 / (1 + t * t);
+		const cos = ((1 - t * t) * wheel.cos - 2 * t * wheel.sin) * scale, sin = (2 * t * wheel.cos + (1 - t * t) * wheel.sin) * scale;
+		const length = Math.sqrt(cos * cos + sin * sin);
+		wheel.cos = cos / length; wheel.sin = sin / length;
+		wheel.turned += wheel.speed * dt;
+	}
+
+	/**
+	 * Keeps the particles out of the wheel. A particle found inside it is put back on the wheel's
+	 * nearest face and loses what speed it had into that face, measured against the wheel's movement.
+	 *   After a step (`mode` 0): `cos0`, `sin0` is how the wheel stood before the step, and `wheel.wasX`,
+	 * `wasY` where the particles were. A particle that has crossed the middle of a paddle within the step
+	 * (a drop falling at a metre a second moves as far in a step as a paddle is thick) is put back on the
+	 * side it came from. What the particles lose, the wheel gains: one after the other they push a free
+	 * wheel, each by what a collision of the two would give.
+	 *   (Until record 26 the place before the step was reckoned back from the particle's velocity. But a
+	 * particle moves with what the grid holds half a step ahead of it, not with its own velocity, and the
+	 * two differ most right at a wall: a particle could go 3 mm into a paddle while its velocity said 1 mm.
+	 * In a paddle 8 mm thick the nearest face was still the one it came by; through one of 3 mm, a dozen
+	 * particles in six seconds of hard shaking came out on the other side.)
+	 *   A drop that lies on a face (closer than particles settle, in a cell the pressure does not hold) loses
+	 * its speed into the face as well, though it is not in the wheel. Nothing else takes it: such a drop is
+	 * moved by what the grid holds half a step ahead of it, which is the wheel's face and stands still, while
+	 * its own velocity took gravity's pull at every step and handed it to the faces above it. Left alone,
+	 * a drop on a level paddle of a wheel that did not turn stood where it was at ever greater speed, the
+	 * steps shrank with it, and after five seconds the update gave up (record 26). Such a drop also gives up
+	 * the velocity field it carried from the grid (its gradients): two drops side by side on a paddle
+	 * otherwise kept a field that ran against itself between them, each at 1 to 2 m/s towards the other and
+	 * neither moving, because the grid half a step ahead of each was where that field is zero.
+	 *   After the particles were spread (`mode` 1): one closer to the wheel than half the rest distance is
+	 * also pushed off it, as its own image in a wall pushes a particle off the wall (`settle`). One that the
+	 * spreading pushed across the middle of a paddle goes back to its side, as after a step.
+	 *   When the wheel is set (`mode` 2): out of it, and no more.
+	 */
+	function keepOut(dt, cos0, sin0, mode) {
+		const { x, y, vx, vy, cux, cuy, cvx, cvy, density } = particles;
+		const { wasX, wasY } = wheel;
+		const n = particles.n, cx = wheel.x, cy = wheel.y, R = wheel.radius, w = wheel.half, count = wheel.count, ex = wheel.ex, ey = wheel.ey;
+		const cos1 = wheel.cos, sin1 = wheel.sin, free = wheel.free && mode === 0, inertia = wheel.inertia;
+		const rest = options.separation * SPACING, soft = mode === 1 ? 0.5 * rest : 0, strength = options.separationStrength;
+		// (The corners of a paddle's tip lie a little further from the axle than `radius`: `outer`.)
+		const skin = mode === 0 ? Math.max(0.5 * rest, 0.25 * SPACING) : 0, fluid = cells.fluid;
+		const outer2 = (wheel.outer + (soft > skin ? soft : skin)) ** 2, reach = wheel.outer + (mode === 0 ? 2 * H : SPACING), reach2 = reach * reach, far2 = w * w;
+		const edge = 1e-6, top = SIZE - edge, rim = RADIUS - edge, rim2 = rim * rim, round = wall.round;
+		let speed = wheel.speed, struck = 0;
+		for (let p = 0; p < n; p += 1) {
+			const rx = x[p] - cx, ry = y[p] - cy;
+			if (rx * rx + ry * ry >= reach2) continue;
+			let lx = rx * cos1 + ry * sin1, ly = ry * cos1 - rx * sin1, nx = 0, ny = 0, hit = false, moved = false, lying = false;
+			if (mode !== 2) {
+				// Where the particle was before it moved, in the frame the wheel had then: in that frame the wheel stands still.
+				const bx = wasX[p] - cx, by = wasY[p] - cy, ox = bx * cos0 + by * sin0, oy = by * cos0 - bx * sin0;
+				const mx = lx - ox, my = ly - oy;
+				if (mx * mx + my * my >= far2) {
+					for (let k = 0; k < count; k += 1) {
+						const before = ex[k] * oy - ey[k] * ox, after = ex[k] * ly - ey[k] * lx;
+						if ((before > 0) === (after > 0)) continue;
+						const alongBefore = ox * ex[k] + oy * ey[k], alongAfter = lx * ex[k] + ly * ey[k];
+						const at = alongBefore + (before / (before - after)) * (alongAfter - alongBefore);
+						if (at <= 0 || at >= R) continue;
+						const side = before > 0 ? 1 : -1, along = alongAfter > 0 && alongAfter < R ? alongAfter : at;
+						nx = -side * ey[k]; ny = side * ex[k];
+						lx = along * ex[k] + w * nx; ly = along * ey[k] + w * ny;
+						hit = true; moved = true;
+						break;
+					}
+				}
+			}
+			// Out of a paddle may still be in the hub or in the next paddle: twice.
+			if (!moved && rx * rx + ry * ry >= outer2) continue;
+			for (let pass = 0; pass < 2; pass += 1) {
+				nearestFace(lx, ly);
+				const d = facing.d;
+				if (d >= 0) {
+					if (pass === 0 && d < soft) { const out = strength * (0.5 * rest - d); lx += out * facing.x; ly += out * facing.y; moved = true; }
+					else if (pass === 0 && d < skin && !hit) {
+						const i = Math.floor(x[p] * PER_H), j = Math.floor(y[p] * PER_H);
+						if (!fluid[(j > N - 1 ? N - 1 : j) * N + (i > N - 1 ? N - 1 : i)]) { nx = facing.x; ny = facing.y; hit = true; lying = true; }
+					}
+					break;
+				}
+				lx -= d * facing.x; ly -= d * facing.y; nx = facing.x; ny = facing.y; hit = true; moved = true;
+			}
+			if (!moved && !lying) continue;
+			let wx = lx * cos1 - ly * sin1, wy = lx * sin1 + ly * cos1;
+			let px = cx + wx, py = cy + wy;
+			if (moved) {
+				if (round) { const ox = px - CENTRE, oy = py - CENTRE, o2 = ox * ox + oy * oy; if (o2 > rim2) { const back = rim / Math.sqrt(o2); px = CENTRE + ox * back; py = CENTRE + oy * back; } }
+				else { px = px < edge ? edge : px > top ? top : px; py = py < edge ? edge : py > top ? top : py; }
+				if (mode === 1) {
+					// As in `shift`: the particle stays on its own velocity field.
+					const ax = px - x[p], ay = py - y[p];
+					vx[p] += cux[p] * ax + cuy[p] * ay; vy[p] += cvx[p] * ax + cvy[p] * ay;
+				}
+				x[p] = px; y[p] = py;
+			} else { px = x[p]; py = y[p]; cux[p] = 0; cuy[p] = 0; cvx[p] = 0; cvy[p] = 0; }
+			if (!hit) continue;
+			wx = px - cx; wy = py - cy;
+			const gx = nx * cos1 - ny * sin1, gy = nx * sin1 + ny * cos1;
+			const into = (vx[p] + speed * wy) * gx + (vy[p] - speed * wx) * gy;
+			if (into >= 0) continue;
+			// The push that stops the particle against the face, shared with a free wheel by their inertias.
+			const mass = density[p] * AREA, arm = wx * gy - wy * gx;
+			const push = free ? (-mass * into) / (1 + (mass * arm * arm) / inertia) : -mass * into;
+			vx[p] += (push / mass) * gx; vy[p] += (push / mass) * gy;
+			if (free) speed -= (push * arm) / inertia;
+			struck -= push * arm;
+		}
+		if (mode === 0) { if (wheel.free) wheel.speed = speed; wheel.struck = dt > 0 ? struck / dt : 0; }
+	}
+
+	/** Whether a particle put at a place in the box would lie in the wheel or closer to it than particles settle. */
+	function atWheel(px, py) {
+		const rx = px - wheel.x, ry = py - wheel.y;
+		if (rx * rx + ry * ry >= (wheel.outer + SPACING) ** 2) return false;
+		nearestFace(rx * wheel.cos + ry * wheel.sin, ry * wheel.cos - rx * wheel.sin);
+		return facing.d < 0.4 * SPACING;
+	}
+
+	/** No wheel, and nothing of one left on the grids: for a box that starts over (`shapeWall` has made the wall anew). */
+	function clearWheel() {
+		wheel.on = false; wheel.laid = false; wheel.free = true; wheel.thin = false;
+		wheel.cos = 1; wheel.sin = 0; wheel.speed = 0; wheel.held = 0; wheel.turned = 0; wheel.torque = 0; wheel.struck = 0; wheel.ahead = 0; wheel.pull = 0; wheel.lift = 0;
+		wheel.uSweep.fill(0); wheel.vSweep.fill(0); wheel.s.fill(0); wheel.covered.fill(0); wheel.reach.fill(1); wheel.mark.fill(1);
+		wheel.uShutCount = 0; wheel.vShutCount = 0; wheel.uShutMark.fill(0); wheel.vShutMark.fill(0);
+	}
+
+	/** Takes the wheel from what `wheel.set` was given (see the handle). A wheel that was there keeps how it stands and turns. */
+	function setWheel(spec) {
+		if (spec === null || spec === undefined || spec === false) {
+			liftWheel();
+			wheel.on = false; wheel.speed = 0; wheel.torque = 0; wheel.struck = 0; wheel.pull = 0; wheel.lift = 0;
+			return;
+		}
+		if (bag.on) throw new Error('a wheel and a bag do not go together yet');
+		const number = (value, otherwise) => (value === undefined || value === null ? otherwise : Number(value));
+		const count = Math.round(number(spec.paddles, 6)), turn = PADDLE_TURN[count];
+		if (!turn) throw new Error('a wheel has 2, 3, 4, 5, 6, 8, 10 or 12 paddles');
+		const drive = spec.drive ?? 'free';
+		if (drive !== 'free' && drive !== 'motor') throw new Error(`unknown drive "${drive}" (free or motor)`);
+		const radius = Math.min(12 * H, Math.max(3 * H, number(spec.radius, 0.035)));
+		// A paddle is as thick as a particle's spacing at the least: thinner, particles on its two sides would
+		// push one another apart through it (`settle`). Thinner than a cell and a half it is laid as a thin one.
+		const thickness = Math.min(4 * H, Math.max(SPACING, number(spec.thickness, 0.008)));
+		// The hub covers the middle, where the paddles run into one another, out to where the gap between two
+		// neighbours is as wide as a particle's spacing (the sine of half the angle between them is
+		// sqrt((1 - cos) / 2)). Outside the hub no point then lies in two paddles, and a particle put out of one
+		// is not left in the next: `nearestFace` may take them one at a time. (Eight paddles with the gap left
+		// to close at the hub kept a few particles a tenth of a millimetre inside, pushed from one to the other.)
+		// Between thin paddles the gap at the hub is a cell wide: the cells there would otherwise see next to
+		// nothing of their own side, and read their filling from one particle or none.
+		const meet = (0.5 * thickness + 0.5 * (thickness < 1.5 * H ? H : SPACING)) / Math.sqrt(0.5 * (1 - turn[0]));
+		const hub = Math.min(radius - H, Math.max(meet, number(spec.hub, 0)));
+		// The axle stays where the whole wheel is clear of the outer wall by a particle's spacing.
+		const outer = Math.sqrt(radius * radius + 0.25 * thickness * thickness), clear = outer + SPACING;
+		let px = number(spec.x, CENTRE), py = number(spec.y, CENTRE);
+		if (!Number.isFinite(px + py + radius + thickness + hub)) throw new Error('a wheel needs x, y, radius, hub and thickness in metres');
+		if (wall.round) {
+			const ox = px - CENTRE, oy = py - CENTRE, away = Math.sqrt(ox * ox + oy * oy), most = Math.max(0, RADIUS - clear);
+			if (away > most) { px = CENTRE + (ox * most) / away; py = CENTRE + (oy * most) / away; }
+		} else { px = Math.min(SIZE - clear, Math.max(clear, px)); py = Math.min(SIZE - clear, Math.max(clear, py)); }
+		const was = wheel.on;
+		wheel.on = true; wheel.x = px; wheel.y = py; wheel.radius = radius; wheel.hub = hub; wheel.half = 0.5 * thickness; wheel.outer = outer; wheel.count = count; wheel.thin = thickness < 1.5 * H;
+		wheel.ex[0] = 1; wheel.ey[0] = 0;
+		for (let k = 1; k < count; k += 1) { wheel.ex[k] = wheel.ex[k - 1] * turn[0] - wheel.ey[k - 1] * turn[1]; wheel.ey[k] = wheel.ex[k - 1] * turn[1] + wheel.ey[k - 1] * turn[0]; }
+		// The moment of inertia of the hub's disc and of the paddles from the hub outward, per metre of depth.
+		wheel.density = Math.max(50, number(spec.density, 600));
+		const reachOut = radius - hub;
+		wheel.inertia = wheel.density * (0.5 * Math.PI * hub ** 4 + count * ((thickness * (radius ** 3 - hub ** 3)) / 3 + (reachOut * thickness ** 3) / 12));
+		if (spec.inertia !== undefined && spec.inertia !== null && Number(spec.inertia) > 0) wheel.inertia = Number(spec.inertia);
+		// The bearing brakes in proportion to the speed. `friction` gives it as the rate at which the wheel slows
+		// down in the air, which says how the wheel coasts but not how hard it is to turn: a wheel of thin paddles
+		// has a third of the inertia, and the same rate held it back by a third of the torque (the page's three
+		// loads then looked alike, record 27). `load` gives the braking torque itself, per unit of speed and
+		// metre of depth, and counts the same for a light wheel and a heavy one.
+		wheel.load = Math.max(0, number(spec.load, 0));
+		wheel.friction = Math.max(0, number(spec.friction, 0.5)) + wheel.load / wheel.inertia;
+		wheel.free = drive === 'free';
+		wheel.held = Number(spec.speed) || 0;
+		if (!was) { wheel.cos = 1; wheel.sin = 0; wheel.speed = 0; wheel.turned = 0; wheel.torque = 0; wheel.struck = 0; }
+		if (Array.isArray(spec.direction)) {
+			const length = Math.sqrt(Number(spec.direction[0]) ** 2 + Number(spec.direction[1]) ** 2);
+			if (!(length > 0)) throw new Error('a wheel\'s direction is a vector [x, y] that is not zero');
+			wheel.cos = Number(spec.direction[0]) / length; wheel.sin = Number(spec.direction[1]) / length;
+		}
+		if (!wheel.free) wheel.speed = wheel.held;
+		else if (spec.spin !== undefined && spec.spin !== null) wheel.speed = Number(spec.spin) || 0;
+		// The particles that the wheel now lies on make way at once.
+		keepOut(0, wheel.cos, wheel.sin, 2);
+	}
+
+	/**
+	 * A rubber bag (`bag.set` on the handle; ledger record 28). Stage 1: one closed bag in the air, in the
+	 * box, that holds all the liquid there is.
+	 *   The membrane is a closed chain of nodes, counter-clockwise, joined by straight segments. A segment
+	 * pulls when it is longer than its rest length and does nothing when it is shorter (it goes slack); it
+	 * has mass and does not resist bending.
+	 *   On the grid the membrane cuts the cells as the round wall does: a face is open by the share of it
+	 * that lies within the membrane (`wall.uOpen`, `vOpen`), a cell with an open face is one of the bag's,
+	 * and what lies outside the membrane is closed off. The bag's cells are liquid whatever the particles
+	 * say, and the liquid in them may pull: a closed bag without air has no surface inside, and nothing in
+	 * it is let go.
+	 *   The membrane moves with the liquid, and the two have to agree within the step, as a free wheel and
+	 * the liquid do (record 25): the nodes' velocities are unknowns of the pressure equation. What the
+	 * membrane sweeps out of the liquid is counted piece by piece. A segment is cut where it crosses the
+	 * grid's lines, and the flow of each piece (its length times the membrane's speed along its normal
+	 * there) is taken from the cell the piece lies in. The open parts of a cell's faces and the pieces of
+	 * membrane in it close a loop around the liquid in the cell: a bag that moves as a whole, with its
+	 * liquid, then asks nothing of the pressure, at whatever speed. The pieces' flows add up to the rate
+	 * at which the area within the membrane grows, so the liquid, which keeps its area, holds the bag's.
+	 * The same numbers turned round are the pressure's push on the nodes. Call them `D`, the nodes' mass
+	 * `M` and the membrane's stiffness as it lies now `K` (the stretch along the segments and the tension's
+	 * pull across them, which is what makes a curved membrane press on the liquid). A step then solves
+	 *     (A + dt h^2 D W D^T) p = b - D w*,   W = (M + dt^2 K)^-1,   w = w* + dt h^2 W D^T p
+	 * where `A p = b` is the pressure equation without a bag and `w*` the velocities the membrane would
+	 * take on its own. Stiff rubber then asks for no smaller steps: its stiffness is inside `W`. `W` is
+	 * applied by a banded factorisation: with the nodes taken in turn from the two ends of the chain
+	 * (0, n-1, 1, n-2, ...), neighbours on the ring lie at most two places apart.
+	 *   Particles stay inside: one that comes closer to the membrane than particles settle, or through it,
+	 * is put back (`keepIn`).
+	 *   A node that comes to the outer wall stays on it while the bag presses it there: within the solve its
+	 * velocity into the wall is held at zero (the node is made very heavy that way), and it is let go when
+	 * the solve would have it pull away.
+	 *   (Tried first and given up, record 28: laying the bag as the thin paddles are laid, with a cell the
+	 * bag's when the membrane encloses its centre and the faces to the cells outside closed whole. Each
+	 * piece's flow then went to the nearest such cell. The flows still added up to the area's rate, but
+	 * cell by cell the loop above did not close, and a bag that merely moved was pushed about by pressures
+	 * that grew with its speed: in free fall the membrane came 4% behind after 8 updates, shaken at half of
+	 * gravity the liquid got 5 mm ahead of the membrane, and the particles gathered at one side and left a
+	 * third of the bag empty. A tenth of the liquid also lay between the membrane and the closed faces,
+	 * in no cell that held it.)
+	 */
+	const MOST_NODES = 256, MOST_PIECES = 6 * MOST_NODES, BAND = 6, MOST_CROSSINGS = 16;
+	/** How close the membrane's middle comes to the outer wall, and how many times heavier a node held on the wall is made. */
+	const BAG_SKIN = 0.0005, BAG_HELD = 1e9;
+	/** A face of which less than this share lies within the membrane is closed. */
+	const BAG_SLIVER = 0.02;
+	/** A cell of the bag that sees less of its view within the membrane than this takes its filling for 1 unless it is off by more than BAG_BAND, and then counts only what is beyond that (see `fillInBag`). */
+	const BAG_SEES = 0.999, BAG_BAND = 0.15;
+	/**
+	 * What bounds the liquid a pipe moves into the bag or out of it (record 30).
+	 *   Nothing is drawn out once the bag's liquid is down to BAG_LEAST times the area its membrane would
+	 * enclose as a circle at its rest length (a membrane stretched by 1% all round), and the flow thins out
+	 * over the last BAG_THINS of that area. A bag with less liquid has more membrane than it needs: this
+	 * membrane resists neither folding nor being pushed together, so it is not held in shape by anything,
+	 * and of stiff rubber it is a sack that the liquid jerks taut. (Tried first: stopping at a mean pull
+	 * of 2 N/m. Bags of soft rubber went down to a quarter of their liquid that way and bags of stiff rubber
+	 * to a half, and lay still; but shaken at half of gravity the emptied stiff ones were off their
+	 * liquid's area by up to 12% for an update at a time (16% at twice gravity), single segments pulling
+	 * at 3,600 N/m and nodes moving at 15 m/s. Tried next: stopping at the circle's area itself. The smallest bag of stiff
+	 * rubber, emptied to it and shaken at twice gravity, was still off by 8% at times, against 2% for the
+	 * same bag as it is laid, which is 2% above the circle's area.)
+	 *   The pull still counts: nothing is drawn out either once the mean pull is down to BAG_SLACK (N/m),
+	 * or while the share BAG_LOOSE of the segments pull less than that. (The mean alone did not tell: a
+	 * small bag of stiff rubber emptied within a third of a second crumpled, most of its segments slack
+	 * and a few pulling at 1,600 N/m, and with a mean of 26 to 108 N/m it was emptied to the last particle.)
+	 *   Nothing is let in once the segments are BAG_LONGEST long on average (the nodes are as many as the
+	 * bag was laid with, and the grid has to see the membrane between them), or the bag takes BAG_MOST of the box.
+	 */
+	const BAG_SLACK = 2, BAG_LOOSE = 0.1, BAG_LEAST = 1.02, BAG_THINS = 0.05, BAG_LONGEST = 1.75 * H, BAG_MOST = 0.8 * SIZE * SIZE;
+	/**
+	 * A node that the wall holds and that slides along it slower than this (m/s) is rubbed as if it slid
+	 * this fast (record 31): the wall's hold on a node that does not slide is whatever keeps it there, up to
+	 * the friction's most, and a drag that grows without bound as the sliding stops stands in for that.
+	 */
+	const BAG_CREEP = 0.0005;
+	/**
+	 * The drag that stands for the friction is reckoned with how fast a node slid before. Where a node then
+	 * slides more than this many times faster, the friction came out that many times stronger than its most:
+	 * the step is solved over with the drag reckoned anew (`bagSlips`).
+	 */
+	const BAG_SLIPS = 2;
+	const perNode = () => new Float64Array(MOST_NODES);
+	const bag = {
+		on: false, n: 0,
+		/** The nodes: where they are and how they move. */
+		x: perNode(), y: perNode(), wx: perNode(), wy: perNode(),
+		/** One segment's rest length (m), the pull per unit of stretch (N/m), the membrane's mass per area (kg/m^2) and one node's mass per metre of depth (kg/m). */
+		rest: 0, stiffness: 0, sigma: 0, mass: 0,
+		/** Segment k runs from node k to the next: its direction, length and pull as it lies now. Its outward normal is (dy, -dx). */
+		dx: perNode(), dy: perNode(), length: perNode(), tension: perNode(),
+		/** Whether a node is held on the outer wall (1 on a wall to the left or right, 2 on the floor or the ceiling) or reaches it within the step in hand (4, 8), and the velocity that takes it there. */
+		stuck: new Uint8Array(MOST_NODES), goX: perNode(), goY: perNode(),
+		/** The nodes' velocities as the step in hand began (the solve of a step may be done over: see `bagArrivals`). */
+		fromX: perNode(), fromY: perNode(),
+		/**
+		 * How hard the wall pushed each node it held in the last step (N per metre of depth): a wall to the left
+		 * or right along x, the floor or the ceiling along y. And the friction's coefficient: such a node is
+		 * held back along the wall by up to that times the push (record 31). `slid` is the speed of sliding
+		 * that each node's friction was reckoned with in the last solve (none where it had no friction).
+		 */
+		pressX: perNode(), pressY: perNode(), friction: 0, slid: perNode(),
+		/** Where node k's x stands in the order the factorisation takes them (its y follows), M + dt^2 K as a band and then its factor, and w* in that order. */
+		at: new Int32Array(MOST_NODES), band: new Float64Array(2 * MOST_NODES * BAND), ahead: new Float64Array(2 * MOST_NODES), work: new Float64Array(2 * MOST_NODES),
+		/** dt h^2 of the step in hand. */
+		scale: 0,
+		/** The bag's cells (those with a face that is open within the membrane), and the share of what each looks at for its filling that lies within the membrane. */
+		type: new Uint8Array(N * N), reach: new Float64Array(N * N), mark: new Uint8Array(N * N), fillNext: new Float64Array(N * N), massNext: new Float64Array(N * N),
+		/** How much of each quarter-cell sample lies within the membrane. */
+		covered: new Float64Array(FINER * FINER), sums: new Float64Array(FINER * (FINER + 2)),
+		i0: 0, i1: -1, j0: 0, j1: -1,
+		/** Where the membrane crosses each line of the grid: the lines across x (heights, in order) and those across y. */
+		uCross: new Float64Array((N + 1) * MOST_CROSSINGS), vCross: new Float64Array((N + 1) * MOST_CROSSINGS), uCount: new Int32Array(N + 1), vCount: new Int32Array(N + 1),
+		cuts: new Float64Array(2 * N + 4),
+		/** The pieces of the segments, one per cell a segment passes: the cell it counts for, its segment, and its length over h^2 shared between the segment's two nodes. */
+		pieces: 0, pieceCell: new Int32Array(MOST_PIECES), pieceNode: new Int32Array(MOST_PIECES), pieceA: new Float64Array(MOST_PIECES), pieceB: new Float64Array(MOST_PIECES), pieceSlot: new Int32Array(MOST_PIECES),
+		/** The segments that pass each cell, for the particles to find the membrane near them. */
+		passes: 0, passCell: new Int32Array(MOST_PIECES), passNode: new Int32Array(MOST_PIECES), bucketStart: new Int32Array(N * N + 1), bucketCursor: new Int32Array(N * N), bucketNode: new Int32Array(MOST_PIECES),
+		/** The closed faces near the membrane that particles still read, with the membrane's outward normal and velocity where it is nearest, and what `slideAlongBag` is about to take out of each. */
+		uShut: new Int32Array(uFaces), uShutX: new Float64Array(uFaces), uShutY: new Float64Array(uFaces), uShutWX: new Float64Array(uFaces), uShutWY: new Float64Array(uFaces), uShutBy: new Float64Array(uFaces), uShutCount: 0,
+		vShut: new Int32Array(vFaces), vShutX: new Float64Array(vFaces), vShutY: new Float64Array(vFaces), vShutWX: new Float64Array(vFaces), vShutWY: new Float64Array(vFaces), vShutBy: new Float64Array(vFaces), vShutCount: 0,
+		/** Counters for checks: pieces that found no cell of the bag (last step), particles put back (last call), particles found outside the membrane (so far) and how far the deepest was, and how many cells are the bag's. */
+		lost: 0, put: 0, escaped: 0, deepest: 0, cells: 0,
+		/**
+		 * For the pipes that end in the bag (see `ports`): the middle of the membrane, where such a port sits;
+		 * the area per second the ports asked for in the step in hand (into the bag positive); how freely
+		 * liquid may be let in and drawn out (1 freely, 0 not at all: see BAG_SLACK); and the pressure the
+		 * membrane's pull puts on the liquid as a round bag of its length would (2 pi times the mean pull over the length, Pa).
+		 */
+		middleX: 0, middleY: 0, flow: 0, up: 1, down: 1, laplace: 0
+	};
+
+	/** The membrane's segments as they lie now: direction, length and pull. */
+	function stretchBag() {
+		const { n, x, y, dx, dy, length, tension } = bag;
+		const rest = bag.rest, stiffness = bag.stiffness;
+		for (let k = 0; k < n; k += 1) {
+			const next = k + 1 < n ? k + 1 : 0, ex = x[next] - x[k], ey = y[next] - y[k], l = Math.sqrt(ex * ex + ey * ey);
+			length[k] = l;
+			if (l > 0) { dx[k] = ex / l; dy[k] = ey / l; }
+			tension[k] = l > rest ? stiffness * (l / rest - 1) : 0;
+		}
+	}
+
+	/**
+	 * For the pipes that end in the bag, once the bag is laid over the grids in a step: where their ports sit
+	 * and how freely liquid may pass them (see `bag.middleX` and BAG_SLACK).
+	 *   A port sits at the middle of the area the membrane encloses. A bag bent round a corner has its middle
+	 * outside itself; the port then sits at the centre of the nearest cell that lies wholly within the membrane
+	 * (or mostly, in a bag too thin to have one).
+	 */
+	function portsInBag() {
+		const { n, x, y, length, tension, type } = bag;
+		const ox = x[0], oy = y[0];
+		let twice = 0, sx = 0, sy = 0, around = 0, pull = 0, loose = 0;
+		for (let k = 0; k < n; k += 1) {
+			const next = k + 1 < n ? k + 1 : 0, ax = x[k] - ox, ay = y[k] - oy, bx = x[next] - ox, by = y[next] - oy, cross = ax * by - bx * ay;
+			twice += cross; sx += (ax + bx) * cross; sy += (ay + by) * cross;
+			around += length[k]; pull += tension[k];
+			if (tension[k] < BAG_SLACK) loose += 1;
+		}
+		let mx = twice > 0 ? ox + sx / (3 * twice) : ox, my = twice > 0 ? oy + sy / (3 * twice) : oy;
+		const i = Math.min(N - 1, Math.max(0, Math.floor(mx * PER_H))), j = Math.min(N - 1, Math.max(0, Math.floor(my * PER_H)));
+		if (!(type[j * N + i] && wall.room[j * N + i] > 0.999)) {
+			let best = Infinity, found = -1, most = 0;
+			for (let pass = 0; pass < 2 && found < 0; pass += 1) {
+				// First a cell wholly within the membrane; failing that, the fullest ones.
+				const least = pass === 0 ? 0.999 : 0.5 * most;
+				for (let cj = bag.j0; cj <= bag.j1; cj += 1) {
+					for (let ci = bag.i0; ci <= bag.i1; ci += 1) {
+						const c = cj * N + ci;
+						if (!type[c]) continue;
+						if (wall.room[c] > most) most = wall.room[c];
+						if (wall.room[c] < least) continue;
+						const dx = (ci + 0.5) * H - mx, dy = (cj + 0.5) * H - my, d2 = dx * dx + dy * dy;
+						if (d2 < best) { best = d2; found = c; }
+					}
+				}
+			}
+			if (found >= 0) { mx = ((found % N) + 0.5) * H; my = (Math.floor(found / N) + 0.5) * H; }
+		}
+		bag.middleX = mx; bag.middleY = my;
+		const mean = pull / n, room = Math.min(1, Math.max(0, (BAG_LONGEST - around / n) / (0.1 * BAG_LONGEST))), free = Math.min(1, Math.max(0, (BAG_MOST - 0.5 * twice) / (0.05 * BAG_MOST)));
+		bag.laplace = around > 0 ? (2 * Math.PI * mean) / around : 0;
+		const least = (BAG_LEAST * (n * bag.rest) ** 2) / (4 * Math.PI);
+		// (By the liquid in the bag, not by the area within the membrane as it lies: shaken, that is off by a few per cent at times.)
+		bag.down = Math.max(0, Math.min(1, (mean - BAG_SLACK) / BAG_SLACK, 1 - loose / (BAG_LOOSE * n), (particles.n * AREA - least) / (BAG_THINS * least)));
+		bag.up = Math.min(room, free);
+		let moved = false;
+		for (let m = 0; m < ports.count; m += 1) if (ports.bag[m]) { ports.x[m] = mx; ports.y[m] = my; moved = true; }
+		if (moved) layPorts();
+	}
+
+	/**
+	 * How far inside the membrane a place is (m; negative outside), as far as the membrane's segments in the
+	 * cells around tell: a place with none of them near counts as deep inside if its cell is the bag's and as
+	 * outside otherwise. For the particles a port lets out into the bag (see `letOut`).
+	 */
+	function depthInBag(px, py) {
+		const { type, bucketStart, bucketNode, dx, dy, length } = bag, bx = bag.x, by = bag.y, n = bag.n;
+		let i = Math.floor(px * PER_H), j = Math.floor(py * PER_H);
+		if (i < 0 || j < 0 || i > N - 1 || j > N - 1) return -1;
+		let best = Infinity, which = -1, along = 0;
+		for (let oj = j > 0 ? j - 1 : 0; oj <= j + 1 && oj < N; oj += 1) {
+			for (let oi = i > 0 ? i - 1 : 0; oi <= i + 1 && oi < N; oi += 1) {
+				for (let e = bucketStart[oj * N + oi], end = bucketStart[oj * N + oi + 1]; e < end; e += 1) {
+					const k = bucketNode[e], rx = px - bx[k], ry = py - by[k];
+					let t = rx * dx[k] + ry * dy[k];
+					if (t < 0) t = 0; else if (t > length[k]) t = length[k];
+					const qx = rx - t * dx[k], qy = ry - t * dy[k], d2 = qx * qx + qy * qy;
+					if (d2 < best) { best = d2; which = k; along = t; }
+				}
+			}
+		}
+		if (which < 0) return type[j * N + i] ? H : -1;
+		const k = which;
+		if (along > 0 && along < length[k]) return (px - bx[k]) * -dy[k] + (py - by[k]) * dx[k];
+		// Nearest a node, where two segments meet: inward is between their two normals.
+		const v = along > 0 ? (k + 1 < n ? k + 1 : 0) : k, before = v > 0 ? v - 1 : n - 1;
+		const inX = -(dy[before] + dy[v]), inY = dx[before] + dx[v], away = Math.sqrt(best);
+		return (px - bx[v]) * inX + (py - by[v]) * inY >= 0 ? away : -away;
+	}
+
+	/**
+	 * Lays the bag, as it lies now, over the grids: the share of every face that lies within the membrane
+	 * (what lies outside is closed: in stage 1 there is no liquid outside the bag), the cells that are the
+	 * bag's and how much of each lies within the membrane, the share of each cell's view that does, and the
+	 * pieces of the segments (see `bag`).
+	 */
+	function shapeBag() {
+		const n = bag.n, bx = bag.x, by = bag.y;
+		const { uOpen, vOpen, uPerOpen, vPerOpen, inside, room } = wall;
+		const { type, reach, covered, sums, cuts, dx, dy, length } = bag;
+		const port = cells.port, quarter = 0.25 * H, perQuarter = 4 * PER_H;
+		for (let b = 4 * bag.j0; b < 4 * bag.j1 + 4; b += 1) covered.fill(0, b * FINER + 4 * bag.i0, b * FINER + 4 * bag.i1 + 4);
+		let left = Infinity, right = -Infinity, low = Infinity, high = -Infinity;
+		for (let k = 0; k < n; k += 1) { if (bx[k] < left) left = bx[k]; if (bx[k] > right) right = bx[k]; if (by[k] < low) low = by[k]; if (by[k] > high) high = by[k]; }
+		const i0 = Math.max(0, Math.floor(left * PER_H)), i1 = Math.min(N - 1, Math.floor(right * PER_H)), j0 = Math.max(0, Math.floor(low * PER_H)), j1 = Math.min(N - 1, Math.floor(high * PER_H));
+		bag.i0 = i0; bag.i1 = i1; bag.j0 = j0; bag.j1 = j1;
+		// The share of every face that lies within the membrane: along each line of the grid, between the
+		// membrane's crossings of that line taken in pairs.
+		const { uCross, vCross, uCount, vCount } = bag;
+		uCount.fill(0); vCount.fill(0);
+		for (let k = 0; k < n; k += 1) {
+			const next = k + 1 < n ? k + 1 : 0, ax = bx[k], ay = by[k], ex = bx[next] - ax, ey = by[next] - ay;
+			const ia = Math.floor(ax * PER_H), ib = Math.floor(bx[next] * PER_H), ja = Math.floor(ay * PER_H), jb = Math.floor(by[next] * PER_H);
+			for (let i = (ia < ib ? ia : ib) + 1, end = ia < ib ? ib : ia; i <= end; i += 1) {
+				if (uCount[i] === MOST_CROSSINGS) continue;
+				const at = ay + ((i * H - ax) / ex) * ey;
+				let place = uCount[i];
+				while (place > 0 && uCross[i * MOST_CROSSINGS + place - 1] > at) { uCross[i * MOST_CROSSINGS + place] = uCross[i * MOST_CROSSINGS + place - 1]; place -= 1; }
+				uCross[i * MOST_CROSSINGS + place] = at; uCount[i] += 1;
+			}
+			for (let j = (ja < jb ? ja : jb) + 1, end = ja < jb ? jb : ja; j <= end; j += 1) {
+				if (vCount[j] === MOST_CROSSINGS) continue;
+				const at = ax + ((j * H - ay) / ey) * ex;
+				let place = vCount[j];
+				while (place > 0 && vCross[j * MOST_CROSSINGS + place - 1] > at) { vCross[j * MOST_CROSSINGS + place] = vCross[j * MOST_CROSSINGS + place - 1]; place -= 1; }
+				vCross[j * MOST_CROSSINGS + place] = at; vCount[j] += 1;
+			}
+		}
+		uOpen.fill(0); vOpen.fill(0); uPerOpen.fill(0); vPerOpen.fill(0); inside.fill(0); room.set(wall.roomOwn);
+		for (let i = i0 + 1; i <= i1; i += 1) {
+			for (let pair = 0; pair + 1 < uCount[i]; pair += 2) {
+				const from = uCross[i * MOST_CROSSINGS + pair], to = uCross[i * MOST_CROSSINGS + pair + 1];
+				for (let j = Math.max(j0, Math.floor(from * PER_H)), end = Math.min(j1, Math.floor(to * PER_H)); j <= end; j += 1) {
+					const part = (to < (j + 1) * H ? to : (j + 1) * H) - (from > j * H ? from : j * H);
+					if (part > 0) uOpen[j * (N + 1) + i] += part * PER_H;
+				}
+			}
+		}
+		for (let j = j0 + 1; j <= j1; j += 1) {
+			for (let pair = 0; pair + 1 < vCount[j]; pair += 2) {
+				const from = vCross[j * MOST_CROSSINGS + pair], to = vCross[j * MOST_CROSSINGS + pair + 1];
+				for (let i = Math.max(i0, Math.floor(from * PER_H)), end = Math.min(i1, Math.floor(to * PER_H)); i <= end; i += 1) {
+					const part = (to < (i + 1) * H ? to : (i + 1) * H) - (from > i * H ? from : i * H);
+					if (part > 0) vOpen[j * N + i] += part * PER_H;
+				}
+			}
+		}
+		// (A sliver of a face is closed, as at the round wall: it carries next to no flow and makes the pressure harder to solve.)
+		for (let j = j0; j <= j1; j += 1) for (let i = i0 + 1; i <= i1; i += 1) { const k = j * (N + 1) + i, open = uOpen[k]; if (open < BAG_SLIVER) uOpen[k] = 0; else { if (open > 1) uOpen[k] = 1; uPerOpen[k] = 1 / uOpen[k]; } }
+		for (let j = j0 + 1; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const k = j * N + i, open = vOpen[k]; if (open < BAG_SLIVER) vOpen[k] = 0; else { if (open > 1) vOpen[k] = 1; vPerOpen[k] = 1 / vOpen[k]; } }
+		// The bag's cells: those with a face the liquid can cross.
+		type.fill(0);
+		for (let c = 0; c < N * N; c += 1) port[c] &= 3;
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const c = j * N + i;
+				if (!(uOpen[j * (N + 1) + i] + uOpen[j * (N + 1) + i + 1] + vOpen[j * N + i] + vOpen[(j + 1) * N + i] > 0)) continue;
+				// (Bit 4: in the bag, where the liquid may pull.)
+				type[c] = 1; inside[c] = 1; port[c] |= 4;
+			}
+		}
+		// How much of each quarter-cell sample lies within the membrane, exactly: every segment adds, row by row,
+		// the area it cuts off to its right, and the sums along a row are the shares (as outline fonts are filled).
+		const stride = FINER + 2;
+		for (let k = 0; k < n; k += 1) {
+			const next = k + 1 < n ? k + 1 : 0;
+			let ax = bx[k] * perQuarter, ay = by[k] * perQuarter, cx = bx[next] * perQuarter, cy = by[next] * perQuarter, way = 1;
+			if (ay === cy) continue;
+			if (ay > cy) { const sx = ax, sy = ay; ax = cx; ay = cy; cx = sx; cy = sy; way = -1; }
+			const slope = (cx - ax) / (cy - ay);
+			let px = ax;
+			for (let row = Math.floor(ay), rows = Math.ceil(cy); row < rows; row += 1) {
+				const tall = (row + 1 < cy ? row + 1 : cy) - (row > ay ? row : ay), nx = px + slope * tall, d = tall * way;
+				const xl = px < nx ? px : nx, xr = px < nx ? nx : px, fl = Math.floor(xl), ir = Math.ceil(xr), base = row * stride + fl;
+				if (ir <= fl + 1) {
+					const mid = 0.5 * (px + nx) - fl;
+					sums[base] += d - d * mid; sums[base + 1] += d * mid;
+				} else {
+					const s = 1 / (xr - xl), lf = xl - fl, first = 0.5 * s * (1 - lf) * (1 - lf), rf = xr - ir + 1, last = 0.5 * s * rf * rf, wide = ir - fl;
+					sums[base] += d * first;
+					if (wide === 2) sums[base + 1] += d * (1 - first - last);
+					else {
+						const second = s * (1.5 - lf);
+						sums[base + 1] += d * (second - first);
+						for (let xi = 2; xi < wide - 1; xi += 1) sums[base + xi] += d * s;
+						sums[base + wide - 1] += d * (1 - (second + (wide - 3) * s) - last);
+					}
+					sums[base + wide] += d * last;
+				}
+				px = nx;
+			}
+		}
+		for (let b = 4 * j0; b < 4 * j1 + 4; b += 1) {
+			let sum = 0;
+			for (let a = 4 * i0, end = 4 * i1 + 4; a < end; a += 1) {
+				sum += sums[b * stride + a]; sums[b * stride + a] = 0;
+				const share = sum < 0 ? -sum : sum;
+				covered[b * FINER + a] = share > 1 ? 1 : share;
+			}
+			sums[b * stride + 4 * i1 + 4] = 0; sums[b * stride + 4 * i1 + 5] = 0;
+		}
+		let count = 0;
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				if (!type[j * N + i]) continue;
+				count += 1;
+				let seen = 0;
+				for (let b = 0; b < 8; b += 1) {
+					let row = 4 * j - 2 + b;
+					if (row < 0) row = -1 - row; else if (row >= FINER) row = 2 * FINER - 1 - row;
+					let line = 0;
+					for (let a = 0; a < 8; a += 1) {
+						let column = 4 * i - 2 + a;
+						if (column < 0) column = -1 - column; else if (column >= FINER) column = 2 * FINER - 1 - column;
+						line += TENT[a] * covered[row * FINER + column];
+					}
+					seen += TENT[b] * line;
+				}
+				reach[j * N + i] = seen / 16;
+				// (And how much of the cell itself lies within the membrane.)
+				let within = 0;
+				for (let b = 4 * j; b < 4 * j + 4; b += 1) for (let a = 4 * i; a < 4 * i + 4; a += 1) within += covered[b * FINER + a];
+				room[j * N + i] = within / 16;
+			}
+		}
+		bag.cells = count;
+		// The pieces: each segment cut where it crosses the grid's lines.
+		const { pieceCell, pieceNode, pieceA, pieceB, passCell, passNode, bucketStart, bucketCursor, bucketNode } = bag;
+		let pieces = 0, passes = 0, lost = 0;
+		for (let k = 0; k < n; k += 1) {
+			const next = k + 1 < n ? k + 1 : 0, ax = bx[k], ay = by[k], ex = bx[next] - ax, ey = by[next] - ay, l = length[k];
+			if (!(l > 0)) continue;
+			let found = 0;
+			const ia = Math.floor(ax * PER_H), ib = Math.floor(bx[next] * PER_H), ja = Math.floor(ay * PER_H), jb = Math.floor(by[next] * PER_H);
+			for (let i = (ia < ib ? ia : ib) + 1, end = ia < ib ? ib : ia; i <= end; i += 1) { cuts[found] = (i * H - ax) / ex; found += 1; }
+			for (let j = (ja < jb ? ja : jb) + 1, end = ja < jb ? jb : ja; j <= end; j += 1) { cuts[found] = (j * H - ay) / ey; found += 1; }
+			for (let a = 1; a < found; a += 1) { const value = cuts[a]; let b = a - 1; while (b >= 0 && cuts[b] > value) { cuts[b + 1] = cuts[b]; b -= 1; } cuts[b + 1] = value; }
+			let from = 0;
+			for (let m = 0; m <= found; m += 1) {
+				let to = m < found ? cuts[m] : 1;
+				if (to > 1) to = 1;
+				if (!(to - from > 1e-12)) continue;
+				const mid = 0.5 * (from + to);
+				let i = Math.floor((ax + mid * ex) * PER_H), j = Math.floor((ay + mid * ey) * PER_H);
+				if (i < 0) i = 0; else if (i > N - 1) i = N - 1;
+				if (j < 0) j = 0; else if (j > N - 1) j = N - 1;
+				let c = j * N + i;
+				if (passes < MOST_PIECES) { passCell[passes] = c; passNode[passes] = k; passes += 1; }
+				if (!type[c]) {
+					// (A cell with slivers of faces only is not the bag's.) The cell next to it inward: across the membrane's normal where that is steeper, else along the other axis, else both.
+					const outX = dy[k], outY = -dx[k], si = outX > 0 ? -1 : 1, sj = outY > 0 ? -1 : 1, wide = (outX < 0 ? -outX : outX) >= (outY < 0 ? -outY : outY);
+					const okI = i + si >= 0 && i + si < N, okJ = j + sj >= 0 && j + sj < N;
+					const first = wide ? (okI ? c + si : -1) : (okJ ? c + sj * N : -1), second = wide ? (okJ ? c + sj * N : -1) : (okI ? c + si : -1), third = okI && okJ ? c + sj * N + si : -1;
+					c = first >= 0 && type[first] ? first : second >= 0 && type[second] ? second : third >= 0 && type[third] ? third : -1;
+				}
+				if (c >= 0 && pieces < MOST_PIECES) {
+					const share = (to - from) * l * PER_H * PER_H;
+					pieceCell[pieces] = c; pieceNode[pieces] = k; pieceA[pieces] = share * (1 - mid); pieceB[pieces] = share * mid; pieces += 1;
+				} else lost += 1;
+				from = to;
+			}
+		}
+		bag.pieces = pieces; bag.passes = passes; bag.lost = lost;
+		bucketStart.fill(0);
+		for (let e = 0; e < passes; e += 1) bucketStart[passCell[e] + 1] += 1;
+		for (let c = 0; c < N * N; c += 1) { bucketStart[c + 1] += bucketStart[c]; bucketCursor[c] = bucketStart[c]; }
+		for (let e = 0; e < passes; e += 1) bucketNode[bucketCursor[passCell[e]]++] = passNode[e];
+	}
+
+	/**
+	 * How full the bag's cells are. A cell near the membrane sees particles only in the part of its view
+	 * that lies within the membrane (`reach`), and its filling is the share of that part, as beside a wheel
+	 * (`fillAtWheel`): a cell that sees little pools what it sees with the bag's cells next to it.
+	 */
+	function fillInBag() {
+		const { type, reach, mark, fillNext, massNext, i0, i1, j0, j1 } = bag;
+		const fill = cells.fill, mass = cells.mass;
+		let buried = 0;
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const c = j * N + i;
+				if (!type[c]) continue;
+				if (reach[c] >= WHEEL_SEES) { mark[c] = 1; continue; }
+				let open = reach[c], sum = fill[c], heavy = mass[c];
+				if (i > 0 && type[c - 1]) { open += reach[c - 1]; sum += fill[c - 1]; heavy += mass[c - 1]; }
+				if (i < N - 1 && type[c + 1]) { open += reach[c + 1]; sum += fill[c + 1]; heavy += mass[c + 1]; }
+				if (j > 0 && type[c - N]) { open += reach[c - N]; sum += fill[c - N]; heavy += mass[c - N]; }
+				if (j < N - 1 && type[c + N]) { open += reach[c + N]; sum += fill[c + N]; heavy += mass[c + N]; }
+				if (open < WHEEL_POOL) { mark[c] = 0; buried += 1; }
+				else { fillNext[c] = sum / open; massNext[c] = heavy / open; mark[c] = 2; }
+			}
+		}
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const c = j * N + i;
+				if (type[c] && mark[c] === 1 && reach[c] < 1) { const scale = 1 / reach[c]; fill[c] *= scale; mass[c] *= scale; }
+			}
+		}
+		for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; if (type[c] && mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; } }
+		for (let sweep = 0; sweep < 2 && buried > 0; sweep += 1) {
+			for (let j = j0; j <= j1; j += 1) {
+				for (let i = i0; i <= i1; i += 1) {
+					const c = j * N + i;
+					if (!type[c] || mark[c] !== 0) continue;
+					let sum = 0, heavy = 0, total = 0;
+					if (i > 0 && type[c - 1] && mark[c - 1] === 1) { sum += fill[c - 1]; heavy += mass[c - 1]; total += 1; }
+					if (i < N - 1 && type[c + 1] && mark[c + 1] === 1) { sum += fill[c + 1]; heavy += mass[c + 1]; total += 1; }
+					if (j > 0 && type[c - N] && mark[c - N] === 1) { sum += fill[c - N]; heavy += mass[c - N]; total += 1; }
+					if (j < N - 1 && type[c + N] && mark[c + N] === 1) { sum += fill[c + N]; heavy += mass[c + N]; total += 1; }
+					if (total === 0) continue;
+					fillNext[c] = sum / total; massNext[c] = heavy / total; mark[c] = 2;
+				}
+			}
+			for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; if (type[c] && mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; buried -= 1; } }
+		}
+		// A cell that looks across the membrane counts few particles, and its filling comes out rough: one
+		// particle moved by the spreading changed it by several per cent, the pressure answered with a flow
+		// (`project` asks every cell to even out its filling), the membrane moved with that flow, and a bag
+		// at rest kept trembling. Such a cell is taken to be full while its filling is within BAG_BAND of 1,
+		// and counts only what is beyond that: enough to draw particles into a gap or thin out a heap when
+		// the bag is thrown about. The cells well inside keep their own filling, so the particles still even
+		// out; what holds the bag's area to its liquid is `bagAhead`.
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const c = j * N + i;
+				if (!type[c] || reach[c] >= BAG_SEES) continue;
+				// (A cell that neither saw enough nor had a neighbour to ask is taken to be full.)
+				if (mark[c] === 0) { mass[c] = LIQUIDS.water.density; fill[c] = 1; continue; }
+				const off = fill[c] - 1, kept = 1 + (off > BAG_BAND ? off - BAG_BAND : off < -BAG_BAND ? off + BAG_BAND : 0);
+				mass[c] = fill[c] > 0 ? (mass[c] / fill[c]) * kept : LIQUIDS.water.density * kept;
+				fill[c] = kept;
+			}
+		}
+	}
+
+	/** The bag's cells are liquid and no others are (see `bag`). */
+	function bagCells() {
+		const { type } = bag, { fluid, distance } = cells;
+		for (let c = 0; c < N * N; c += 1) { fluid[c] = type[c]; if (type[c]) distance[c] = -1; }
+	}
+
+	/** Factorises the band `M + dt^2 K` in place (Cholesky; the diagonal is kept as its inverse). */
+	function bandFactor(dof) {
+		const b = bag.band;
+		for (let j = 0; j < dof; j += 1) {
+			let sum = b[j * BAND];
+			for (let d = 1; d < BAND && d <= j; d += 1) { const value = b[j * BAND + d]; sum -= value * value; }
+			const inverse = 1 / Math.sqrt(sum);
+			b[j * BAND] = inverse;
+			for (let i = j + 1; i < dof && i - j < BAND; i += 1) {
+				let value = b[i * BAND + i - j];
+				for (let k = i - BAND + 1 > 0 ? i - BAND + 1 : 0; k < j; k += 1) value -= b[i * BAND + i - k] * b[j * BAND + j - k];
+				b[i * BAND + i - j] = value * inverse;
+			}
+		}
+	}
+
+	/** `v` becomes `W v` (see `bag`), by the factor `bandFactor` left. */
+	function bandSolve(v, dof) {
+		const b = bag.band;
+		for (let i = 0; i < dof; i += 1) {
+			let sum = v[i];
+			for (let d = 1; d < BAND && d <= i; d += 1) sum -= b[i * BAND + d] * v[i - d];
+			v[i] = sum * b[i * BAND];
+		}
+		for (let i = dof - 1; i >= 0; i -= 1) {
+			let sum = v[i];
+			for (let d = 1; d < BAND && i + d < dof; d += 1) sum -= b[(i + d) * BAND + d] * v[i + d];
+			v[i] = sum * b[i * BAND];
+		}
+	}
+
+	/**
+	 * Before the pressure is solved: the membrane's own step. Builds and factorises `M + dt^2 K`, finds the
+	 * velocities `w*` the nodes would take from the membrane's pull and gravity alone, and takes what the
+	 * membrane would then sweep out of each cell from the right-hand side. `again` says that the step in
+	 * hand is being solved once more because nodes turned out to reach the wall within it (`bagArrivals`).
+	 *   The first time round it also says by how much the bag's area is to change in the step. The
+	 * pieces' flows give the rate at which the area changes with the nodes where they are; moved by their
+	 * velocities over a whole step, the membrane encloses that and, on top, the step squared times the
+	 * area the velocities themselves span (the area of a polygon is a quadratic form of its corners). A
+	 * bag that turns or shears gained a sixth of a per cent of area at every step that way, and what
+	 * brought it back acted over a twentieth of a second: shaken at half of gravity, the bag was up to 3%
+	 * off the area of its liquid. So the cells of the bag are asked, all alike, for the flow that takes
+	 * the area to the liquid's within an update, the second-order part of this step counted in as the
+	 * velocities at hand give it and what the inner cells ask for on their own counted off.
+	 *   A port in the bag (record 30) asks its own cells for the flow it lets in or draws out, on top of
+	 * this: the bag swells or shrinks by that much in the step, and the particles put in at its end find
+	 * the room (or leave it).
+	 */
+	function bagAhead(dt, again) {
+		const { n, at, band, ahead, dx, dy, length, tension, wx, wy, stuck, goX, goY, fromX, fromY, pressX, pressY } = bag;
+		const mass = bag.mass, dof = 2 * n, dt2 = dt * dt, along = bag.stiffness / bag.rest, gx = job[J_GX], gy = job[J_GY];
+		const { pieces, pieceCell, pieceNode, pieceA, pieceB } = bag, rhs = cells.rhs;
+		if (again) {
+			for (let s = 0; s < pieces; s += 1) {
+				const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k], ny = -dx[k];
+				rhs[pieceCell[s]] += pieceA[s] * (nx * ahead[a] + ny * ahead[a + 1]) + pieceB[s] * (nx * ahead[b] + ny * ahead[b + 1]);
+			}
+		} else {
+			// The velocities the step starts from. (Until record 31 a step that was solved over started the nodes
+			// from the velocities the first solve had left them, which held the step's pushes already: on the
+			// nodes' own mass, a twentieth of the liquid's, they were counted twice. The bags of record 29's
+			// table run no worse for the correction; see the ledger.)
+			fromX.set(wx.subarray(0, n)); fromY.set(wy.subarray(0, n));
+			const { type, reach, x, y, i0, i1, j0, j1 } = bag, fill = cells.fill;
+			let twice = 0, spanned = 0, asked = 0, count = 0;
+			for (let k = 0; k < n; k += 1) { const next = k + 1 < n ? k + 1 : 0; twice += x[k] * y[next] - x[next] * y[k]; spanned += wx[k] * wy[next] - wx[next] * wy[k]; }
+			// (Each cell by its room: the part of it within the membrane.)
+			for (let j = j0; j <= j1; j += 1) {
+				for (let i = i0; i <= i1; i += 1) {
+					const c = j * N + i;
+					if (!type[c]) continue;
+					count += wall.room[c];
+					if (options.volumeSeconds > 0) { const drift = fill[c] - 1; asked += ((drift < -0.5 ? -0.5 : drift > 0.5 ? 0.5 : drift) / options.volumeSeconds) * wall.room[c]; }
+				}
+			}
+			// (Per cell and second, as the right-hand side counts. What the area is off by is made up at the rate
+			// that closes it in one update, not in one step: asked of a step of a hundredth of a millisecond, the
+			// last bit of an update, 0.4% of area took 15 MPa of suction and left the nodes at 20 m/s.)
+			const each = count > 0 ? (((particles.n * AREA - 0.5 * twice) / MACRO - 0.5 * dt * spanned) / (H * H) - asked) / count : 0;
+			for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; if (type[c]) rhs[c] += each * wall.room[c]; }
+		}
+		band.fill(0, 0, dof * BAND);
+		for (let k = 0; k < n; k += 1) {
+			const q = at[k];
+			band[q * BAND] = mass; band[(q + 1) * BAND] = mass;
+			ahead[q] = mass * (fromX[k] + dt * gx); ahead[q + 1] = mass * (fromY[k] + dt * gy);
+		}
+		for (let k = 0; k < n; k += 1) {
+			const pull = tension[k];
+			if (!(pull > 0)) continue;
+			const a = at[k], b = at[k + 1 < n ? k + 1 : 0], lo = a < b ? a : b, hi = a < b ? b : a, ex = dx[k], ey = dy[k];
+			ahead[a] += dt * pull * ex; ahead[a + 1] += dt * pull * ey; ahead[b] -= dt * pull * ex; ahead[b + 1] -= dt * pull * ey;
+			// Along the segment the rubber's stiffness, across it the pull over the length. (So the pull counts as
+			// it will point at the end of the step, and the pressure as it points at the beginning. A membrane
+			// that runs round the liquid, as that of a bag that rolls, is thereby held back at every node by
+			// its pull times the angle its segments make there times the angle it turns through within the step.
+			// That, and nothing physical, is what brings a bag that rolls to rest: ledger record 31.)
+			const across = pull / length[k];
+			const kxx = dt2 * (along * ex * ex + across * ey * ey), kxy = dt2 * (along - across) * ex * ey, kyy = dt2 * (along * ey * ey + across * ex * ex);
+			band[a * BAND] += kxx; band[(a + 1) * BAND + 1] += kxy; band[(a + 1) * BAND] += kyy;
+			band[b * BAND] += kxx; band[(b + 1) * BAND + 1] += kxy; band[(b + 1) * BAND] += kyy;
+			band[hi * BAND + hi - lo] -= kxx; band[hi * BAND + hi - lo - 1] -= kxy;
+			band[(hi + 1) * BAND + hi + 1 - lo] -= kxy; band[(hi + 1) * BAND + hi - lo] -= kyy;
+		}
+		// A node on the wall, or one that reaches it within this step, is made heavy across the wall: it keeps
+		// the velocity it is given there (none, or the one that takes it onto the wall) whatever pushes it.
+		for (let k = 0; k < n; k += 1) {
+			const state = stuck[k];
+			if (state === 0) continue;
+			const q = at[k], heavy = BAG_HELD * mass;
+			if ((state & 5) !== 0) { band[q * BAND] += heavy; if ((state & 4) !== 0) ahead[q] += heavy * goX[k]; }
+			if ((state & 10) !== 0) { band[(q + 1) * BAND] += heavy; if ((state & 8) !== 0) ahead[q + 1] += heavy * goY[k]; }
+		}
+		// Friction (record 31): a node the wall holds is held back along the wall by up to `friction` times
+		// the wall's push on it, against the way it slides. As a drag on its sliding it stays inside the
+		// solve: the push of the last step over the speed of its sliding (no less than BAG_CREEP), so that a
+		// node that slides fast feels the friction's most and one that hardly slides is as good as held.
+		// (A node that lies in a corner is held both ways already; one that only arrives is not rubbed yet.)
+		if (bag.friction > 0) {
+			const slid = bag.slid;
+			for (let k = 0; k < n; k += 1) {
+				const state = stuck[k];
+				slid[k] = 0;
+				if (state !== 1 && state !== 2) continue;
+				const q = at[k], push = state === 2 ? pressY[k] : pressX[k], slide = Math.abs(state === 2 ? wx[k] : wy[k]), reckoned = slide > BAG_CREEP ? slide : BAG_CREEP;
+				if (!(push > 0)) continue;
+				band[(state === 2 ? q : q + 1) * BAND] += (dt * bag.friction * push) / reckoned;
+				slid[k] = reckoned;
+			}
+		}
+		bandFactor(dof);
+		bandSolve(ahead, dof);
+		bag.scale = dt * H * H;
+		for (let s = 0; s < pieces; s += 1) {
+			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k], ny = -dx[k];
+			rhs[pieceCell[s]] -= pieceA[s] * (nx * ahead[a] + ny * ahead[a + 1]) + pieceB[s] * (nx * ahead[b] + ny * ahead[b + 1]);
+		}
+	}
+
+	/**
+	 * The nodes that the velocities just solved would take through the outer wall within the step. Each is
+	 * marked to arrive on the wall instead (4 across x, 8 across y), with the velocity that takes it there:
+	 * the step is then solved again, so that the liquid meets a membrane that stops at the wall. (Stopped
+	 * only afterwards, the nodes left the liquid behind them moving on: a bag dropped from 60 mm lost 8% of
+	 * its area in the step it landed.) Returns how many were marked.
+	 */
+	function bagArrivals(dt) {
+		const { n, x, y, wx, wy, stuck, goX, goY } = bag;
+		const low = BAG_SKIN, high = SIZE - BAG_SKIN;
+		let found = 0;
+		for (let k = 0; k < n; k += 1) {
+			const state = stuck[k];
+			if ((state & 5) === 0) {
+				const to = x[k] + dt * wx[k];
+				if (to < low) { goX[k] = (low - x[k]) / dt; stuck[k] |= 4; found += 1; }
+				else if (to > high) { goX[k] = (high - x[k]) / dt; stuck[k] |= 4; found += 1; }
+			}
+			if ((state & 10) === 0) {
+				const to = y[k] + dt * wy[k];
+				if (to < low) { goY[k] = (low - y[k]) / dt; stuck[k] |= 8; found += 1; }
+				else if (to > high) { goY[k] = (high - y[k]) / dt; stuck[k] |= 8; found += 1; }
+			}
+		}
+		return found;
+	}
+
+	/**
+	 * The bag's part of the pressure equation: adds `sign dt h^2 D W D^T v` to `out`, both listed as the
+	 * solver lists its cells (`pieceSlot`), and returns `v` times what was added, without the sign.
+	 */
+	function bagTimes(v, out, sign) {
+		const { n, at, work, pieces, pieceSlot, pieceNode, pieceA, pieceB, dx, dy } = bag;
+		const dof = 2 * n, scale = bag.scale;
+		work.fill(0, 0, dof);
+		for (let s = 0; s < pieces; s += 1) {
+			const value = v[pieceSlot[s]];
+			if (value === 0) continue;
+			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k] * value, ny = -dx[k] * value;
+			work[a] += pieceA[s] * nx; work[a + 1] += pieceA[s] * ny; work[b] += pieceB[s] * nx; work[b + 1] += pieceB[s] * ny;
+		}
+		bandSolve(work, dof);
+		let dot = 0;
+		for (let s = 0; s < pieces; s += 1) {
+			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k], ny = -dx[k], m = pieceSlot[s];
+			const more = scale * (pieceA[s] * (nx * work[a] + ny * work[a + 1]) + pieceB[s] * (nx * work[b] + ny * work[b + 1]));
+			out[m] += sign * more; dot += v[m] * more;
+		}
+		return dot;
+	}
+
+	/**
+	 * How many nodes slid, in the solve just done, more than BAG_SLIPS times faster than their friction's
+	 * drag was reckoned for. (Without the second solve a node that breaks loose is held too hard for the few
+	 * steps its drag takes to follow. Over the 126 runs of record 29's table with friction, 151,200 updates on
+	 * the Mac, the area was off by more than 2% in 365 updates without it and in 231 with it, and an update
+	 * took more than 8 steps 26 times without and 8 times with. It adds 6% to the time of such runs, and
+	 * nothing where no node slides.)
+	 */
+	function bagSlips() {
+		if (!(bag.friction > 0)) return 0;
+		const { n, wx, wy, stuck, slid } = bag;
+		let found = 0;
+		for (let k = 0; k < n; k += 1) {
+			const reckoned = slid[k], state = stuck[k];
+			if (!(reckoned > 0) || (state !== 1 && state !== 2)) continue;
+			if (Math.abs(state === 2 ? wx[k] : wy[k]) > BAG_SLIPS * reckoned) found += 1;
+		}
+		return found;
+	}
+
+	/** After the pressure is solved: the nodes' velocities with the pressure's push on them. */
+	function bagAfter() {
+		const { n, at, work, ahead, pieces, pieceCell, pieceNode, pieceA, pieceB, dx, dy, wx, wy } = bag;
+		const p = cells.p, held = cells.held, dof = 2 * n, scale = bag.scale;
+		work.fill(0, 0, dof);
+		for (let s = 0; s < pieces; s += 1) {
+			const c = pieceCell[s];
+			if (!held[c]) continue;
+			const k = pieceNode[s], a = at[k], b = at[k + 1 < n ? k + 1 : 0], nx = dy[k] * p[c], ny = -dx[k] * p[c];
+			work[a] += pieceA[s] * nx; work[a + 1] += pieceA[s] * ny; work[b] += pieceB[s] * nx; work[b + 1] += pieceB[s] * ny;
+		}
+		bandSolve(work, dof);
+		for (let k = 0; k < n; k += 1) { const q = at[k]; wx[k] = ahead[q] + scale * work[q]; wy[k] = ahead[q + 1] + scale * work[q + 1]; }
+	}
+
+	/**
+	 * Lists the closed faces of one grid that lie within a cell and a half of the membrane, with the
+	 * membrane's normal and velocity where it is nearest. Particles at the membrane read these faces. One
+	 * that `extend`, just before, could not give the liquid's velocity takes the membrane's.
+	 */
+	function nearBag(grid) {
+		const acrossX = grid.columns === N + 1, value = grid.value, open = acrossX ? wall.uOpen : wall.vOpen, columns = grid.columns;
+		const list = acrossX ? bag.uShut : bag.vShut, listX = acrossX ? bag.uShutX : bag.vShutX, listY = acrossX ? bag.uShutY : bag.vShutY, listWX = acrossX ? bag.uShutWX : bag.vShutWX, listWY = acrossX ? bag.uShutWY : bag.vShutWY;
+		const { bucketStart, bucketNode, dx, dy, length, wx, wy, n } = bag, bx = bag.x, by = bag.y;
+		const reach2 = (1.5 * H) ** 2;
+		let count = 0;
+		const iFrom = Math.max(acrossX ? 1 : 0, bag.i0 - 2), iTo = Math.min(N - 1, bag.i1 + (acrossX ? 3 : 2)), jFrom = Math.max(acrossX ? 0 : 1, bag.j0 - 2), jTo = Math.min(N - 1, bag.j1 + (acrossX ? 2 : 3));
+		for (let j = jFrom; j <= jTo; j += 1) {
+			for (let i = iFrom; i <= iTo; i += 1) {
+				const face = j * columns + i;
+				if (open[face] > 0) continue;
+				const px = acrossX ? i * H : (i + 0.5) * H, py = acrossX ? (j + 0.5) * H : j * H;
+				let best = reach2, which = -1, along = 0;
+				for (let oj = Math.max(0, acrossX ? j - 1 : j - 2); oj <= j + 1 && oj < N; oj += 1) {
+					for (let oi = Math.max(0, acrossX ? i - 2 : i - 1); oi <= i + 1 && oi < N; oi += 1) {
+						for (let e = bucketStart[oj * N + oi], end = bucketStart[oj * N + oi + 1]; e < end; e += 1) {
+							const k = bucketNode[e], rx = px - bx[k], ry = py - by[k];
+							let t = rx * dx[k] + ry * dy[k];
+							if (t < 0) t = 0; else if (t > length[k]) t = length[k];
+							const qx = rx - t * dx[k], qy = ry - t * dy[k], d2 = qx * qx + qy * qy;
+							if (d2 < best) { best = d2; which = k; along = t; }
+						}
+					}
+				}
+				if (which < 0) continue;
+				const next = which + 1 < n ? which + 1 : 0, share = length[which] > 0 ? along / length[which] : 0;
+				const mx = wx[which] + share * (wx[next] - wx[which]), my = wy[which] + share * (wy[next] - wy[which]);
+				if (!known[face]) value[face] = acrossX ? mx : my;
+				list[count] = face; listX[count] = dy[which]; listY[count] = -dx[which]; listWX[count] = mx; listWY[count] = my; count += 1;
+			}
+		}
+		if (acrossX) bag.uShutCount = count; else bag.vShutCount = count;
+	}
+
+	/**
+	 * What crosses the membrane is taken out of the faces `nearBag` listed, measured against the
+	 * membrane's own movement, as at the wheel (`slideAlongWheel`): the particles slide along the membrane
+	 * and move with it.
+	 */
+	function slideAlongBag() {
+		const { uShut, uShutX, uShutY, uShutWX, uShutWY, uShutBy, vShut, vShutX, vShutY, vShutWX, vShutWY, vShutBy, uShutCount, vShutCount } = bag;
+		const u = U.value, v = V.value;
+		for (let m = 0; m < uShutCount; m += 1) {
+			const k = uShut[m], i = k % (N + 1), j = (k - i) / (N + 1), a = i > 0 ? i - 1 : 0, b = i < N ? i : N - 1;
+			const into = (u[k] - uShutWX[m]) * uShutX[m] + (0.25 * (v[j * N + a] + v[j * N + b] + v[(j + 1) * N + a] + v[(j + 1) * N + b]) - uShutWY[m]) * uShutY[m];
+			uShutBy[m] = into * uShutX[m];
+		}
+		for (let m = 0; m < vShutCount; m += 1) {
+			const k = vShut[m], i = k % N, j = (k - i) / N, a = (j > 0 ? j - 1 : 0) * (N + 1) + i, b = (j < N ? j : N - 1) * (N + 1) + i;
+			const into = (0.25 * (u[a] + u[a + 1] + u[b] + u[b + 1]) - vShutWX[m]) * vShutX[m] + (v[k] - vShutWY[m]) * vShutY[m];
+			vShutBy[m] = into * vShutY[m];
+		}
+		for (let m = 0; m < uShutCount; m += 1) u[uShut[m]] -= uShutBy[m];
+		for (let m = 0; m < vShutCount; m += 1) v[vShut[m]] -= vShutBy[m];
+	}
+
+	/** The fastest node's speed. */
+	function bagSpeed() {
+		const { n, wx, wy } = bag;
+		let fastest = 0;
+		for (let k = 0; k < n; k += 1) { const v2 = wx[k] * wx[k] + wy[k] * wy[k]; if (v2 > fastest) fastest = v2; }
+		return Math.sqrt(fastest);
+	}
+
+	/**
+	 * Moves the nodes by their velocities. A node that reaches the outer wall stops there and is held on
+	 * it. One that was held kept all but no velocity through the solve; which way that little points says
+	 * whether the wall had to push it (it stays) or would have had to pull it (it is let go).
+	 */
+	function moveBag(dt) {
+		const { n, x, y, wx, wy, stuck, pressX, pressY } = bag;
+		const low = BAG_SKIN, high = SIZE - BAG_SKIN, hold = (BAG_HELD * bag.mass) / dt;
+		for (let k = 0; k < n; k += 1) {
+			let state = stuck[k];
+			// (The wall's push on a node it held: the little velocity the solve left the node, times the weight it was given.)
+			pressX[k] = 0; pressY[k] = 0;
+			if ((state & 4) !== 0) { x[k] = x[k] + dt * wx[k] < CENTRE ? low : high; wx[k] = 0; state = (state & 10) | 1; }
+			else if ((state & 1) !== 0) { const away = x[k] < CENTRE ? wx[k] : -wx[k]; wx[k] = 0; if (away > 0) state &= 10; else pressX[k] = -away * hold; }
+			else {
+				x[k] += dt * wx[k];
+				if (x[k] <= low) { x[k] = low; if (wx[k] < 0) wx[k] = 0; state |= 1; }
+				else if (x[k] >= high) { x[k] = high; if (wx[k] > 0) wx[k] = 0; state |= 1; }
+			}
+			if ((state & 8) !== 0) { y[k] = y[k] + dt * wy[k] < CENTRE ? low : high; wy[k] = 0; state = (state & 5) | 2; }
+			else if ((state & 2) !== 0) { const away = y[k] < CENTRE ? wy[k] : -wy[k]; wy[k] = 0; if (away > 0) state &= 5; else pressY[k] = -away * hold; }
+			else {
+				y[k] += dt * wy[k];
+				if (y[k] <= low) { y[k] = low; if (wy[k] < 0) wy[k] = 0; state |= 2; }
+				else if (y[k] >= high) { y[k] = high; if (wy[k] > 0) wy[k] = 0; state |= 2; }
+			}
+			stuck[k] = state;
+		}
+		stretchBag();
+	}
+
+	/**
+	 * Keeps the particles in the bag: one that is closer to the membrane than half the rest distance, or
+	 * beyond it, is put that far inside, and loses what speed it had towards the membrane, measured
+	 * against the membrane's own movement there. `spread` says that the particles were just spread
+	 * (`separate`): a particle moved then stays on its own velocity field, as in `shift`.
+	 */
+	function keepIn(spread) {
+		const { x, y, vx, vy, cux, cuy, cvx, cvy } = particles;
+		const count = particles.n, n = bag.n;
+		const { type, bucketStart, bucketNode, dx, dy, length, wx, wy } = bag, bx = bag.x, by = bag.y;
+		const gap = 0.5 * options.separation * SPACING, edge = 1e-6, top = SIZE - edge;
+		let put = 0;
+		for (let p = 0; p < count; p += 1) {
+			const px = x[p], py = y[p];
+			let i = Math.floor(px * PER_H), j = Math.floor(py * PER_H);
+			if (i > N - 1) i = N - 1;
+			if (j > N - 1) j = N - 1;
+			let best = Infinity, which = -1, along = 0;
+			for (let oj = j > 0 ? j - 1 : 0; oj <= j + 1 && oj < N; oj += 1) {
+				for (let oi = i > 0 ? i - 1 : 0; oi <= i + 1 && oi < N; oi += 1) {
+					for (let e = bucketStart[oj * N + oi], end = bucketStart[oj * N + oi + 1]; e < end; e += 1) {
+						const k = bucketNode[e], rx = px - bx[k], ry = py - by[k];
+						let t = rx * dx[k] + ry * dy[k];
+						if (t < 0) t = 0; else if (t > length[k]) t = length[k];
+						const qx = rx - t * dx[k], qy = ry - t * dy[k], d2 = qx * qx + qy * qy;
+						if (d2 < best) { best = d2; which = k; along = t; }
+					}
+				}
+			}
+			if (which < 0) {
+				if (type[j * N + i]) continue;
+				// Far outside the bag: the nearest of all the segments.
+				for (let k = 0; k < n; k += 1) {
+					const rx = px - bx[k], ry = py - by[k];
+					let t = rx * dx[k] + ry * dy[k];
+					if (t < 0) t = 0; else if (t > length[k]) t = length[k];
+					const qx = rx - t * dx[k], qy = ry - t * dy[k], d2 = qx * qx + qy * qy;
+					if (d2 < best) { best = d2; which = k; along = t; }
+				}
+			}
+			const k = which, next = k + 1 < n ? k + 1 : 0;
+			// Where the membrane is nearest, the way inward from there, and how far inside the particle is (negative: outside).
+			let fx, fy, mx, my, deep;
+			if (along > 0 && along < length[k]) {
+				mx = -dy[k]; my = dx[k];
+				deep = (px - bx[k]) * mx + (py - by[k]) * my;
+				fx = bx[k] + along * dx[k]; fy = by[k] + along * dy[k];
+			} else {
+				// Nearest a node, where two segments meet: inward is between their two normals.
+				const v = along > 0 ? next : k, before = v > 0 ? v - 1 : n - 1;
+				let ox = -(dy[before] + dy[v]), oy = dx[before] + dx[v];
+				const ol = Math.sqrt(ox * ox + oy * oy);
+				if (ol > 0) { ox /= ol; oy /= ol; } else { ox = -dy[v]; oy = dx[v]; }
+				const rx = px - bx[v], ry = py - by[v], away = Math.sqrt(best), within = rx * ox + ry * oy >= 0;
+				deep = within ? away : -away;
+				if (within && away > 1e-9) { mx = rx / away; my = ry / away; } else { mx = ox; my = oy; }
+				fx = bx[v]; fy = by[v];
+			}
+			if (deep < 0) { bag.escaped += 1; if (deep < bag.deepest) bag.deepest = deep; }
+			if (deep >= gap) continue;
+			let nx = fx + gap * mx, ny = fy + gap * my;
+			nx = nx < edge ? edge : nx > top ? top : nx; ny = ny < edge ? edge : ny > top ? top : ny;
+			if (spread) { const ax = nx - px, ay = ny - py; vx[p] += cux[p] * ax + cuy[p] * ay; vy[p] += cvx[p] * ax + cvy[p] * ay; }
+			x[p] = nx; y[p] = ny;
+			const share = length[k] > 0 ? along / length[k] : 0;
+			const out = -((vx[p] - wx[k] - share * (wx[next] - wx[k])) * mx + (vy[p] - wy[k] - share * (wy[next] - wy[k])) * my);
+			if (out > 0) { vx[p] += out * mx; vy[p] += out * my; }
+			put += 1;
+		}
+		bag.put = put;
+	}
+
+	/** Takes the bag off the grids: the faces and cells are the outer wall's own again. */
+	function liftBag() {
+		if (!bag.on) return;
+		wall.uOpen.set(wall.uOwn); wall.vOpen.set(wall.vOwn); wall.inside.set(wall.insideOwn); wall.room.set(wall.roomOwn);
+		for (let k = 0; k < uFaces; k += 1) wall.uPerOpen[k] = wall.uOwn[k] > 0 ? 1 / wall.uOwn[k] : 0;
+		for (let k = 0; k < vFaces; k += 1) wall.vPerOpen[k] = wall.vOwn[k] > 0 ? 1 / wall.vOwn[k] : 0;
+		for (let c = 0; c < N * N; c += 1) cells.port[c] &= 3;
+		bag.type.fill(0); bag.covered.fill(0); bag.bucketStart.fill(0);
+		bag.pieces = 0; bag.passes = 0; bag.i1 = -1; bag.j1 = -1; bag.uShutCount = 0; bag.vShutCount = 0;
+	}
+
+	function clearBag() {
+		bag.on = false; bag.n = 0; bag.pieces = 0; bag.passes = 0; bag.i0 = 0; bag.i1 = -1; bag.j0 = 0; bag.j1 = -1;
+		bag.lost = 0; bag.put = 0; bag.escaped = 0; bag.deepest = 0; bag.scale = 0; bag.uShutCount = 0; bag.vShutCount = 0;
+		bag.flow = 0; bag.up = 1; bag.down = 1; bag.laplace = 0;
+		bag.type.fill(0); bag.covered.fill(0); bag.sums.fill(0); bag.bucketStart.fill(0); bag.stuck.fill(0); bag.reach.fill(0); bag.mark.fill(0);
+		bag.pressX.fill(0); bag.pressY.fill(0); bag.slid.fill(0); bag.friction = 0;
+	}
+
+	/**
+	 * Takes the bag from what `bag.set` was given (see the handle): every particle in the box goes, and a
+	 * round bag full of liquid is put in.
+	 */
+	function setBag(spec) {
+		// (Pipes are set after the bag and taken out before it: the ports of a bag's pipes lie in the bag.)
+		if (ports.count > 0) throw new Error('take the pipes out before a bag is put in or taken out (pipes.set([]))');
+		if (spec === null || spec === undefined || spec === false) { liftBag(); bag.on = false; bag.n = 0; return; }
+		if (wall.round) throw new Error('a bag stands in the box, not in the round wall (stage 1)');
+		if (wheel.on) throw new Error('a bag and a wheel do not go together yet');
+		const number = (value, otherwise) => (value === undefined || value === null ? otherwise : Number(value));
+		const radius = Math.min(0.45 * SIZE, Math.max(3 * H, number(spec.radius, 0.03)));
+		const clear = radius + BAG_SKIN + 1e-4;
+		const cx = Math.min(SIZE - clear, Math.max(clear, number(spec.x, CENTRE))), cy = Math.min(SIZE - clear, Math.max(clear, number(spec.y, clear)));
+		const spacing = Math.min(2 * H, Math.max(0.5 * SPACING, number(spec.spacing, 0.004)));
+		const n = Math.min(MOST_NODES, Math.max(12, Math.round(number(spec.nodes, (2 * Math.PI * radius) / spacing))));
+		const tension = Math.max(0, number(spec.tension, 10)), stiffness = Math.max(1e-3, number(spec.stiffness, 40)), sigma = Math.max(0.01, number(spec.mass, 1)), friction = Math.max(0, number(spec.friction, 0));
+		if (!Number.isFinite(cx + cy + radius + spacing + tension + stiffness + sigma + friction)) throw new Error('a bag needs x, y and radius in metres, tension and stiffness in N/m, mass in kg/m^2 and a friction coefficient');
+		liftBag();
+		// The liquid: two rings of particles along the membrane and a lattice within them, as in the round wall (`seedRound`).
+		let seedValue = 0x2468ace1;
+		const random = () => ((seedValue = (Math.imul(seedValue, 1664525) + 1013904223) >>> 0) / 4294967296 - 0.5) * 0.2;
+		const px = [], py = [];
+		const lattice2 = (radius - 2.1 * SPACING) ** 2;
+		for (let row = Math.max(0, Math.floor((cy - radius) / SPACING)); row <= Math.min(FINE - 1, Math.floor((cy + radius) / SPACING)); row += 1) {
+			for (let col = Math.max(0, Math.floor((cx - radius) / SPACING)); col <= Math.min(FINE - 1, Math.floor((cx + radius) / SPACING)); col += 1) {
+				const ox = (col + 0.5) * SPACING - cx, oy = (row + 0.5) * SPACING - cy;
+				if (ox * ox + oy * oy > lattice2) continue;
+				px.push((col + 0.5 + random()) * SPACING); py.push((row + 0.5 + random()) * SPACING);
+			}
+		}
+		for (const depth of [1.5, 0.5]) {
+			const ring = radius - depth * SPACING, count = Math.round((2 * Math.PI * ring) / SPACING);
+			for (let index = 0; index < count; index += 1) {
+				const angle = (2 * Math.PI * (index + 0.5 * depth)) / count - 0.5 * Math.PI, along = random() * SPACING, inward = Math.abs(random()) * SPACING;
+				px.push(cx + (ring - inward) * Math.cos(angle) - along * Math.sin(angle)); py.push(cy + (ring - inward) * Math.sin(angle) + along * Math.cos(angle));
+			}
+		}
+		const count = px.length;
+		if (count > CAPACITY) throw new Error(`${count} particles do not fit the box (${CAPACITY} at most)`);
+		const places = px.map((_, index) => index).sort((a, b) => Math.floor(py[a] / SPACING) - Math.floor(py[b] / SPACING) || px[a] - px[b]);
+		const stable = kinds.map((_, index) => index).sort((a, b) => kinds[b].density - kinds[a].density);
+		const rank = new Uint32Array(count);
+		[...places].sort((a, b) => py[a] - py[b]).forEach((index, position) => { rank[index] = position; });
+		const s = particles;
+		for (let p = 0; p < count; p += 1) {
+			const index = places[p];
+			s.x[p] = px[index]; s.y[p] = py[index]; s.vx[p] = 0; s.vy[p] = 0; s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
+			s.kind[p] = stable[Math.min(kinds.length - 1, Math.floor((rank[index] * kinds.length) / count))];
+			s.density[p] = kinds[s.kind[p]].density; s.viscosity[p] = kinds[s.kind[p]].viscosity;
+		}
+		s.n = count; exchanges += 1;
+		// The membrane: a ring of nodes that encloses as much area as the particles stand for.
+		const around = Math.sqrt((2 * count * AREA) / (n * Math.sin((2 * Math.PI) / n)));
+		bag.n = n;
+		for (let k = 0; k < n; k += 1) {
+			const angle = (2 * Math.PI * k) / n;
+			bag.x[k] = cx + around * Math.cos(angle); bag.y[k] = cy + around * Math.sin(angle); bag.wx[k] = 0; bag.wy[k] = 0; bag.stuck[k] = 0; bag.pressX[k] = 0; bag.pressY[k] = 0;
+			bag.at[k] = 2 * (k < Math.ceil(n / 2) ? 2 * k : 2 * (n - 1 - k) + 1);
+		}
+		// It is laid stretched: at the pull asked for, a segment is `1 + tension / stiffness` times its rest length.
+		const chord = 2 * around * Math.sin(Math.PI / n);
+		bag.rest = chord / (1 + tension / stiffness); bag.stiffness = stiffness; bag.sigma = sigma; bag.mass = sigma * bag.rest; bag.friction = friction;
+		bag.lost = 0; bag.put = 0; bag.escaped = 0; bag.deepest = 0;
+		bag.flow = 0; bag.up = 1; bag.down = 1; bag.laplace = 0; bag.middleX = cx; bag.middleY = cy;
+		bag.on = true;
+		stretchBag();
+	}
+
+	/** The bag as it is, for the handle's `bag.read`. */
+	function readBag() {
+		if (!bag.on) return null;
+		const { n, x, y, wx, wy, length, tension, type, stuck, pressX, pressY } = bag;
+		let area = 0, around = 0, pull = 0, least = Infinity, most = -Infinity, fastest = 0, held = 0, borne = 0, leant = 0;
+		for (let k = 0; k < n; k += 1) {
+			const next = k + 1 < n ? k + 1 : 0;
+			area += x[k] * y[next] - x[next] * y[k]; around += length[k]; pull += tension[k];
+			if (tension[k] < least) least = tension[k];
+			if (tension[k] > most) most = tension[k];
+			const v2 = wx[k] * wx[k] + wy[k] * wy[k];
+			if (v2 > fastest) fastest = v2;
+			if ((stuck[k] & 3) !== 0) held += 1;
+			borne += pressY[k]; leant += pressX[k];
+		}
+		let sum = 0, low = Infinity, high = -Infinity, count = 0;
+		for (let c = 0; c < N * N; c += 1) { if (!type[c]) continue; const p = cells.p[c]; sum += p; count += 1; if (p < low) low = p; if (p > high) high = p; }
+		return {
+			nodes: n, x: Array.from(x.subarray(0, n)), y: Array.from(y.subarray(0, n)), wx: Array.from(wx.subarray(0, n)), wy: Array.from(wy.subarray(0, n)),
+			area: 0.5 * area, liquid: particles.n * AREA, around, rest: n * bag.rest, stiffness: bag.stiffness, mass: bag.sigma,
+			// The friction's coefficient, and how hard the floor and the ceiling (`borne`) and the walls to the sides (`leant`) pushed the nodes they held in the last step, N per metre of depth.
+			friction: bag.friction, borne, leant,
+			tension: { mean: pull / n, least, most }, speed: Math.sqrt(fastest), held,
+			cells: count, pressure: count > 0 ? { mean: sum / count, least: low, most: high } : null,
+			pieces: bag.pieces, lost: bag.lost, put: bag.put, escaped: bag.escaped, deepest: bag.deepest,
+			// For the pipes that end in the bag: the middle of the membrane (as of the last step with such a pipe), the area per
+			// second they asked for in the last step (into the bag positive), and how freely liquid may be let in and drawn out.
+			middle: { x: bag.middleX, y: bag.middleY }, flow: bag.flow, up: bag.up, down: bag.down, laplace: bag.laplace
+		};
+	}
+
+	/**
 	 * Pipes (`pipes.set` on the handle). A pipe takes liquid in at its inlets and lets it out again, in
 	 * the order it came, at its outlets; both are discs that may lie anywhere in the box.
 	 *   An inlet draws on the liquid around it from every side: the cells its disc covers are asked to
@@ -503,6 +2224,14 @@ function build(memory = null) {
 	 * strand, and `spread` is how far the outermost nozzles point outward (sideways speed over the speed
 	 * along gravity: 0.47 is 25 degrees). Without them (1 and 0) the liquid leaves in one piece as above.
 	 *   The box and the pipes together keep every particle.
+	 *   A pipe may end in a bag (record 30): a port that says `bag: true` sits at the middle of the membrane
+	 * and moves with it. Let out there, liquid makes the bag swell; drawn in there, it lets the bag shrink
+	 * (the bag's area follows its particles, see `bagAhead`). The particles let out take the liquid's
+	 * velocity where they are put, not a jet's: the bag is not pushed about by its own filling. A pipe
+	 * with no other port is a tank: `content` says what it holds to begin with, and it gives or takes
+	 * until it is empty or the bag will not give or take more (BAG_SLACK). `push` is the pressure (Pa) up
+	 * to which the pump still fills a bag: against the last quarter of it the flow thins out, so a bag of
+	 * stiff rubber takes little. While a bag is in the box every port lies in it: there is no liquid outside.
 	 */
 	const ports = {
 		count: 0,
@@ -513,7 +2242,9 @@ function build(memory = null) {
 		/** Particles that have passed each port so far, per liquid. */
 		passed: new Uint32Array(MOST_PORTS * MOST_KINDS),
 		/** How an outlet scatters what it lets out (see above), and which of its nozzles is next. */
-		spread: new Float64Array(MOST_PORTS), open: new Float64Array(MOST_PORTS), turn: new Int32Array(MOST_PORTS)
+		spread: new Float64Array(MOST_PORTS), open: new Float64Array(MOST_PORTS), turn: new Int32Array(MOST_PORTS),
+		/** Whether the port lies in the bag, at the middle of the membrane (see above). */
+		bag: new Uint8Array(MOST_PORTS)
 	};
 	/** A shower lets the liquid out no faster than this (m/s), however small the share of its mouth that is open: faster drops cost steps. */
 	const SHOWER_FASTEST = 1.5;
@@ -521,6 +2252,8 @@ function build(memory = null) {
 	const pipes = {
 		count: 0,
 		flow: new Float64Array(MOST_PIPES), capacity: new Float64Array(MOST_PIPES), inlets: new Uint8Array(MOST_PIPES), outlets: new Uint8Array(MOST_PIPES),
+		/** The pressure up to which the pump fills a bag (Pa); 0 for any. */
+		push: new Float64Array(MOST_PIPES),
 		/** What each pipe holds: the liquids of its particles in the order they came, as a ring. */
 		queue: new Uint8Array(MOST_PIPES * CAPACITY), head: new Int32Array(MOST_PIPES), length: new Int32Array(MOST_PIPES),
 		/** Particles that were in a pipe when it was taken away. */
@@ -544,6 +2277,17 @@ function build(memory = null) {
 	function setPipes(list) {
 		if (!Array.isArray(list)) throw new Error('pipes.set takes a list of pipes');
 		if (list.length > MOST_PIPES) throw new Error(`at most ${MOST_PIPES} pipes`);
+		// Before anything is changed: where the ports may lie, and what the pipes are to hold.
+		const loads = list.map((entry) => {
+			for (const port of [...(entry.inlets ?? []), ...(entry.outlets ?? [])]) {
+				if (port.bag && !bag.on) throw new Error('a port in the bag needs a bag in the box');
+				if (!port.bag && bag.on) throw new Error('with a bag in the box, a pipe ends in the bag ({ bag: true }): there is no liquid outside it');
+			}
+			if (entry.content === undefined || entry.content === null) return null;
+			const load = Array.from(entry.content, (liquid) => (typeof liquid === 'number' ? liquid : kinds.findIndex((kind) => kind.name === liquid)));
+			if (load.length > CAPACITY || load.some((kind) => !(Number.isInteger(kind) && kind >= 0 && kind < kinds.length))) throw new Error(`a pipe's content is a list of at most ${CAPACITY} of the simulation's liquids`);
+			return load;
+		});
 		for (let pipe = list.length; pipe < pipes.count; pipe += 1) { pipes.lost += pipes.length[pipe]; pipes.length[pipe] = 0; pipes.head[pipe] = 0; }
 		const before = { owed: Array.from(ports.owed), inlet: Array.from(ports.inlet), pipe: Array.from(ports.pipe), count: ports.count };
 		let count = 0;
@@ -551,14 +2295,22 @@ function build(memory = null) {
 			const inlets = entry.inlets ?? [], outlets = entry.outlets ?? [];
 			pipes.flow[pipe] = Math.max(0, Number(entry.flow) || 0);
 			pipes.capacity[pipe] = Math.max(0, Number(entry.capacity) || 0);
+			pipes.push[pipe] = Math.max(0, Number(entry.push) || 0);
 			pipes.inlets[pipe] = inlets.length; pipes.outlets[pipe] = outlets.length;
+			// What the pipe is said to hold replaces what it held; a pipe that is not told keeps it.
+			if (loads[pipe]) {
+				pipes.lost += pipe < pipes.count ? pipes.length[pipe] : 0;
+				pipes.head[pipe] = 0; pipes.length[pipe] = loads[pipe].length;
+				pipes.queue.set(loads[pipe], pipe * CAPACITY);
+			}
 			for (const [inlet, group] of [[1, inlets], [0, outlets]]) {
 				for (const port of group) {
 					if (count >= MOST_PORTS) throw new Error(`at most ${MOST_PORTS} ports`);
-					ports.x[count] = Math.min(SIZE, Math.max(0, Number(port.x)));
-					ports.y[count] = Math.min(SIZE, Math.max(0, Number(port.y)));
+					ports.bag[count] = port.bag ? 1 : 0;
+					ports.x[count] = port.bag ? bag.middleX : Math.min(SIZE, Math.max(0, Number(port.x)));
+					ports.y[count] = port.bag ? bag.middleY : Math.min(SIZE, Math.max(0, Number(port.y)));
 					ports.radius[count] = Math.min(6 * H, Math.max(0.5 * SPACING, Number(port.radius)));
-					if (!Number.isFinite(ports.x[count] + ports.y[count] + ports.radius[count])) throw new Error('a port needs x, y and radius in metres');
+					if (!Number.isFinite(ports.x[count] + ports.y[count] + ports.radius[count])) throw new Error(port.bag ? 'a port in the bag needs a radius in metres' : 'a port needs x, y and radius in metres');
 					ports.inlet[count] = inlet; ports.pipe[count] = pipe;
 					ports.spread[count] = inlet ? 0 : Math.min(4, Math.max(0, Number(port.spread) || 0));
 					ports.open[count] = inlet ? 1 : Math.min(1, Math.max(0.05, Number(port.open ?? 1) || 1));
@@ -568,15 +2320,17 @@ function build(memory = null) {
 				}
 			}
 		});
-		for (let m = count; m < MOST_PORTS; m += 1) { ports.owed[m] = 0; ports.asked[m] = 0; }
+		for (let m = count; m < MOST_PORTS; m += 1) { ports.owed[m] = 0; ports.asked[m] = 0; ports.bag[m] = 0; }
 		ports.count = count; pipes.count = list.length;
+		bag.flow = 0;
 		layPorts();
 	}
 
 	/** The cells each port's disc covers (the cell of its centre at the least), and where suction is allowed. */
 	function layPorts() {
-		const mark = cells.port;
-		mark.fill(0);
+		const mark = cells.port, own = bag.type;
+		// (What the bag has marked as its cells stays: see `shapeBag`.)
+		for (let c = 0; c < N * N; c += 1) mark[c] &= 4;
 		for (let m = 0; m < ports.count; m += 1) {
 			const px = ports.x[m], py = ports.y[m], radius = ports.radius[m], reach = radius + 1.5 * H, active = pipes.flow[ports.pipe[m]] > 0;
 			const home = Math.min(N - 1, Math.floor(py * PER_H)) * N + Math.min(N - 1, Math.floor(px * PER_H));
@@ -584,7 +2338,9 @@ function build(memory = null) {
 			for (let j = Math.max(0, Math.floor((py - reach) * PER_H)); j <= Math.min(N - 1, Math.floor((py + reach) * PER_H)); j += 1) {
 				for (let i = Math.max(0, Math.floor((px - reach) * PER_H)); i <= Math.min(N - 1, Math.floor((px + reach) * PER_H)); i += 1) {
 					const c = j * N + i, away = Math.hypot((i + 0.5) * H - px, (j + 0.5) * H - py);
-					if (!wall.inside[c]) continue;
+					// (The outer wall's own cells: a wheel that lies over the port now will have turned on by the next step.
+					// For a port in the bag, the bag's cells as it lies in this step.)
+					if (ports.bag[m] ? !own[c] : !wall.insideOwn[c]) continue;
 					if ((away <= radius || c === home) && count < PORT_CELLS) { ports.cells[m * PORT_CELLS + count] = c; count += 1; if (active) mark[c] |= 1; }
 					if (active && ports.inlet[m] && away <= reach) mark[c] |= 2;
 				}
@@ -603,7 +2359,8 @@ function build(memory = null) {
 			if (!(flow > 0) || count === 0) continue;
 			let rate;
 			if (ports.inlet[m]) {
-				rate = -flow / pipes.inlets[pipe];
+				// (Out of a bag no faster than its membrane allows: see BAG_SLACK.)
+				rate = (-flow / pipes.inlets[pipe]) * (ports.bag[m] ? bag.down : 1);
 				// Outlets that cannot pass what the pump asks (a small mouth deep in liquid, a mouth shut in) leave
 				// the rest in the pipe. Past some slack the pump slows to what they do pass, so that the pipe
 				// holds little more than its volume instead of swallowing the box. A pipe without outlets only takes.
@@ -616,7 +2373,10 @@ function build(memory = null) {
 				// the pump runs; what could not be placed in the steps before is still owed, within two updates' worth.
 				// The liquid is asked for room at the pump's rate, not for all that is owed within this step:
 				// a step can be a millionth of an update long, and the pressure that request took blew the liquid apart.
-				const share = flow / pipes.outlets[pipe], ready = Math.max(0, pipes.length[pipe] * AREA - pipes.capacity[pipe]) / pipes.outlets[pipe];
+				// Into a bag no faster than the bag takes it, and thinning out as the pressure the membrane puts on the
+				// liquid comes within a quarter of what the pump pushes against.
+				const push = pipes.push[pipe], lets = !ports.bag[m] ? 1 : push > 0 ? Math.min(bag.up, Math.max(0, (push - bag.laplace) / (0.25 * push))) : bag.up;
+				const share = (flow * lets) / pipes.outlets[pipe], ready = Math.max(0, pipes.length[pipe] * AREA - pipes.capacity[pipe]) / pipes.outlets[pipe];
 				ports.owed[m] = Math.min(ready, ports.owed[m] + share * dt, 2 * share * MACRO + AREA);
 				rate = Math.min(share, ready / dt);
 			}
@@ -634,6 +2394,7 @@ function build(memory = null) {
 				reached += 1;
 			}
 			ports.asked[m] = (rate * reached) / count;
+			if (ports.bag[m]) bag.flow += ports.asked[m];
 		}
 	}
 
@@ -651,9 +2412,14 @@ function build(memory = null) {
 			pick.index[found] = p; pick.distance[found] = d2; found += 1;
 		}
 		if (wanted > found) wanted = found;
+		// In the box, the nearest to the centre go first. In a bag, any within the disc, each as likely as
+		// the next: the cells of the disc are asked to converge all alike, and taking the nearest left a
+		// hole at the hose's end that the liquid view showed as a bubble, a third of the disc across at 20 cm^2/s.
+		const any = ports.bag[m] === 1;
 		for (let k = 0; k < wanted; k += 1) {
 			let nearest = k;
-			for (let q = k + 1; q < found; q += 1) if (pick.distance[q] < pick.distance[nearest]) nearest = q;
+			if (any) { jitter = (Math.imul(jitter, 1664525) + 1013904223) >>> 0; nearest = k + (jitter >>> 8) % (found - k); }
+			else for (let q = k + 1; q < found; q += 1) if (pick.distance[q] < pick.distance[nearest]) nearest = q;
 			const index = pick.index[nearest], distance = pick.distance[nearest];
 			pick.index[nearest] = pick.index[k]; pick.distance[nearest] = pick.distance[k]; pick.index[k] = index; pick.distance[k] = distance;
 		}
@@ -712,7 +2478,7 @@ function build(memory = null) {
 		const leaveX = pull > 1e-9 ? (speed * gx) / pull : 0, leaveY = pull > 1e-9 ? (speed * gy) / pull : 0;
 		// A shower: the unit vectors along gravity and across it, half the length of the row of nozzles,
 		// and the speed through the open share of the mouth. Without gravity there is no row, and nothing scatters.
-		const spread = ports.spread[m], open = ports.open[m], shower = (spread > 0 || open < 1) && pull > 1e-9;
+		const spread = ports.spread[m], open = ports.open[m], shower = (spread > 0 || open < 1) && pull > 1e-9 && ports.bag[m] === 0;
 		const downX = shower ? gx / pull : 0, downY = shower ? gy / pull : 0, acrossX = -downY, acrossY = downX;
 		const half = Math.max(0, radius - 0.4 * SPACING), fast = Math.max(speed, Math.min(speed / open, SHOWER_FASTEST));
 		let placed = 0;
@@ -730,7 +2496,9 @@ function build(memory = null) {
 			for (let q = 0; q < placed; q += 1) { const dx = pick.newX[q] - sx, dy = pick.newY[q] - sy; if (dx * dx + dy * dy < clear2) return false; }
 			return true;
 		};
-		const inside = (sx, sy) => wall.round ? (sx - CENTRE) ** 2 + (sy - CENTRE) ** 2 <= rim2 : sx >= 0.5 * SPACING && sx <= SIZE - 0.5 * SPACING && sy >= 0.5 * SPACING && sy <= SIZE - 0.5 * SPACING;
+		// (In the bag: inside the membrane, no closer to it than the particles are kept: see `keepIn`.)
+		const inBag = ports.bag[m] === 1, skin = 0.5 * options.separation * SPACING + 1e-5;
+		const inside = (sx, sy) => (inBag ? depthInBag(sx, sy) >= skin : (wall.round ? (sx - CENTRE) ** 2 + (sy - CENTRE) ** 2 <= rim2 : sx >= 0.5 * SPACING && sx <= SIZE - 0.5 * SPACING && sy >= 0.5 * SPACING && sy <= SIZE - 0.5 * SPACING) && !(wheel.on && atWheel(sx, sy)));
 		/** The pipe's next particle, put at (sx, sy). */
 		const put = (sx, sy) => {
 			pick.newX[placed] = sx; pick.newY[placed] = sy;
@@ -743,6 +2511,10 @@ function build(memory = null) {
 				const along = (sx - px) * acrossX + (sy - py) * acrossY;
 				const lean = half > 0 ? spread * Math.max(-1, Math.min(1, along / half)) : 0, length = Math.sqrt(1 + lean * lean);
 				s.vx[p] = (fast * (downX + lean * acrossX)) / length; s.vy[p] = (fast * (downY + lean * acrossY)) / length;
+			} else if (inBag) {
+				// The liquid's velocity at the place: the room was made by the pressure, and a jet would push the bag about.
+				sample(U.value, N + 1, N, 0, 0.5, sx, sy); s.vx[p] = out[0];
+				sample(V.value, N, N + 1, 0.5, 0, sx, sy); s.vy[p] = out[0];
 			} else { s.vx[p] = leaveX; s.vy[p] = leaveY; }
 			s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
 			s.kind[p] = kind; s.density[p] = kinds[kind].density; s.viscosity[p] = kinds[kind].viscosity;
@@ -979,6 +2751,16 @@ function build(memory = null) {
 			dg[m] = diagonal[c]; b[m] = rhs[c]; x[m] = p[c];
 		}
 		ke[count] = 0; kn[count] = 0; factor[count] = 0; x[count] = 0; z[count] = 0; d[count] = 0;
+		// A bag adds `dt h^2 D W D^T` to the system (see `bag`): the places in the list of the cells its pieces count for.
+		const bagged = bag.on && bag.pieces > 0;
+		if (bagged) { const { pieces, pieceCell, pieceSlot } = bag; for (let s = 0; s < pieces; s += 1) { const c = pieceCell[s]; pieceSlot[s] = held[c] ? slot[c] : count; } }
+		// A free wheel adds `pull s s^T` to the system (see `wheel`): the places in the list of the cells it sweeps.
+		const pull = wheel.pull, sweptSlot = wheel.slots, sweptBy = wheel.sweeps;
+		let swept = 0;
+		if (pull > 0) {
+			const sweep = wheel.s;
+			for (let j = wheel.j0; j <= wheel.j1; j += 1) for (let i = wheel.i0; i <= wheel.i1; i += 1) { const c = j * N + i; if (held[c] && sweep[c] !== 0) { sweptSlot[swept] = slot[c]; sweptBy[swept] = sweep[c]; swept += 1; } }
+		}
 		// Modified incomplete Cholesky, level 0 (Bridson, "Fluid Simulation for Computer Graphics"):
 		// about a fifth of the iterations of plain diagonal scaling on this grid. `lw` and `ls` are the
 		// factor's west and south entries, kept for the forward sweep.
@@ -997,6 +2779,15 @@ function build(memory = null) {
 			const rm = b[m] - (dg[m] * x[m] - kw[m] * x[west[m]] - ke[m] * x[east[m]] - ks[m] * x[south[m]] - kn[m] * x[north[m]]);
 			r[m] = rm; norm0 += b[m] * b[m]; norm += rm * rm;
 		}
+		if (swept > 0) {
+			let turning = 0;
+			for (let e = 0; e < swept; e += 1) turning += sweptBy[e] * x[sweptSlot[e]];
+			turning *= pull;
+			for (let e = 0; e < swept; e += 1) r[sweptSlot[e]] -= sweptBy[e] * turning;
+			norm = 0;
+			for (let m = 0; m < count; m += 1) norm += r[m] * r[m];
+		}
+		if (bagged) { bagTimes(x, r, -1); norm = 0; for (let m = 0; m < count; m += 1) norm += r[m] * r[m]; }
 		const target = tolerance ** 2 * norm0;
 		let iterations = 0;
 		if (norm > target && norm0 > 0) {
@@ -1015,6 +2806,13 @@ function build(memory = null) {
 					const dm = d[m], qm = dg[m] * dm - kw[m] * d[west[m]] - ke[m] * d[east[m]] - ks[m] * d[south[m]] - kn[m] * d[north[m]];
 					q[m] = qm; dq += dm * qm;
 				}
+				if (swept > 0) {
+					let turning = 0;
+					for (let e = 0; e < swept; e += 1) turning += sweptBy[e] * d[sweptSlot[e]];
+					turning *= pull;
+					for (let e = 0; e < swept; e += 1) { const m = sweptSlot[e], more = sweptBy[e] * turning; q[m] += more; dq += d[m] * more; }
+				}
+				if (bagged) dq += bagTimes(d, q, 1);
 				if (!(dq > 0)) break;
 				const alpha = rz / dq;
 				norm = 0;
@@ -1043,6 +2841,11 @@ function build(memory = null) {
 			}
 		}
 		for (let m = 0; m < count; m += 1) p[list[m]] = x[m];
+		if (swept > 0) {
+			let turning = 0;
+			for (let e = 0; e < swept; e += 1) turning += sweptBy[e] * x[sweptSlot[e]];
+			wheel.lift = pull * turning;
+		} else wheel.lift = 0;
 		stats.iterations += iterations; stats.solves += 1;
 		return norm0 > 0 ? Math.sqrt(norm / norm0) : 0;
 	}
@@ -1055,6 +2858,8 @@ function build(memory = null) {
 	 */
 	function takeBack() {
 		const { fluid, held, rhs, p } = cells;
+		// (A free wheel has changed its speed by `lift` since the right-hand side was made: what it sweeps out of a cell has changed with it.)
+		const lift = wheel.pull > 0 ? wheel.lift : 0, sweep = wheel.s;
 		let changed = 0;
 		for (let j = 0; j < N; j += 1) {
 			for (let i = 0; i < N; i += 1) {
@@ -1065,6 +2870,7 @@ function build(memory = null) {
 				if (i < N - 1 && held[c + 1]) squeeze -= U.k[j * (N + 1) + i + 1] * p[c + 1];
 				if (j > 0 && held[c - N]) squeeze -= V.k[j * N + i] * p[c - N];
 				if (j < N - 1 && held[c + N]) squeeze -= V.k[(j + 1) * N + i] * p[c + N];
+				if (lift !== 0) squeeze += sweep[c] * lift;
 				if (squeeze < -0.5) { held[c] = 1; changed += 1; }
 			}
 		}
@@ -1099,7 +2905,7 @@ function build(memory = null) {
 			for (let i = 0; i < N; i += 1) {
 				const c = j * N + i;
 				// Start from the cells that carried pressure in the previous step.
-				held[c] = fluid[c] && !(loose[c] && !options.tension && (port[c] & 2) === 0) ? 1 : 0;
+				held[c] = fluid[c] && !(loose[c] && !options.tension && (port[c] & 6) === 0) ? 1 : 0;
 				if (!fluid[c]) { rhs[c] = 0; p[c] = 0; loose[c] = 0; continue; }
 				if (!held[c]) p[c] = 0;
 				diagonal[c] = U.k[j * (N + 1) + i] + U.k[j * (N + 1) + i + 1] + V.k[j * N + i] + V.k[(j + 1) * N + i];
@@ -1109,13 +2915,26 @@ function build(memory = null) {
 				// Where the particles have drifted denser or thinner than seeded, ask for a little divergence,
 				// at a rate that does not depend on the step. Cells next to air are partly filled by nature,
 				// so they are only ever asked to expand.
-				// Where a port takes liquid in or lets it out, the port says how much (see `askPorts`).
-				const drift = (port[c] & 1) !== 0 ? 0 : Math.max(surface ? 0 : -0.5, Math.min(0.5, fill[c] - 1));
+				// Where a port takes liquid in or lets it out, the port says how much (see `askPorts`). In a bag the
+				// cells of a port ask for their filling all the same: taking particles out at a set rate while the
+				// liquid closes in at a rate that goes with how many are left empties the place (a hole at the
+				// hose's end, a third as dense as the liquid at 20 cm^2/s), and nothing else brings them back.
+				const drift = (port[c] & 5) === 1 ? 0 : Math.max(surface ? 0 : -0.5, Math.min(0.5, fill[c] - 1));
 				// (In a cell that the wall cuts, of the part of it that is open.)
 				rhs[c] = -divergence + (options.volumeSeconds > 0 ? (drift / options.volumeSeconds) * wall.room[c] : 0);
 			}
 		}
+		bag.flow = 0;
 		if (ports.count > 0) askPorts(dt);
+		if (wheel.on) {
+			// What the wheel sweeps out of each cell, at the speed it would have if the liquid did not push it;
+			// how the liquid's push changes that speed is part of the system (see `solve`).
+			const slowed = 1 + dt * wheel.friction, sweep = wheel.s;
+			wheel.ahead = wheel.free ? wheel.speed / slowed : wheel.held;
+			wheel.pull = wheel.free ? (dt * H * H) / (wheel.inertia * slowed) : 0;
+			for (let j = wheel.j0; j <= wheel.j1; j += 1) for (let i = wheel.i0; i <= wheel.i1; i += 1) { const c = j * N + i; if (fluid[c]) rhs[c] -= wheel.ahead * sweep[c]; }
+		}
+		if (bag.on) bagAhead(dt, false);
 		const before = stats.iterations;
 		if (!options.tension) takeBack();
 		// While it is still being decided which cells pull, a rough solve is enough to see them; the
@@ -1125,21 +2944,35 @@ function build(memory = null) {
 		for (let round = 0; round < options.releaseRounds && !options.tension; round += 1) {
 			let changed = 0;
 			for (let c = 0; c < N * N; c += 1) {
-				if (held[c] && p[c] < -1 && (port[c] & 2) === 0) { held[c] = 0; p[c] = 0; changed += 1; }
+				if (held[c] && p[c] < -1 && (port[c] & 6) === 0) { held[c] = 0; p[c] = 0; changed += 1; }
 			}
 			changed += takeBack();
 			if (changed === 0) break;
 			residual = solve(rough);
 		}
 		if (residual > options.tolerance) residual = solve(options.tolerance);
+		if (bag.on) {
+			// The nodes' velocities with this pressure; and once more, with the nodes that would pass the wall held to arrive on it
+			// and with the friction reckoned anew for the nodes that slid much faster than it was reckoned for.
+			bagAfter();
+			for (let round = 0; round < 3 && bagArrivals(dt) + bagSlips() > 0; round += 1) { bagAhead(dt, true); residual = solve(options.tolerance); bagAfter(); }
+		}
 		if (options.releaseRounds < 3 && !options.tension) {
-			for (let c = 0; c < N * N; c += 1) if (held[c] && p[c] < -1 && (port[c] & 2) === 0) held[c] = 0;
+			for (let c = 0; c < N * N; c += 1) if (held[c] && p[c] < -1 && (port[c] & 6) === 0) held[c] = 0;
 		}
 		for (let c = 0; c < N * N; c += 1) {
 			if (!fluid[c]) continue;
-			if (!options.tension && p[c] < 0 && (port[c] & 2) === 0) p[c] = 0;
+			if (!options.tension && p[c] < 0 && (port[c] & 6) === 0) p[c] = 0;
 			loose[c] = held[c] ? 0 : 1;
 			stats.released += loose[c];
+		}
+		if (wheel.on) {
+			// The pressure's torque on the wheel, with the pressures the liquid is about to be moved by, and the speed that leaves the wheel.
+			const sweep = wheel.s;
+			let sum = 0;
+			for (let j = wheel.j0; j <= wheel.j1; j += 1) for (let i = wheel.i0; i <= wheel.i1; i += 1) { const c = j * N + i; if (fluid[c]) sum += sweep[c] * p[c]; }
+			wheel.torque = H * H * sum;
+			wheel.speed = wheel.ahead + wheel.pull * sum;
 		}
 		stats.maxIterations = Math.max(stats.maxIterations, stats.iterations - before);
 		stats.worstResidual = Math.max(stats.worstResidual, residual);
@@ -1497,6 +3330,8 @@ function build(memory = null) {
 		else if (options.pieces) for (let part = 0; part < PARTS; part += 1) piece(1, part);
 		else scatter();
 		if (wall.round) mirrorFill(n, gx, gy);
+		if (wheel.on) { shapeWheel(); if (wheel.thin) forgetBehind(n); fillAtWheel(); }
+		if (bag.on) { shapeBag(); fillInBag(); if (ports.count > 0) portsInBag(); }
 		if (several) {
 			// Where only one liquid lies within two cells there is nothing for the slip to find: the
 			// densities it looks up 1.5 spacings away come from particles at most 1.75 cells from the
@@ -1527,25 +3362,35 @@ function build(memory = null) {
 			cells.distance[c] = f <= 0.5 ? 1 - Math.sqrt(2 * f) : Math.sqrt(2 * (1 - f)) - 1;
 			cells.fluid[c] = (sharp ? cells.distance[c] < 0 : cells.count[c] > 0) && wall.inside[c] !== 0 ? 1 : 0;
 		}
+		if (bag.on) bagCells();
 		for (let k = 0; k < uValue.length; k += 1) uValue[k] = uVolume[k] > 0 ? uValue[k] / uMass[k] + dt * gx : 0;
 		for (let k = 0; k < vValue.length; k += 1) vValue[k] = vVolume[k] > 0 ? vValue[k] / vMass[k] + dt * gy : 0;
 		// The round wall is not the grid's edge. Its faces are left alone until the pressure has been
 		// solved: set to zero only where the circle touches the edge, they pulled on a viscous liquid
 		// there and nowhere else along the wall, which kept syrup at rest turning.
-		if (!wall.round) walls();
+		// (Not with a bag: the floor's faces, at zero beside faces that carry gravity's pull of this step, sheared a viscous
+		// liquid that lies on the floor as a blob, and syrup in a bag at rest kept turning at 12 mm/s. They are set after the viscosity.)
+		if (!wall.round && !bag.on) walls();
 		now = performance.now(); spent.transfer += now - mark; mark = now;
 		stats.viscousStages += applyViscosity(dt);
 		if (!wall.round) walls();
 		now = performance.now(); spent.viscosity += now - mark; mark = now;
 		project(dt);
 		extend(U);
+		if (bag.on) nearBag(U);
 		extend(V);
+		if (bag.on) nearBag(V);
 		if (wall.round) slideAlongWall();
 		else walls();
+		if (wheel.on) slideAlongWheel();
+		if (bag.on) slideAlongBag();
 		now = performance.now(); spent.pressure += now - mark; mark = now;
+		if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, n)); wheel.wasY.set(particles.y.subarray(0, n)); }
 		if (helped) together(2, STRETCHES);
 		else if (options.pieces) for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(2, stretch);
 		else gather(0, n);
+		if (wheel.on) { const cos = wheel.cos, sin = wheel.sin; turnWheel(dt); keepOut(dt, cos, sin, 0); }
+		if (bag.on) { moveBag(dt); keepIn(false); }
 		if (ports.count > 0) {
 			for (let m = 0; m < ports.count; m += 1) if (ports.inlet[m] && pipes.flow[ports.pipe[m]] > 0) takeIn(m, dt);
 			for (let m = 0; m < ports.count; m += 1) if (!ports.inlet[m] && pipes.flow[ports.pipe[m]] > 0) letOut(m, gx, gy);
@@ -1779,14 +3624,24 @@ function build(memory = null) {
 			let checksum = 0;
 			for (let p = 0; p < particles.n; p += 1) { const v2 = vx[p] * vx[p] + vy[p] * vy[p]; checksum += v2; if (v2 > fastest) fastest = v2; }
 			if (!Number.isFinite(checksum)) throw new Error(`failed at t=${time.toFixed(4)}: a velocity is not finite`);
-			let dt = Math.min(remaining, MACRO / options.stepsAtLeast, (options.courant * H) / Math.max(Math.sqrt(fastest) + Math.hypot(gx, gy) * MACRO, 1e-9));
-			if (remaining - dt < 1e-9 || (options.stepsAtMost > 0 && steps >= options.stepsAtMost - 1)) dt = remaining;
+			// The tips of the wheel's paddles count as the particles do: neither moves further in a step than the pressure's reach.
+			let quickest = Math.sqrt(fastest);
+			if (wheel.on) { const tip = Math.abs(wheel.speed) * wheel.outer; if (tip > quickest) quickest = tip; }
+			if (bag.on) { const node = bagSpeed(); if (node > quickest) quickest = node; }
+			let dt = Math.min(remaining, MACRO / options.stepsAtLeast, (options.courant * H) / Math.max(quickest + Math.hypot(gx, gy) * MACRO, 1e-9));
+			// (A bag takes the steps it needs whatever `stepsAtMost` says. The cells its membrane cuts are laid out
+			// once for a step and its pull is carried through the step by a linear estimate; both hold only while
+			// nothing moves further in a step than `courant` allows. Made to take the rest of an update in one go,
+			// a bag shaken hard lost a twelfth of its area and, once, its numbers: record 29.)
+			if (remaining - dt < 1e-9 || (options.stepsAtMost > 0 && !bag.on && steps >= options.stepsAtMost - 1)) dt = remaining;
+			// (With a bag, a last bit of the update shorter than a tenth of this step is taken along: on its own it costs a whole step.)
+			else if (bag.on && remaining - dt < 0.1 * dt) dt = remaining;
 			step(dt, gx, gy);
 			remaining -= dt; time += dt; steps += 1;
 			if (steps > 5000) throw new Error(`failed at t=${time.toFixed(4)} (${steps} steps in one update)`);
 		}
 		updates += 1;
-		if (options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); separate(); spent.separate += performance.now() - before; }
+		if (options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, particles.n)); wheel.wasY.set(particles.y.subarray(0, particles.n)); } separate(); if (wheel.on) keepOut(0, wheel.cos, wheel.sin, 1); if (bag.on) keepIn(true); spent.separate += performance.now() - before; }
 		return steps;
 	}
 
@@ -1813,6 +3668,8 @@ function build(memory = null) {
 		for (const key of Object.keys(spent)) spent[key] = 0;
 		time = 0; updates = 0;
 		shapeWall();
+		clearWheel();
+		clearBag();
 		for (const group of [ports, pipes]) for (const value of Object.values(group)) if (ArrayBuffer.isView(value)) value.fill(0);
 		ports.count = 0; pipes.count = 0; pipes.lost = 0; jitter = 0x13579bdf; exchanges = 0;
 		seed();
@@ -1835,7 +3692,7 @@ function build(memory = null) {
 			/** The particles as arrays of their number (`n`): positions, velocities, velocity gradients, liquid, density, viscosity. */
 			state,
 			/** The grids as the last step left them, for checks: faces, cells and the wall's shares. */
-			inner: { U, V, cells, wall },
+			inner: { U, V, cells, wall, wheel, bag },
 			/**
 			 * Helper threads (see `shareMemory`). `helpers` is how many have joined; `use(count, watch)` lets
 			 * that many work from the next step on, and tells all of them to keep watch between jobs
@@ -1878,6 +3735,11 @@ function build(memory = null) {
 			 * its outermost nozzles point outward, 0 unless said): with them it scatters the liquid as a shower
 			 * head does (see `letOut`). A pipe that stays in the list keeps what it holds. `read()` gives what the pipes hold and what has
 			 * passed each port, `content(pipe, parts)` the liquids along a pipe from its outlet end to its inlet end.
+			 *   With a bag in the box (record 30) a port is `{ bag: true, radius }`: it sits at the middle of the
+			 * bag and moves with it. A pipe may say `content` (the liquids it holds to begin with, by name, in the
+			 * order they leave; this replaces what it held) and `push` (the pressure in Pa up to which its pump
+			 * fills a bag; any, unless said). A pipe with one port in the bag and no other is a tank: as an outlet
+			 * the port fills the bag from it, as an inlet it empties the bag into it.
 			 */
 			pipes: {
 				set(list) { live(); setPipes(list); },
@@ -1885,9 +3747,9 @@ function build(memory = null) {
 					live();
 					return {
 						lost: pipes.lost,
-						pipes: Array.from({ length: pipes.count }, (_, pipe) => ({ flow: pipes.flow[pipe], capacity: pipes.capacity[pipe], held: pipes.length[pipe] })),
+						pipes: Array.from({ length: pipes.count }, (_, pipe) => ({ flow: pipes.flow[pipe], capacity: pipes.capacity[pipe], push: pipes.push[pipe], held: pipes.length[pipe] })),
 						ports: Array.from({ length: ports.count }, (_, m) => ({
-							inlet: ports.inlet[m] === 1, pipe: ports.pipe[m], x: ports.x[m], y: ports.y[m], radius: ports.radius[m], spread: ports.spread[m], open: ports.open[m],
+							inlet: ports.inlet[m] === 1, pipe: ports.pipe[m], bag: ports.bag[m] === 1, x: ports.x[m], y: ports.y[m], radius: ports.radius[m], spread: ports.spread[m], open: ports.open[m],
 							// Area per second the port moved in the last step as the pressure saw it, and the particles that have passed it, per liquid.
 							asked: Math.abs(ports.asked[m]), passed: Array.from(ports.passed.subarray(m * MOST_KINDS, m * MOST_KINDS + kinds.length))
 						}))
@@ -1898,6 +3760,52 @@ function build(memory = null) {
 					const held = pipes.length[pipe] ?? 0;
 					return Array.from({ length: parts }, (_, part) => held === 0 ? -1 : pipes.queue[pipe * CAPACITY + (pipes.head[pipe] + Math.min(held - 1, Math.floor(((part + 0.5) * held) / parts))) % CAPACITY]);
 				}
+			},
+			/**
+			 * The waterwheel (see `wheel` in `build`). `set({ x, y, radius, hub, paddles, thickness, drive, speed,
+			 * density, friction })` puts one in the box or changes the one there, which keeps how it stands and
+			 * turns; `set(null)` takes it out. Lengths are in metres (y up): the axle, the paddles' length from
+			 * it (15 to 60 mm), the hub's radius, and the paddles' thickness (2.5 to 20 mm, 8 mm if none is
+			 * given; under 7.5 mm they are laid on the grid as thin paddles, see `wheel` in `build`). `paddles` is
+			 * 2, 3, 4, 5, 6, 8, 10 or 12. `drive` is 'free' (the liquid turns the wheel; `density` in kg/m^3 gives
+			 * its inertia, `friction` in 1/s the rate at which its bearing slows it in the air, and `load` in N s
+			 * per metre of depth a braking torque per unit of speed on top of that) or 'motor' (it turns at
+			 * `speed` rad/s, counter-clockwise positive). `direction: [x, y]` points its first paddle and `spin`
+			 * gives a free wheel a speed, both at once. `read()` gives the wheel as it is: where its first paddle
+			 * points (`cos`, `sin`), its speed, the angle turned so far, and the last step's torque on it per
+			 * metre of depth, from the pressure (`torque`) and from the particles it stopped (`struck`); `friction`
+			 * there is the bearing's whole rate, `load` included.
+			 */
+			wheel: {
+				set(spec) { live(); setWheel(spec); },
+				read() {
+					live();
+					if (!wheel.on) return null;
+					return {
+						x: wheel.x, y: wheel.y, radius: wheel.radius, hub: wheel.hub, paddles: wheel.count, thickness: 2 * wheel.half,
+						drive: wheel.free ? 'free' : 'motor', cos: wheel.cos, sin: wheel.sin, speed: wheel.speed, turned: wheel.turned,
+						torque: wheel.torque, struck: wheel.struck, inertia: wheel.inertia, density: wheel.density, friction: wheel.friction, load: wheel.load
+					};
+				}
+			},
+			/**
+			 * A rubber bag (see `bag` in `build`; ledger record 28, stage 1: a closed bag in the air). `set({ x, y,
+			 * radius, tension, stiffness, mass, spacing, friction })` takes every particle out of the box and puts
+			 * a round bag full of liquid in (the simulation's liquids, layered by weight): its centre and radius in
+			 * metres (y up), the pull along the membrane as it is laid (N/m, 10 unless said), the pull per unit of
+			 * stretch (N/m, 40), the membrane's mass (kg/m^2, 1), the distance between its nodes (m, 0.004; or
+			 * their number as `nodes`) and the coefficient of its friction on the outer wall (none unless said;
+			 * record 31). `set(null)` takes the membrane away and leaves the liquid. `read()` gives the bag as it
+			 * is: the nodes, the area within the membrane and the area the particles stand for, the membrane's
+			 * length and rest length, its pull, the pressure in the bag's cells, how hard the wall pushes the nodes
+			 * it holds (`borne` by the floor and the ceiling, `leant` on the walls to the sides) and counters for checks.
+			 * A bag does not go together with the round wall or a wheel yet. Pipes are set after the bag and taken
+			 * out before it, and end in the bag (see `pipes`): `read()` also gives the middle of the membrane, where
+			 * their ports sit, and how freely liquid may be let in (`up`) and drawn out (`down`).
+			 */
+			bag: {
+				set(spec) { live(); setBag(spec); },
+				read() { live(); return readBag(); }
 			},
 			/** The lab's measures of the current state. */
 			diagnostics() { live(); return diagnostics(); }
