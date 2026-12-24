@@ -3588,7 +3588,7 @@ function build(memory = null) {
 		/** By body: its gas's warmth, the kelvins it is over the box's own temperature summed over its amount (Pa m^2 K). Record 46: see `warmGas`. */
 		warmth: perBody(), warmthWas: perBody(), liquidSum: perBody(), liquidFaces: perBody(), inDisc: perBody(),
 		/** By body (record 50): the length of the box's own wall along its cells, in cell sides; and whether a point that cools reaches it. */
-		walled: perBody(), cooled: new Uint8Array(BODY_ROW),
+		walled: perBody(), cooled: new Uint8Array(BODY_ROW), mistOf: perBody(),
 		area: perBody(), cellsIn: new Int32Array(BODY_ROW), touches: new Uint8Array(BODY_ROW), geometric: perBody(), target: perBody(),
 		overlap: new Float64Array(BODY_ROW * BODY_ROW), given: perBody(),
 		sumK: perBody(), away: perBody(), slack: perBody(), diag: perBody(), row: perBody(), dot: perBody(), fromOutside: perBody(), sealedArea: perBody(),
@@ -6323,7 +6323,30 @@ function build(memory = null) {
 					const vapours = { inBodies: steamIn / whole, outside: steamOut / whole, waiting: steam.waiting / whole, turnedBack: steamDew / whole, wisps: asWisps / whole, particles: (steamIn + steamOut + steam.waiting + steamDew + asWisps) / whole, ofKind, wispsNow: wisps, wispsShed: steam.shed, wispsTaken: steam.taken, formed: steam.formed, dripped: steam.dripped, sunk: steam.sunk / whole, lidded: steam.lidded / whole, fogged: steam.fogged / whole, folded: steam.folded / whole, risen: steam.risen / whole };
 					return { atmosphere, sealed: options.sealed, list, puffs: held, steam: vapours, gas: { inBodies, inLiquid: air * AREA, inPipes: piped, atOutlets: gathered, crumbs, total: inBodies + air * AREA + piped + gathered + crumbs, vapour: atmosphere > 0 ? steamIn / atmosphere : 0, air: inBodies - (atmosphere > 0 ? steamIn / atmosphere : 0) + air * AREA + piped + gathered + crumbs }, sealedMean: bodies.steps > 0 ? bodies.sealedSum / bodies.steps : 0, sealedMost: bodies.sealedMost, shed: bodies.shed, taken: bodies.taken, drawn: bodies.drawn, blown: bodies.blown, bubbles: bodies.bubbles, joined: bodies.joined, pumps: Array.from({ length: pipes.count }, (_, pipe) => (atmosphere > 0 && !bag.on ? bodies.pipeLets[pipe] : 1)), lost: bodies.lost, moved: bodies.moved, closed: bodies.closed };
 				},
-				cells() { live(); return bodies.label; }
+				cells() { live(); return bodies.label; },
+				/**
+				 * For a picture (record 51): into `into`, a byte for each cell, how much of the gas in the cell's body is vapour
+				 * (255: all of it; 0: none of it, or no gas in the cell). The air outside counts as one body. False, with `into`
+				 * left as it was, where the box holds no vapour to show (no atmosphere, a bag, or nothing has boiled).
+				 */
+				mist(into) {
+					live();
+					if (!(options.atmosphere > 0) || bag.on || !steam.any || !bodies.started) return false;
+					const { label, state, amount, geometric } = bodies, { of, outside } = steam, count = bodies.count, share = bodies.mistOf;
+					let outVapour = 0, outArea = 0, any = false;
+					for (let k = 0; k < kinds.length; k += 1) outVapour += outside[k];
+					for (let b = 1; b <= count; b += 1) if (state[b] === 1) outArea += geometric[b];
+					const outShare = outArea > 0 ? Math.min(1, outVapour / (outArea * options.atmosphere)) : 0;
+					for (let b = 1; b <= count; b += 1) {
+						let vapour = 0;
+						if (state[b] === 0 && amount[b] > 0) for (let k = 0; k < kinds.length; k += 1) vapour += of[b * MOST_KINDS + k];
+						share[b] = state[b] === 1 ? outShare : state[b] === 0 && amount[b] > 0 ? Math.min(1, vapour / amount[b]) : 0;
+						if (share[b] > 0) any = true;
+					}
+					if (!any) return false;
+					for (let c = 0; c < N * N; c += 1) { const b = label[c]; into[c] = b > 0 ? Math.round(255 * share[b]) : 0; }
+					return true;
+				}
 			},
 			/**
 			 * Gases (record 37; see `options.air`). `read()` gives how many particles of each gas the box holds, how many

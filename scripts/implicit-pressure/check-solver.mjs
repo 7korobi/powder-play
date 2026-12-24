@@ -4,7 +4,8 @@
 // its thin paddles, and the drops that lie on a paddle, of record 26; for the bearing's load of record 27; and
 // for the rubber bag of record 28 (stage 1: a closed bag in the air), and of records 32 and 33 (a bag in the liquid of the box);
 // and for air, heat and boiling of records 37 to 39; for the gas that has a pressure, particles of air, vapour and a
-// temperature of records 42 to 46; for the bubbles of blown air of record 49; and for the box's own temperature of record 50.
+// temperature of records 42 to 46; for the bubbles of blown air of record 49; for the box's own temperature of record 50;
+// and for the vapour by cell that the page draws as mist (record 51).
 // Run it after changing the solver:
 //
 //   node scripts/implicit-pressure/check-solver.mjs
@@ -1650,6 +1651,23 @@ const deepest = (simulation) => {
 		const foggy = steams(0.0005), clear = steams(0);
 		check('over an open box whose walls pass heat, vapour turns back in the air outside, which is at the box\'s temperature', foggy.fogged > 5 && foggy.boiled > 100 && foggy.gap < 1e-6 && foggy.walled > 0 && foggy.lost > foggy.walled && clear.fogged === 0 && clear.walled === 0 && clear.boiled > 100 && clear.gap < 1e-6 && foggy.unconverged === 0,
 			`${foggy.fogged.toFixed(1)} particles' worth of vapour turned back in the air, of ${foggy.boiled} that boiled in 2.5 s; none of ${clear.boiled} in a box that passes no heat; the water is kept to ${foggy.gap.toExponential(1)} particles`);
+	}
+	{
+		// Record 51: for the page's picture, how much of the gas in each cell is vapour (`bodies.mist`).
+		const misted = solver.createSimulation({ liquids: ['water'], arrangement: 'layered', fill: 0.7, atmosphere: 101325, sealed: true, ambient: 95 }), into = new Uint8Array(1600).fill(7);
+		const none = misted.bodies.mist(into), untouched = into.every((value) => value === 7);
+		misted.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 150 }]);
+		run(misted, 600);
+		const some = misted.bodies.mist(into), label = misted.bodies.cells(), told = misted.bodies.read();
+		let inLiquid = 0, off = 0, seen = 0;
+		for (let c = 0; c < 1600; c += 1) {
+			if (label[c] === 0) { if (into[c] !== 0) inLiquid += 1; continue; }
+			const body = told.list.find((entry) => entry.id === label[c]);
+			if (!body) continue;
+			seen += 1; off = Math.max(off, Math.abs(into[c] - Math.round(255 * Math.min(1, body.vapour / body.amount))));
+		}
+		check('for a picture the solver tells, cell by cell, how much of the gas there is vapour', none === false && untouched && some === true && inLiquid === 0 && seen > 300 && off <= 1 && Math.max(...into) > 100 && Math.min(...into) === 0,
+			`nothing before the water boils; after 5 s ${seen} cells of gas, the most ${Math.max(...into)} of 255, each within ${off} of its body's share`);
 	}
 }
 

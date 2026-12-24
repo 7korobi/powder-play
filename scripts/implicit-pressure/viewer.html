@@ -195,6 +195,11 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 .figures dd { margin: 0; font-family: var(--font-figures); font-variant-numeric: tabular-nums; text-align: right; }
 
 .frame.round canvas { border-radius: 50%; }
+/* The lid (record 51): with a gas that has a pressure, a bar along the upper wall while the box is sealed, and the two ends of one while it is open. */
+.frame.lid-shut::after, .frame.lid-open::after { content: ''; position: absolute; top: -1px; left: 14%; right: 14%; height: 5px; border-radius: 3px; pointer-events: none; }
+.frame.lid-shut::after { background: var(--accent); }
+.frame.lid-open::after { background: linear-gradient(to right, var(--muted) 0 28%, transparent 28% 72%, var(--muted) 72% 100%); opacity: 0.85; }
+.frame.round.lid-shut::after, .frame.round.lid-open::after { left: 36%; right: 36%; }
 .ports { position: absolute; inset: 1px; width: calc(100% - 2px); height: calc(100% - 2px); overflow: visible; pointer-events: none; }
 .ports[hidden] { display: none; }
 .ports .pin { pointer-events: all; cursor: grab; touch-action: none; outline: none; }
@@ -426,12 +431,43 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 					<div class="segments" id="expansion" role="radiogroup" aria-labelledby="expansion-label"></div>
 				</div>
 				<div class="field">
+					<span class="label" id="walls-label">箱の温度</span>
+					<div class="segments" id="walls" role="radiogroup" aria-labelledby="walls-label"></div>
+				</div>
+				<p class="hint" id="walls-hint"></p>
+				<div class="field">
 					<span class="label" id="heat-view-label">温度の色</span>
 					<div class="segments" id="heat-view" role="radiogroup" aria-labelledby="heat-view-label"></div>
 				</div>
 				<dl class="figures">
 					<dt>液体の温度</dt><dd id="heat-now">–</dd>
 					<dt>泡</dt><dd id="gas-now">–</dd>
+				</dl>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>気体</legend>
+				<p>「気体」を「入」にすると、箱の中の空気が、圧力を持つ気体になります（箱を作り直します）。ふたを閉めると、空気は閉じ込められ、液体を入れても、温めても、圧力が上がります。沸いた水は蒸気になり（白いもや）、上の壁で水に戻って、しずくで落ちます。空気を吸うポンプの出口からは、泡が出ます。</p>
+				<p>ふたは、絵の上の辺の印で分かります（閉めると、黄色い棒）。「入」のあいだ、温める点と冷やす点は、弱が毎秒 50 K、強が毎秒 150 K になります。ゴム袋を置いているあいだ、気体は働きません。</p>
+				<div class="field">
+					<span class="label" id="gas-label">気体</span>
+					<div class="segments" id="gas" role="radiogroup" aria-labelledby="gas-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="atmosphere-label">気圧</span>
+					<div class="segments" id="atmosphere" role="radiogroup" aria-labelledby="atmosphere-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="lid-label">ふた</span>
+					<div class="segments" id="lid" role="radiogroup" aria-labelledby="lid-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="air-bubble-label">吹き込んだ空気の泡</span>
+					<div class="segments" id="air-bubble" role="radiogroup" aria-labelledby="air-bubble-label"></div>
+				</div>
+				<dl class="figures">
+					<dt>箱の気体</dt><dd id="gas-pressure">–</dd>
+					<dt>蒸気</dt><dd id="gas-steam">–</dd>
 				</dl>
 			</fieldset>
 
@@ -657,7 +693,10 @@ const LIQUIDS = [
 const GASES = [
 	{ id: 'air', label: '空気', color: [0.86, 0.94, 1.0] },
 	{ id: 'steam', label: '蒸気', color: [0.97, 0.98, 1.0] },
-	{ id: 'syrupSteam', label: 'シロップの蒸気', color: [0.97, 0.98, 1.0] }
+	{ id: 'syrupSteam', label: 'シロップの蒸気', color: [0.97, 0.98, 1.0] },
+	// (Record 51: with an atmosphere a vapour that liquid has shut in, too small for the grid, is small particles of its own kind: record 45.)
+	{ id: 'steamWisp', label: '蒸気のかけら', color: [0.97, 0.98, 1.0] },
+	{ id: 'syrupSteamWisp', label: 'シロップの蒸気のかけら', color: [0.97, 0.98, 1.0] }
 ];
 const named = (name) => LIQUIDS.find(({ id }) => id === name) ?? GASES.find(({ id }) => id === name);
 const UPDATE_MS = 1000 / 120;
@@ -725,7 +764,11 @@ function engine(createSimulation, send) {
 		// Records 37 to 39: a pump that draws air above the liquid and lets it out at the floor, and a point in the layer of water that brings it to the boil.
 		// (The scenes before these run without air, as they always have.)
 		{ id: 'bubbles', seconds: 3, scenario: 'down', air: true, pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.1, y: 0.015, radius: 0.008 }] }] },
-		{ id: 'boil', seconds: 4, scenario: 'down', heat: [{ x: 0.1, y: 0.07, radius: 0.012, power: 600 }] }
+		{ id: 'boil', seconds: 4, scenario: 'down', heat: [{ x: 0.1, y: 0.07, radius: 0.012, power: 600 }] },
+		// Record 51: with an atmosphere, in a sealed box. The pump of `bubbles`, whose air now leaves as bubbles that have a pressure; and
+		// the point of `boil`, half as strong, whose water boils into vapour that takes 142 times its room.
+		{ id: 'gas', seconds: 3, scenario: 'down', atmosphere: 101325, sealed: true, air: true, pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.1, y: 0.015, radius: 0.008 }] }] },
+		{ id: 'steam', seconds: 4, scenario: 'down', atmosphere: 101325, sealed: true, heat: [{ x: 0.1, y: 0.07, radius: 0.012, power: 300 }] }
 	];
 	/** Seconds over which what passes a port is averaged before the page colours the port by it. */
 	const FLOW_SECONDS = 0.3;
@@ -747,7 +790,8 @@ function engine(createSimulation, send) {
 	}
 
 	let simulation = null;
-	let tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: false, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true };
+	// (`atmosphere`, `sealed`, `walls`, `airBubble`: gas with a pressure and the box's own temperature, records 42 to 50. None of it unless the page asks.)
+	let tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: false, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64 };
 	/**
 	 * The helper threads at work. They follow the engine's own way of waiting: while it polls (the work
 	 * is heavy) they keep watch between jobs, each on a core of its own; while it sleeps between updates
@@ -918,10 +962,12 @@ function engine(createSimulation, send) {
 	function applyClimate() {
 		if (!simulation) return;
 		simulation.options.air = tuning.air; simulation.options.expansion = tuning.expansion; simulation.options.boiling = tuning.boiling;
+		// (Record 51: the lid, the box's own temperature and the size of a bubble of blown air change while the box runs. The atmosphere is the scene's: the page starts the box over for it.)
+		simulation.options.sealed = tuning.sealed; simulation.options.walls = tuning.walls; simulation.options.airBubble = tuning.airBubble;
 	}
 
 	function build(scene, pipesOf = [], wheelOf = null, bagOf = null, heatOf = []) {
-		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
+		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
 		applyTuning(made);
 		if (bagOf) {
 			made.bag.set(bagOf);
@@ -995,7 +1041,9 @@ function engine(createSimulation, send) {
 		if (of.heat.on) {
 			const { warmth, kind } = of.state, ambient = of.options.ambient, warm = new Uint8Array(n);
 			// (Record 40: a liquid that boils, and its vapour, hold latent heat on top of their temperature. The temperature stops at the boiling point.)
-			const tops = of.kinds.map(({ name }) => { const liquid = of.liquids[name]; return liquid.gas ? (liquid.liquid ? of.liquids[liquid.liquid].boil : Infinity) : liquid.vapour && of.options.boiling ? liquid.boil : Infinity; });
+			// (Record 51: with an atmosphere the boiling point follows the pressure of the box's gas, by `lift` kelvin.)
+			const lift = of.options.atmosphere > 0 ? of.heat.read().lift : 0;
+			const tops = of.kinds.map(({ name }) => { const liquid = of.liquids[name]; return liquid.gas ? (liquid.liquid ? of.liquids[liquid.liquid].boil + lift : Infinity) : liquid.vapour && of.options.boiling ? liquid.boil + lift : Infinity; });
 			for (let p = 0; p < n; p += 1) { const celsius = ambient + warmth[p], top = tops[kind[p]], half = Math.round(2 * (celsius < top ? celsius : top)); warm[p] = half < 0 ? 0 : half > 255 ? 255 : half; }
 			message.warmth = warm;
 		}
@@ -1027,6 +1075,8 @@ function engine(createSimulation, send) {
 			// With a tank: where its hose ends in the bag, and how freely the bag takes liquid and gives it (1 freely, 0 not at all).
 			if (of === simulation && tanked) message.bag.tank = { x: held.middle.x, y: held.middle.y, up: Math.min(held.up, Math.max(0, (TANK_PUSH - held.laplace) / (0.25 * TANK_PUSH))), full: held.up, spare: held.spare ?? 1, down: held.down, push: TANK_PUSH, way: tanking.way, flow: tanking.flow };
 		}
+		// Gas with a pressure (record 51): how much of the gas in each cell of the solver's grid is vapour, for the mist the page draws. (Only while there is some.)
+		if (of.options.atmosphere > 0 && !held) { const across = Math.round(of.box.size / of.box.cell), mist = new Uint8Array(across * across); if (of.bodies.mist(mist)) message.mist = mist; }
 		send(message);
 	}
 
@@ -1121,7 +1171,7 @@ function engine(createSimulation, send) {
 			return;
 		}
 		const part = bench.plan[bench.index];
-		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? []);
+		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true, atmosphere: part.atmosphere ?? 0, sealed: part.sealed ?? false, walls: 0, airBubble: 64 }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? []);
 		bench.simulation = of;
 		bench.pullAt = part.shakeG
 			? (time) => { pull[0] = part.shakeG * G * Math.sin(2 * Math.PI * part.shakeHz * time); pull[1] = -G; return pull; }
@@ -1223,8 +1273,21 @@ function engine(createSimulation, send) {
 		return simulation.kinds.map(({ name }, index) => ({ name, value: members[index] > 0 ? shares[index] / members[index] : null }));
 	}
 
+	/**
+	 * With an atmosphere (record 51): the pressure and the temperature of the box's gas, its bubbles and its vapour, for the page's
+	 * figures. Null without one, or with a bag. (Open to the air outside the box is at the atmosphere's pressure; sealed, at that
+	 * of its largest body of gas, the air over the liquid.)
+	 */
+	function gasFigures(of, warm) {
+		if (!(of.options.atmosphere > 0) || of.bag.read()) return null;
+		const told = of.bodies.read(), shut = told.list.filter((body) => !body.outside), open = shut.length < told.list.length;
+		let head = null;
+		for (const body of shut) if (!head || body.cells > head.cells) head = body;
+		return { atmosphere: of.options.atmosphere, sealed: of.options.sealed, open, gauge: open || !head ? 0 : head.pressure, celsius: !open && head ? head.celsius : null, bubbles: Math.max(0, shut.length - (open ? 0 : 1)), vapour: told.steam.particles, lift: warm.lift };
+	}
+
 	function report(now) {
-		const { stats, state } = simulation;
+		const { stats, state } = simulation, warm = simulation.heat.read();
 		const kept = Math.min(recorded, WINDOW);
 		const sorted = Array.from(durations.subarray(0, kept)).sort((a, b) => a - b);
 		let total = 0, stepTotal = 0, stepMost = 0, speed2 = 0;
@@ -1255,7 +1318,11 @@ function engine(createSimulation, send) {
 			// Helper threads: how many have joined, how many work right now, and what the last trial found (ms per step with 0, 1, ... helpers).
 			threads: { helpers: simulation.threads.helpers, working: crew.working, allowed: tuning.helpers !== 0, costs: crew.costs },
 			purity: purity(),
-			speed: Math.sqrt(speed2 / state.n)
+			speed: Math.sqrt(speed2 / state.n),
+			// The box's gas, where it has a pressure; and whether the heat has come to rest at the box's own temperature (records 50 and 51).
+			gas: gasFigures(simulation, warm),
+			// (The liquid's temperatures as the solver has them: a frame's bytes stop at 127.5 degrees, and a sealed box gets hotter.)
+			heat: { on: warm.on, rested: warm.rested > 0 && !warm.on, ambient: simulation.options.ambient, mean: warm.mean, coolest: warm.coolest, warmest: warm.warmest }
 		});
 	}
 
@@ -1449,6 +1516,9 @@ const COMPOSITE_FRAGMENT = `#version 300 es
 precision highp float;
 uniform highp sampler2D u_density;
 uniform vec3 u_colors[3];
+// (Record 51.) The vapour in the gas, a value per cell of the solver's grid: where there is no liquid, it shows as mist.
+uniform sampler2D u_mist;
+uniform float u_misty;
 out vec4 o_color;
 float totalAt(ivec2 coordinate) {
 	ivec2 size = textureSize(u_density, 0);
@@ -1458,6 +1528,11 @@ float totalAt(ivec2 coordinate) {
 void main() {
 	vec3 background = vec3(0.035, 0.047, 0.063);
 	ivec2 coordinate = ivec2(gl_FragCoord.xy);
+	if (u_misty > 0.5) {
+		// (The square root: a tenth of vapour in the air over the liquid shows, and a bubble of nothing but vapour does not glare.)
+		float mist = sqrt(texture(u_mist, gl_FragCoord.xy / vec2(textureSize(u_density, 0))).r);
+		background = mix(background, vec3(0.74, 0.80, 0.86), 0.5 * mist);
+	}
 	vec4 texel = texelFetch(u_density, coordinate, 0);
 	float total = texel.x + texel.y + texel.w;
 	vec2 gradient = 0.5 * vec2(
@@ -1635,6 +1710,13 @@ function createRenderer(canvas) {
 	const splatSquares = squares(4), dotSquares = squares(1), noInput = gl.createVertexArray();
 	const colors = new Float32Array(LIQUIDS.flatMap(({ color }) => color)), dotColors = new Float32Array([...LIQUIDS.flatMap(({ color }) => color), ...GASES[0].color]);
 	let count = 0, box = { size: 0.2, spacing: 0.0025, shape: 'box' }, target = null, warmed = false;
+	// The mist (record 51): a byte per cell of the solver's grid, smoothed between cells by the texture's filter.
+	const mist = gl.createTexture();
+	let misty = false;
+	gl.bindTexture(gl.TEXTURE_2D, mist);
+	for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
+	gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+	gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1));
 
 	return {
 		canAdd,
@@ -1676,6 +1758,15 @@ function createRenderer(canvas) {
 			gl.bindBuffer(gl.ARRAY_BUFFER, warmths);
 			gl.bufferSubData(gl.ARRAY_BUFFER, 0, values);
 		},
+		/** The vapour in the gas, a byte per cell of the solver's grid, row by row from the floor; or null where there is none to show. */
+		setMist(values) {
+			misty = Boolean(values);
+			if (!misty) return;
+			const across = Math.round(Math.sqrt(values.length));
+			gl.bindTexture(gl.TEXTURE_2D, mist);
+			gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+			gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, across, across, 0, gl.RED, gl.UNSIGNED_BYTE, values);
+		},
 		setPositions(values) {
 			if (values.length !== 2 * count) return;
 			gl.bindBuffer(gl.ARRAY_BUFFER, positions);
@@ -1707,6 +1798,11 @@ function createRenderer(canvas) {
 				gl.bindTexture(gl.TEXTURE_2D, target.texture);
 				gl.uniform1i(gl.getUniformLocation(composite, 'u_density'), 0);
 				gl.uniform3fv(gl.getUniformLocation(composite, 'u_colors'), colors);
+				gl.activeTexture(gl.TEXTURE1);
+				gl.bindTexture(gl.TEXTURE_2D, mist);
+				gl.uniform1i(gl.getUniformLocation(composite, 'u_mist'), 1);
+				gl.uniform1f(gl.getUniformLocation(composite, 'u_misty'), misty ? 1 : 0);
+				gl.activeTexture(gl.TEXTURE0);
 				gl.bindVertexArray(noInput);
 				gl.drawArrays(gl.TRIANGLES, 0, 3);
 			} else {
@@ -1845,16 +1941,31 @@ const TANK_WAYS = [{ value: 'in', label: '入れる' }, { value: 'stop', label: 
 const TANK_FLOWS = [5, 10, 20];
 const TANK_HOLDS = 2;
 const bagging = { on: false, around: 'air', content: 'scene', radius: 30, tension: 'middle', stiffness: 'soft', friction: 'some', way: 'stop', flow: 10 };
-const tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true };
+const tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64 };
+// Gas with a pressure (records 42 to 50; on the page since version 24). Switching it on or off starts the box over, as the pressure does; the lid,
+// the size of a bubble of blown air and the box's own temperature change while the box runs. Not with a bag in the box: the solver leaves it out there.
+const ATMOSPHERE = 101325;
+const gassing = { on: false, pressure: ATMOSPHERE };
+const gasWorks = () => gassing.on && !bagging.on;
+/** What a point gives with an atmosphere (K/s): what boils is then a gas 142 times as wide, and the page's own strengths would boil the box over (records 45 and 46). */
+const GAS_HEAT = { off: 0, weak: 50, strong: 150 };
+/** The box's own temperature (record 50): the speed in m/s at which heat crosses its walls. */
+const WALLS = {
+	off: { label: '切', speed: 0, hint: '箱は、熱を通しません。温めた液体は、冷やす点を置かない限り、冷めません。' },
+	slow: { label: 'ゆっくり', speed: 0.0002, hint: '箱は室温で、壁と、外の空気に面した液面から、熱が逃げます。湯と室温の差は、約 3 分で 3 分の 1 ほどになります。冷えきると、温度の計算は止まります。' },
+	fast: { label: '速い', speed: 0.002, hint: '箱は室温で、熱が速く逃げます。湯と室温の差は、約 30 秒で 3 分の 1 ほどになります。弱い点では、沸きません。' }
+};
+const AIR_BUBBLES = [{ value: 0, label: '粒のまま' }, { value: 48, label: '小' }, { value: 64, label: '中' }, { value: 142, label: '大' }];
 // Points of heat (records 38 and 39): one that warms and one that cools, each a disc on the picture that is taken hold of like a port of the pump.
 // (`power`: kelvin per second for the liquid within the disc. `sign`: -1 for the one that cools.)
 const HEAT_LEVELS = { off: { label: 'なし', power: 0 }, weak: { label: '弱', power: 150 }, strong: { label: '強', power: 400 } };
+const heatPower = (level) => (gasWorks() ? GAS_HEAT[level] : HEAT_LEVELS[level].power);
 const heating = {
 	heater: { level: 'off', x: 100, y: 15, radius: 15, inBag: false, sign: 1 },
 	cooler: { level: 'off', x: 100, y: 120, radius: 15, inBag: false, sign: -1 }
 };
-const BENCH_LABELS = { rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）', wheel: '水車（ポンプ 30 cm²/s の流れで回る）', bag: 'ゴム袋（半径 45 mm）の揺らし 0.5 g・2 Hz', bubbles: '泡（空気を吸うポンプ 10 cm²/s）', boil: '沸騰（水の層を温める）' };
-const BENCH_SHORT = { rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ', wheel: '水車', bag: 'ゴム袋', bubbles: '泡', boil: '沸騰' };
+const BENCH_LABELS = { rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）', wheel: '水車（ポンプ 30 cm²/s の流れで回る）', bag: 'ゴム袋（半径 45 mm）の揺らし 0.5 g・2 Hz', bubbles: '泡（空気を吸うポンプ 10 cm²/s）', boil: '沸騰（水の層を温める）', gas: '気体の泡（閉じた箱。空気を吸うポンプ 10 cm²/s）', steam: '蒸気（閉じた箱。水の層を温める）' };
+const BENCH_SHORT = { rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ', wheel: '水車', bag: 'ゴム袋', bubbles: '泡', boil: '沸騰', gas: '気体の泡', steam: '蒸気' };
 const WAIT_LABELS = { rest: '休む', poll: '休まない', auto: '自動' };
 const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
 /**
@@ -1862,7 +1973,7 @@ const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
  * of the page's version. (A version published again with nothing but a comment changed keeps its
  * number, so the artifact's own count of publications runs one ahead since the twelfth.)
  */
-const REVISION = '記録40・第23版';
+const REVISION = '記録51・第24版';
 const play = { paused: false, speed: 1, awake: 'auto' };
 const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null };
 const view = { mode: 'liquid', scale: 1, heat: true };
@@ -1983,6 +2094,29 @@ function showReport(report) {
 		.map(({ name, value }) => `${named(name).label} ${value === null ? '–' : value.toFixed(2)}`)
 		.join('・');
 	element('rms').textContent = `${(report.speed * 1000).toFixed(0)} mm/s`;
+	showGas(report);
+}
+
+/** The box's gas, for the panel (record 51): its pressure and temperature, its bubbles and its vapour. And whether the heat has come to rest (record 50). */
+let gasShown = '', heatRests = null, heatTold = null;
+function showGas(report) {
+	heatRests = report.heat?.rested ? report.heat.ambient : null;
+	heatTold = report.heat?.on ? report.heat : null;
+	const gas = report.gas ?? null;
+	let pressure = '–', vapour = '–';
+	if (gassing.on && bagging.on) pressure = 'ゴム袋があるあいだは、働きません';
+	else if (gas) {
+		const bubbles = gas.bubbles > 0 ? `・泡 ${gas.bubbles} 個` : '', absolute = (gas.atmosphere + gas.gauge) / 1000;
+		pressure = gas.open
+			? `大気圧（${absolute.toFixed(1)} kPa）${bubbles}`
+			: `${gas.gauge >= 0 ? '+' : '−'}${Math.abs(gas.gauge / 1000).toFixed(1)} kPa（${absolute.toFixed(1)} kPa${gas.celsius === null ? '' : `・${gas.celsius.toFixed(0)} ℃`}）${bubbles}`;
+		vapour = `${Math.max(0, gas.vapour).toFixed(1)} 粒ぶん${Math.abs(gas.lift) > 0.05 ? `・水は ${(100 + gas.lift).toFixed(0)} ℃で沸く` : ''}`;
+	}
+	const told = `${pressure}|${vapour}`;
+	if (told === gasShown) return;
+	gasShown = told;
+	element('gas-pressure').textContent = pressure;
+	element('gas-steam').textContent = vapour;
 }
 
 /**
@@ -2007,7 +2141,9 @@ function showClimate(now) {
 			if (half > most) most = half;
 		}
 		if (count > 0) heat = `平均 ${(sum / count / 2).toFixed(0)} ℃（${(least / 2).toFixed(0)}〜${(most / 2).toFixed(0)} ℃）`;
-	}
+		// (Record 51: the engine's own figures where it has told them. The frame's bytes stop at 127.5 degrees.)
+		if (heatTold) heat = `平均 ${heatTold.mean.toFixed(0)} ℃（${heatTold.coolest.toFixed(0)}〜${heatTold.warmest.toFixed(0)} ℃）`;
+	} else if (heatRests !== null) heat = `室温（${heatRests.toFixed(0)} ℃）に戻った`;
 	const gases = Object.entries(shown.gases ?? {}).filter(([, count]) => count > 0).map(([name, count]) => `${named(name).label} ${count.toLocaleString('ja-JP')} 個`).join('・') || 'なし';
 	const told = `${heat}|${gases}`;
 	if (told === climateShown) return;
@@ -2066,6 +2202,7 @@ function handle(message, link) {
 		}
 		warmShown = message.warmth ?? null;
 		renderer?.setWarmth(warmShown);
+		renderer?.setMist(message.mist ?? null);
 		waiting = message.positions;
 		pull = message.gravity;
 		flowShown = message.flow ?? null;
@@ -2283,6 +2420,9 @@ function restart() {
 	if (benching) endBench();
 	paceSamples = [];
 	take(liquidApart() ? 'apart' : 'main');
+	// (Record 51: a point's strength and the lid's mark go by whether the gas is at work, which a bag ends.)
+	sendHeat();
+	showLid();
 	const bag = bagging.on ? { x: 0.1, y: (bagging.radius + BAG_DROP) / 1000, radius: bagging.radius / 1000, tension: BAG_TENSIONS[bagging.tension].tension, stiffness: BAG_STIFFNESSES[bagging.stiffness].stiffness, friction: BAG_FRICTIONS[bagging.friction].friction, tank: TANK_HOLDS, way: bagging.way, flow: bagging.flow * 1e-4 } : null;
 	// In the scene's liquid, and what the bag holds: one liquid, or (nothing said) the scene's own, as in the air.
 	if (bag && bagging.around === 'liquid') bag.immersed = true;
@@ -2292,6 +2432,12 @@ function restart() {
 /** Which way the tank's pump runs, and how fast. */
 const sendTank = () => post({ type: 'tank', way: bagging.way, flow: bagging.flow * 1e-4 });
 /** The points of heat that are on, as the engine takes them (`bag`: the point sits in the bag in the liquid, at its middle). */
+/** The lid's mark on the picture: a bar along the upper wall while the gas is at work and the box is sealed, two ends of one while it is open. */
+function showLid() {
+	const frame = element('frame'), works = gasWorks();
+	frame.classList.toggle('lid-shut', works && tuning.sealed);
+	frame.classList.toggle('lid-open', works && !tuning.sealed);
+}
 const heatOn = (point) => point.level !== 'off';
 const heatTied = (point) => point.inBag && besideBag();
 // A point of heat in the bag sits at the bag's middle, where a port in the bag sits too. With a port or the other point
@@ -2305,7 +2451,7 @@ const heatAside = (role) => {
 	return shared ? (role === 'heater' ? -HEAT_ASIDE : HEAT_ASIDE) : 0;
 };
 const sendHeat = () => {
-	post({ type: 'heat', heat: Object.values(heating).filter(heatOn).map((point) => ({ x: point.x / 1000, y: point.y / 1000, radius: point.radius / 1000, power: point.sign * HEAT_LEVELS[point.level].power, ...(heatTied(point) ? { bag: true } : {}) })) });
+	post({ type: 'heat', heat: Object.values(heating).filter(heatOn).map((point) => ({ x: point.x / 1000, y: point.y / 1000, radius: point.radius / 1000, power: point.sign * heatPower(point.level), ...(heatTied(point) ? { bag: true } : {}) })) });
 	dirty = true;
 };
 const sendPipes = () => {
@@ -2917,6 +3063,15 @@ for (const role of ['heater', 'cooler']) {
 choices('heat-size', [10, 15, 20].map((value) => ({ value, label: String(value) })), heating.heater.radius, (value) => { heating.heater.radius = value; heating.cooler.radius = value; sendHeat(); });
 choices('boiling', YES_NO, tuning.boiling, (value) => { tuning.boiling = value; sendTuning(); });
 choices('expansion', [{ value: 1, label: '本物' }, { value: 3, label: '3 倍' }], tuning.expansion, (value) => { tuning.expansion = value; sendTuning(); });
+// The box's own temperature (record 50) and gas with a pressure (records 42 to 50): version 24.
+const walling = { speed: 'off' };
+const showWalls = () => { element('walls-hint').textContent = WALLS[walling.speed].hint; };
+choices('walls', Object.entries(WALLS).map(([value, { label }]) => ({ value, label })), walling.speed, (value) => { walling.speed = value; tuning.walls = WALLS[value].speed; sendTuning(); showWalls(); });
+showWalls();
+choices('gas', [{ value: false, label: '切' }, { value: true, label: '入' }], gassing.on, (value) => { gassing.on = value; tuning.atmosphere = value ? gassing.pressure : 0; sendTuning(); restart(); });
+choices('atmosphere', [{ value: ATMOSPHERE, label: '1 気圧' }, { value: ATMOSPHERE / 20, label: '1/20 気圧' }], gassing.pressure, (value) => { gassing.pressure = value; if (gassing.on) { tuning.atmosphere = value; sendTuning(); restart(); } });
+choices('lid', [{ value: false, label: '開ける' }, { value: true, label: '閉める' }], tuning.sealed, (value) => { tuning.sealed = value; sendTuning(); showLid(); });
+choices('air-bubble', AIR_BUBBLES, tuning.airBubble, (value) => { tuning.airBubble = value; sendTuning(); });
 choices('heat-view', YES_NO, view.heat, (value) => { view.heat = value; dirty = true; });
 const waterChoice = choices('water-viscosity', [0, 0.1, 0.5, 1].map((value) => ({ value, label: String(value) })), tuning.waterViscosity, (value) => { tuning.waterViscosity = value; sendTuning(); });
 choices('viscous', [{ value: 1, label: 'あり' }, { value: 0, label: 'なし' }], tuning.viscosityScale, (value) => {

@@ -253,12 +253,19 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const done = during.find((message) => message.type === 'bench' && message.done);
 	const parts = during.filter((message) => message.type === 'bench' && !message.done).map((message) => message.id);
 	const scenes = during.filter((message) => message.type === 'scene');
-	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag bubbles boil' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012 4480 4480', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
-	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box box box');
-	check('measurement reports ten scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag bubbles boil');
+	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag bubbles boil gas steam' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012 4480 4480 4480 4480', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
+	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box box box box box');
+	check('measurement reports twelve scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag bubbles boil gas steam');
 	if (done) {
-		const [rest, shake, rotating, hard, round, pump, wheel, bag, bubbles, boil] = done.results;
-		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360 && bubbles.updates === 360 && boil.updates === 480);
+		const [rest, shake, rotating, hard, round, pump, wheel, bag, bubbles, boil, gas, steam] = done.results;
+		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360 && bubbles.updates === 360 && boil.updates === 480 && gas.updates === 360 && steam.updates === 480);
+		{
+			// Record 51: the last two scenes have an atmosphere, in a sealed box. Only the frames of the last tell of vapour, as mist by cell.
+			const gasAt = during.findIndex((message) => message.type === 'bench' && message.id === 'gas'), steamAt = during.findIndex((message) => message.type === 'bench' && message.id === 'steam');
+			const mists = during.slice(steamAt).filter((message) => message.type === 'frame' && message.mist);
+			check('the scenes with an atmosphere run with one: the last one\'s frames carry its vapour as mist', gasAt > 0 && steamAt > gasAt && mists.length >= 3 && mists.every((message) => message.mist instanceof Uint8Array && message.mist.length === 1600) && !during.slice(0, steamAt).some((message) => message.type === 'frame' && message.mist) && gas.steps < 2 && steam.steps < 3,
+				`${mists.length} frames with mist; ${gas.steps.toFixed(2)} and ${steam.steps.toFixed(2)} steps an update`);
+		}
 		// Record 29: the last scene is a bag of 45 mm on the floor, shaken as the box of `shake` is. Only its
 		// frames tell of a bag; it keeps its area, and takes little more than a step an update (the box of
 		// liquid takes two under the same shake: the bag's liquid has nowhere to fall from).
@@ -346,13 +353,13 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	};
 	const { h, marks, done } = run(2);
 	const parts = marks.filter(({ message }) => !message.done).map(({ message }) => `${message.id}/${message.wait}`);
-	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'boil'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
+	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'boil', 'gas', 'steam'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
 	check('and reports all three', Boolean(done) && done.paced === true && done.results.map((result) => `${result.id}/${result.wait}`).join(' ') === parts.slice(1).join(' '));
 	if (done) {
 		// At 2 ms a step the falling stream of the pump (up to five steps an update) is more than this device has time for.
 		check('a device with time to spare keeps the pace either way', done.results.every((result) => result.pace > (result.id === 'pump' ? 0.9 : 0.99) && result.pace <= 1 + 1e-9), done.results.map((result) => result.pace.toFixed(3)).join(' '));
 		check('the cost is still steps times the cost of a step', done.results.every((result) => near(result.secondsPerSecond, (result.steps * 2 * 120) / 1000, 1e-9)));
-		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump', 'wheel', 'bag', 'bubbles'].includes(result.id) ? 360 : 480)));
+		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'gas'].includes(result.id) ? 360 : 480)));
 		// Between the announcements of two parts the engine waited the way the part asked.
 		const waited = marks.slice(1).map(({ message, waits }, index) => ({ wait: marks[index].message.wait, slept: waits.slept - marks[index].waits.slept, polled: waits.polled - marks[index].waits.polled, id: message.id }));
 		check('resting parts sleep and polling parts poll', waited.every(({ wait, slept, polled }) => wait === 'none' || wait === 'auto' || (wait === 'rest' ? polled <= 1 && slept > 200 : slept <= 1 && polled > 200)), waited.map(({ wait, slept, polled }) => `${wait} ${slept}/${polled}`).join(' '));
@@ -1055,6 +1062,71 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	let inBag = 0, outside = 0;
 	for (let p = 0; p < n; p += 1) { if (p < n - around) inBag += warmth[p] / (n - around); else outside += warmth[p] / around; }
 	check('a point of heat the page has put in the bag goes with the bag, at its middle, and warms only what the bag holds', point.bag && point.radius <= 0.008 && membrane.y.reduce((sum, value) => sum + value, 0) / membrane.y.length > 0.1 && Math.hypot(point.x - middle.x, point.y - middle.y) < 0.002 && inBag > 5 && outside === 0 && !failed(), `${(Math.hypot(point.x - middle.x, point.y - middle.y) * 1000).toFixed(2)} mm from the middle; the bag's liquid ${inBag.toFixed(1)} K warmer, the water around ${outside.toFixed(2)} K`);
+}
+{
+	// Record 51 (version 24): gas with a pressure on the page. The box's gas in the reports, the lid, vapour as mist, bubbles of blown air, and the box's own temperature.
+	const h = harness();
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const last = () => h.sent.filter((message) => message.type === 'frame').at(-1), told = () => h.sent.filter((message) => message.type === 'report').at(-1);
+	const water = { type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.7, shape: 'box' };
+	h.receive({ type: 'tune', values: {} });
+	h.receive(water);
+	h.pass(1100);
+	check('without an atmosphere the reports tell of no gas, and of heat that does not rest', h.simulation.options.atmosphere === 0 && told().gas === null && told().heat.on === false && told().heat.rested === false && told().heat.ambient === 20 && last().mist === undefined);
+	h.receive({ type: 'tune', values: { atmosphere: 101325, sealed: true } });
+	h.receive(water);
+	h.pass(1100);
+	const still = told();
+	check('with an atmosphere the reports tell of the box\'s gas: sealed, at the atmosphere\'s pressure while nothing has happened', h.simulation.options.atmosphere === 101325 && h.simulation.options.sealed === true && h.simulation.options.airBubble === 64 && Boolean(still.gas) && still.gas.sealed && !still.gas.open && Math.abs(still.gas.gauge) < 200 && still.gas.bubbles === 0 && still.gas.vapour === 0 && still.gas.celsius === 20 && last().mist === undefined && !failed(),
+		still.gas ? `${still.gas.gauge.toFixed(0)} Pa over the atmosphere` : 'no gas told');
+	// A strong point at the floor: the water boils, the box presses, and the frames carry the vapour as mist.
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.01, radius: 0.015, power: 400 }] });
+	h.pass(12000);
+	const hot = told(), misty = last();
+	check('boiled in the sealed box, the gas presses and is warm, water boils hotter, and the frames carry the vapour as mist by cell', hot.gas.gauge > 5000 && hot.gas.vapour > 0.5 && hot.gas.lift > 1 && hot.gas.celsius > 40 && misty.mist instanceof Uint8Array && misty.mist.length === 1600 && Math.max(...misty.mist) > 20 && misty.mist.subarray(0, 40).every((value) => value === 0 || value > 200) && !failed(),
+		`${(hot.gas.gauge / 1000).toFixed(1)} kPa over the atmosphere at ${hot.gas.celsius.toFixed(0)} C; ${hot.gas.vapour.toFixed(1)} particles' worth of vapour; water boils at ${(100 + hot.gas.lift).toFixed(1)} C; the mist's most is ${Math.max(...misty.mist)} of 255`);
+	// The lid, opened while the box runs, with the point taken away. (With the point still at work the water, hotter than it can be in the
+	// open, boils over at once: the liquid it throws up lies against the upper wall and the gas under it stays shut in for some seconds.)
+	h.receive({ type: 'heat', heat: [] });
+	h.receive({ type: 'tune', values: { sealed: false } });
+	h.pass(6000);
+	const vented = told();
+	check('the lid opens while the box runs: the box is at the atmosphere\'s pressure again', h.simulation.options.sealed === false && vented.gas.open && !vented.gas.sealed && vented.gas.gauge === 0 && vented.gas.celsius === null && !failed());
+	// The box's own temperature, switched on while the box runs.
+	h.receive({ type: 'tune', values: { walls: 0.004 } });
+	h.pass(100);
+	const before = h.simulation.heat.read();
+	h.pass(8000);
+	const cooler = h.simulation.heat.read();
+	check('the box\'s own temperature is set while the box runs, and the liquid cools at its walls', h.simulation.options.walls === 0.004 && cooler.walled > before.walled && cooler.mean < before.mean - 5 && !failed(), `the liquid's mean ${before.mean.toFixed(1)} C falls to ${cooler.mean.toFixed(1)} C in 8 s at 4 mm/s`);
+	// A box warmed a little comes to rest: the reports say so, and the frames carry no temperatures any more.
+	h.receive({ type: 'tune', values: { atmosphere: 0, sealed: false, walls: 0.004 } });
+	h.receive(water);
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.02, radius: 0.04, power: 60 }] });
+	h.pass(20);
+	h.receive({ type: 'heat', heat: [] });
+	h.pass(100);
+	const warmed = h.simulation.heat.read(), carried = Boolean(last().warmth);
+	h.pass(15000);
+	const rested = told();
+	check('a box warmed a little comes to rest at its own temperature: the reports say so, and the frames carry no temperatures', warmed.on && warmed.warmest > 20.2 && carried && rested.heat.rested === true && rested.heat.on === false && rested.heat.ambient === 20 && last().warmth === undefined && !failed(), `warmed to ${warmed.warmest.toFixed(2)} C at the most`);
+	// Air blown in by the page's pump leaves as bubbles; with the size set to nothing, as particles.
+	h.receive({ type: 'tune', values: { atmosphere: 101325, sealed: true, walls: 0 } });
+	h.receive({ type: 'pipes', pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.1, y: 0.015, radius: 0.008 }] }] });
+	h.receive(water);
+	h.pass(3000);
+	const blown = h.simulation.bodies.read();
+	h.receive({ type: 'tune', values: { airBubble: 0 } });
+	h.pass(1000);
+	const then = h.simulation.bodies.read().bubbles;
+	h.pass(2000);
+	const dotted = h.simulation.bodies.read();
+	check('the pump\'s air leaves as bubbles in a box with an atmosphere, and as particles once the page sets the bubble\'s size to nothing', blown.bubbles >= 2 && Math.abs(blown.gas.total - 0.012) < 1e-9 && h.simulation.options.airBubble === 0 && dotted.bubbles === then && Math.abs(dotted.gas.total - 0.012) < 1e-9 && !failed(), `${blown.bubbles} bubbles in 3 s; ${dotted.bubbles - then} more in 2 s with the size at nothing`);
+	// With a bag the gas is left out: the reports tell of none.
+	h.receive({ type: 'pipes', pipes: [] });
+	h.receive({ ...water, bag: { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, immersed: true, liquid: 'oil' } });
+	h.pass(1100);
+	check('with a bag in the box the reports tell of no gas', h.simulation.options.atmosphere === 101325 && told().gas === null && last().mist === undefined && !failed());
 }
 
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);
