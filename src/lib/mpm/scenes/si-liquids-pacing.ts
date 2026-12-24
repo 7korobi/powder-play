@@ -28,6 +28,25 @@ export const SI_LIQUIDS_DEFAULT_PACING = {
 	timeScale: 1
 } as const satisfies SiLiquidsPacing;
 
+/** Where a phone or tablet starts instead (plan D3): 30 updates a second, played at half speed. */
+export const SI_LIQUIDS_HANDHELD_PACING = {
+	updateRate: 30,
+	renderScale: 1,
+	timeScale: 0.5
+} as const satisfies SiLiquidsPacing;
+
+/** The pacing a device starts with when the address asks for none. `matches` answers a media query. */
+export function siLiquidsStartPacing(matches: (query: string) => boolean): SiLiquidsPacing {
+	// (A screen worked by finger with nothing that hovers: phones and tablets, not a laptop with a touch screen.)
+	return matches('(pointer: coarse) and (hover: none)') ? SI_LIQUIDS_HANDHELD_PACING : SI_LIQUIDS_DEFAULT_PACING;
+}
+
+/**
+ * Courant limit of the multi-liquid lab (plan D6, T9). 0.6 takes about a third fewer microsteps than the 0.4 the SI
+ * tank keeps, with the measured quality unchanged (plan §8.2).
+ */
+export const SI_LIQUIDS_COURANT_LIMIT = 0.6;
+
 export function siLiquidsMacrostepsPerUpdate(updateRate: SiLiquidsUpdateRate): number {
 	return Math.round(1 / (updateRate * SI_FLUID_FIXED_STEP_SECONDS));
 }

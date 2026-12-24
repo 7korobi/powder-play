@@ -5,7 +5,9 @@
 // for the rubber bag of record 28 (stage 1: a closed bag in the air), and of records 32 and 33 (a bag in the liquid of the box);
 // and for air, heat and boiling of records 37 to 39; for the gas that has a pressure, particles of air, vapour and a
 // temperature of records 42 to 46; for the bubbles of blown air of record 49; for the box's own temperature of record 50;
-// and for the vapour by cell that the page draws as mist (record 51).
+// and for the vapour by cell that the page draws as mist (record 51); and for what is dissolved in the liquids
+// (record 59): dyes, acid and base, sugar; and for the faucets, drains and outlets that shoot up of record 62; and
+// for what a mouth does to a bag in the liquid that lies over it (record 63).
 // Run it after changing the solver:
 //
 //   node scripts/implicit-pressure/check-solver.mjs
@@ -1671,6 +1673,330 @@ const deepest = (simulation) => {
 	}
 }
 
+// 11. What is dissolved in the liquids (record 59): the amounts stay, whatever carries them.
+{
+const run = (simulation, updates, pull = down) => { for (let update = 0; update < updates; update += 1) simulation.update(pull); };
+{
+	const still = solver.createSimulation({ liquids: ['water'], fill: 0.7, partSpread: 0, partEven: 0 });
+	const empty = still.solutes.read(), off = still.solutes.on;
+	still.solutes.set('magenta', 1, { x: 0.05, y: 0.05, radius: 0.03 });
+	const first = Array.from(still.solutes.values('magenta')), at = still.solutes.read().magenta.total;
+	run(still, 240, shake(2, 0.8));
+	check('a box carries nothing until something is put in; with nothing passed between particles each keeps what it was given', !off && Object.keys(empty).length === 0 && at > 300 && still.solutes.read().magenta.total === at && first.every((value, p) => value === still.solutes.values('magenta')[p]), `${at.toFixed(0)} particles' worth of dye`);
+}
+{
+	const sides = (simulation) => { const v = simulation.solutes.values('cyan'), { x, n } = simulation.state; let l = 0, nl = 0, r = 0, nr = 0; for (let p = 0; p < n; p += 1) { if (x[p] < 0.1) { l += v[p]; nl += 1; } else { r += v[p]; nr += 1; } } return [l / nl, r / nr]; };
+	const dyed = solver.createSimulation({ liquids: ['water'], fill: 0.7 });
+	dyed.solutes.set('cyan', 1, { x1: 0.1 });
+	const start = dyed.solutes.read().cyan.total;
+	run(dyed, 480);
+	const [restLeft, restRight] = sides(dyed), rest = dyed.solutes.read().cyan;
+	run(dyed, 480, shake(2, 0.8));
+	const [left, right] = sides(dyed), after = dyed.solutes.read().cyan;
+	check('dye put in one half stays in it at rest and mixes when the box is shaken, and none is made or lost', restLeft > 0.95 && restRight < 0.05 && Math.abs(left - 0.5) < 0.15 && Math.abs(right - 0.5) < 0.15 && Math.abs(rest.total - start) < 1e-8 && Math.abs(after.total - start) < 1e-8 && after.least >= 0 && after.most <= 1,
+		`left and right ${restLeft.toFixed(2)} and ${restRight.toFixed(2)} after 4 s at rest, ${left.toFixed(2)} and ${right.toFixed(2)} after shaking`);
+	const two = solver.createSimulation({ liquids: ['oil', 'water'], fill: 0.7 });
+	two.solutes.set('yellow', 1);
+	run(two, 360, shake(2, 0.8));
+	let oily = 0, most = 0;
+	const v = two.solutes.values('yellow');
+	for (let p = 0; p < two.state.n; p += 1) if (two.kinds[two.state.kind[p]].name === 'oil') { oily += 1; most = Math.max(most, v[p]); }
+	check('oil takes up no dye', oily > 1000 && most === 0 && two.solutes.read().yellow.most === 1);
+	const bagged = solver.createSimulation({ liquids: ['water'], fill: 0.7 });
+	bagged.bag.set({ x: 0.1, y: 0.08, radius: 0.035, immersed: true });
+	bagged.solutes.set('cyan', 1, { x: 0.1, y: 0.08, radius: 0.02 });
+	const inside = bagged.solutes.read().cyan.total;
+	run(bagged, 360, shake(2, 0.8));
+	const held = bagged.solutes.values('cyan'), around = bagged.state.around;
+	let through = 0;
+	for (let p = bagged.state.n - around; p < bagged.state.n; p += 1) through += held[p];
+	check('nothing dissolved passes a bag\'s membrane', inside > 100 && around > 3000 && through === 0 && Math.abs(bagged.solutes.read().cyan.total - inside) < 1e-8);
+}
+{
+	const tank = solver.createSimulation({ liquids: ['water'], fill: 0.5 });
+	tank.pipes.set([
+		{ flow: 0.001, capacity: 0.001, inlets: [{ x: 0.05, y: 0.02, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.16, radius: 0.008 }] },
+		{ flow: 0.0004, capacity: 0, content: new Array(480).fill('water'), paint: { magenta: 1 }, inlets: [], outlets: [{ x: 0.1, y: 0.19, radius: 0.008 }] }
+	]);
+	tank.solutes.set('cyan', 1, { x1: 0.1 });
+	const before = tank.solutes.read();
+	run(tank, 600);
+	const after = tank.solutes.read();
+	check('pipes carry what is dissolved: a painted tank pours it out, a pump takes it round, and the amounts stay', before.magenta.piped === 480 && before.magenta.liquid === 0 && after.magenta.liquid > 200 && after.cyan.piped > 50 && Math.abs(after.magenta.total - 480) < 1e-8 && Math.abs(after.cyan.total - before.cyan.total) < 1e-8,
+		`${after.magenta.liquid.toFixed(0)} of the tank's 480 poured in 5 s, ${after.cyan.piped.toFixed(0)} of the other dye in the pump`);
+}
+for (const gas of [0, 101325]) {
+	const boiled = solver.createSimulation({ liquids: ['water'], fill: 0.6, ambient: 95, atmosphere: gas });
+	boiled.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 150 }]);
+	boiled.solutes.set('cyan', 1, { kinds: ['water'] });
+	const start = boiled.solutes.read().cyan.total;
+	run(boiled, 960);
+	const during = boiled.solutes.read().cyan, made = boiled.heat.read().boiled;
+	boiled.heat.set([]);
+	run(boiled, 600);
+	const after = boiled.solutes.read().cyan;
+	check(`what is dissolved stays in the liquid that does not boil away, ${gas ? 'with' : 'without'} a gas`, made > 50 && during.most > 1.05 && Math.abs(during.total - start) < 1e-8 && Math.abs(after.total - start) < 1e-8 && after.left < 1e-9,
+		`${made} particles boiled; the most in a particle ${during.most.toFixed(2)}, ${after.left.toFixed(2)} left in cells 5 s after`);
+}
+{
+	const sweet = solver.createSimulation({ liquids: ['water'], fill: 0.7 });
+	const heights = () => { const v = sweet.solutes.values('sugar'), { y, n } = sweet.state; let s = 0, ns = 0, w = 0, nw = 0; for (let p = 0; p < n; p += 1) { if (v[p] > 0.5) { s += y[p]; ns += 1; } else { w += y[p]; nw += 1; } } return [s / ns, w / nw]; };
+	sweet.solutes.set('sugar', 1, { y0: 0.07 });
+	const [top, under] = heights();
+	run(sweet, 960);
+	const [sunk, risen] = heights();
+	check('sugar water is heavier: put on top of water it goes under it', top > 0.09 && under < 0.05 && sunk < 0.05 && risen > 0.09 && sweet.stats.unconverged === 0 && Math.max(...sweet.state.density) > 1350 && Math.max(...sweet.state.viscosity) > 10,
+		`the sweet half from ${(1000 * top).toFixed(0)} to ${(1000 * sunk).toFixed(0)} mm, the plain from ${(1000 * under).toFixed(0)} to ${(1000 * risen).toFixed(0)} mm in 8 s`);
+	const make = () => solver.createSimulation({ liquids: ['oil', 'water'], fill: 0.7 });
+	const plain = make();
+	run(plain, 90, shake(2, 0.8));
+	const expected = Array.from(plain.state.x), thick = Array.from(plain.state.viscosity);
+	const cleared = make();
+	cleared.solutes.set('sugar', 1); cleared.solutes.set('cyan', 1, { x1: 0.1 });
+	const heavy = Math.max(...cleared.state.density);
+	cleared.solutes.clear();
+	run(cleared, 90, shake(2, 0.8));
+	check('taking everything dissolved out leaves a box as one that never had any, to the bit', heavy <= 1000 && !cleared.solutes.on && cleared.state.x.length === expected.length && expected.every((value, p) => value === cleared.state.x[p]) && thick.every((value, p) => value === cleared.state.viscosity[p]));
+	const stirred = make();
+	stirred.solutes.set('sugar', 1);
+	run(stirred, 2);
+	const sugared = Math.max(...stirred.state.viscosity);
+	stirred.solutes.clear();
+	check('and what sugar had made heavier and thicker is as it was', sugared > 10 && Math.max(...stirred.state.viscosity) < 1 && Math.max(...stirred.state.density) <= 1000.001);
+	const mixed = solver.createSimulation({ liquids: ['water'], fill: 0.7 });
+	mixed.solutes.set('acid', 1, { x1: 0.1 }); mixed.solutes.set('base', 1, { x0: 0.1 });
+	const start = mixed.solutes.read();
+	run(mixed, 720, shake(2, 0.8));
+	const end = mixed.solutes.read(), used = start.acid.total - end.acid.total, warmed = (13.6 * used) / mixed.state.n, mean = mixed.heat.read().mean - 20;
+	check('acid and base cancel where they meet, and the liquid warms by what was cancelled', used > 0.9 * start.acid.total && Math.abs((start.acid.total - end.acid.total) - (start.base.total - end.base.total)) < 1e-8 && Math.abs(mean / warmed - 1) < 0.02,
+		`${used.toFixed(0)} of ${start.acid.total.toFixed(0)} cancelled, the box ${mean.toFixed(2)} K warmer of ${warmed.toFixed(2)} expected`);
+}
+}
+
+// 12. Faucets, drains and outlets that shoot up (record 62).
+{
+	const run = (simulation, updates) => { let most = 0; for (let update = 0; update < updates; update += 1) most = Math.max(most, simulation.update(down)); return most; };
+	const held = (simulation) => simulation.pipes.read().pipes.reduce((sum, told) => sum + told.held, 0);
+	/** What has been in the box and the pipes, less what the faucets have made: the same all along. */
+	const balance = (simulation) => { const told = simulation.pipes.read(); return simulation.state.n + held(simulation) + told.lost + told.drained - told.made; };
+	const tap = (extra = {}) => ({ flow: 0.003, source: 'water', outlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], ...extra });
+	const sink = { flow: 0.002, sink: true, inlets: [{ x: 0.17, y: 0.015, radius: 0.01 }] };
+	{
+		const box = solver.createSimulation({ fill: 0.4 }), n = box.state.n;
+		box.pipes.set([tap(), sink]);
+		let kept = true, most = 0;
+		for (let second = 0; second < 4; second += 1) { most = Math.max(most, run(box, 120)); kept &&= balance(box) === n; }
+		const told = box.pipes.read(), poured = (told.made - held(box)) * AREA / 4, taken = told.drained * AREA / 4;
+		check('a faucet pours and a drain takes at their rates, and every particle is accounted for', kept && Math.abs(poured / 0.003 - 1) < 0.03 && Math.abs(taken / 0.002 - 1) < 0.03 && told.pipes[1].held === 0 && most <= 3 && box.stats.unconverged === 0,
+			`poured ${(poured * 1e4).toFixed(1)} of 30 cm2/s, taken ${(taken * 1e4).toFixed(1)} of 20, ${most} steps at most`);
+	}
+	for (const [name, options, area] of [['box', {}, 0.04], ['circle', { shape: 'circle' }, Math.PI * 0.01]]) {
+		const simulation = solver.createSimulation({ ...options, fill: 0.6 }), n = simulation.state.n;
+		simulation.pipes.set([tap({ flow: 0.006, outlets: [{ x: 0.1, y: 0.17, radius: 0.01 }] })]);
+		const most = run(simulation, 960), full = Math.floor((0.9 * area) / AREA);
+		check(`a faucet stops when the ${name} is nine tenths full`, simulation.state.n === full && held(simulation) === 0 && balance(simulation) === n && most <= 3 && simulation.stats.unconverged === 0, `${simulation.state.n} of ${full}`);
+	}
+	{
+		const painted = solver.createSimulation({ liquids: ['water'], fill: 0.3 });
+		painted.pipes.set([tap({ paint: { magenta: 1 } })]);
+		run(painted, 240);
+		const dyed = () => painted.solutes.values('magenta').subarray(0, painted.state.n).filter((value) => value > 0.5).length;
+		const before = dyed();
+		painted.solutes.clear();
+		const cleared = dyed();
+		run(painted, 120);
+		check('a painted faucet pours its colour, and goes on pouring it after the box is cleared', before > 500 && cleared === 0 && dyed() > 300 && painted.solutes.on, `${before} dyed, then ${dyed()}`);
+	}
+	{
+		const refused = (list) => { try { solver.createSimulation({}).pipes.set(list); return false; } catch { return true; } };
+		check('a faucet of a gas, a faucet with inlets and a drain with outlets are refused',
+			refused([tap({ source: 'air' })]) && refused([tap({ inlets: [{ x: 0.1, y: 0.1, radius: 0.01 }] })]) && refused([{ flow: 0.001, sink: true, outlets: [{ x: 0.1, y: 0.1, radius: 0.01 }] }]));
+	}
+	{
+		// The page keeps its pipes in fixed places, the ones that are not in use empty.
+		const nothing = { flow: 0, capacity: 0, inlets: [], outlets: [] };
+		const twin = await load('./mac-apic.mjs', 'twin');
+		const one = solver.createSimulation({ arrangement: 'columns' }), other = twin.createSimulation({ arrangement: 'columns' });
+		one.pipes.set(pipe()); other.pipes.set([...pipe(), nothing, nothing, nothing, nothing]);
+		check('empty pipes beside a pump change nothing, to the bit', firstDifference(one, other, shake(0.5, 2), 180) < 0);
+	}
+	{
+		// A fountain: what an outlet shoots up rises above it, what a plain outlet lets out does not.
+		const top = (up) => {
+			const simulation = solver.createSimulation({ fill: 0.25 });
+			simulation.pipes.set(pipe({ inlets: [{ x: 0.1, y: 0.012, radius: 0.012 }], outlets: [{ x: 0.1, y: 0.07, radius: 0.008, open: 0.15, spread: 0.15, up }] }));
+			let highest = 0, most = 0;
+			for (let update = 0; update < 480; update += 1) { most = Math.max(most, simulation.update(down)); if (update > 120) for (let p = 0; p < simulation.state.n; p += 1) highest = Math.max(highest, simulation.state.y[p]); }
+			return { highest: highest * 1000, most, sound: simulation.stats.unconverged === 0 };
+		};
+		const fountain = top(true), plain = top(false);
+		check('an outlet that shoots up throws the liquid well above itself', fountain.highest > 100 && plain.highest < 80 && fountain.most <= 3 && fountain.sound, `highest ${fountain.highest.toFixed(0)} mm, a plain outlet ${plain.highest.toFixed(0)} mm, the mouth at 70`);
+	}
+}
+
+// 13. A mouth of the liquid around that a bag lies over (record 63): an inlet holds the bag, an outlet pushes it off.
+{
+	const bagged = (mouths, { liquid, y, friction = 0.5, inlet, outlet, flow = 0.003 }) => {
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7 });
+		simulation.options.mouths = mouths;
+		simulation.bag.set({ x: 0.1, y, radius: 0.03, tension: 10, stiffness: 40, friction, liquid, immersed: true });
+		simulation.pipes.set([{ flow, capacity: 0, inlets: [{ ...inlet, radius: 0.008 }], outlets: [{ ...outlet, radius: 0.008 }] }]);
+		return simulation;
+	};
+	const follow = (simulation, updates) => {
+		const count = simulation.state.n;
+		let off = 0, held = 0, holds = 0;
+		for (let update = 0; update < updates; update += 1) {
+			simulation.update(down);
+			const bag = simulation.bag.read(), ports = simulation.pipes.read().ports;
+			off = Math.max(off, Math.abs(bag.area / bag.liquid - 1));
+			if (ports.some((port) => port.holds > 0)) held += 1;
+			holds = Math.max(holds, ...ports.map((port) => port.holds));
+		}
+		const bag = simulation.bag.read(), mean = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
+		return { x: 1000 * mean(bag.x), y: 1000 * mean(bag.y), share: held / updates, holds, off, kept: simulation.state.n + simulation.pipes.read().pipes.reduce((sum, pipe) => sum + pipe.held, 0) === count, unconverged: simulation.stats.unconverged, resting: simulation.pipes.read().ports.map((port) => port.resting) };
+	};
+	const sound = (...seen) => seen.every((one) => one.off < 0.01 && one.kept && one.unconverged === 0);
+	const rising = { liquid: 'oil', y: 0.033, friction: 0, inlet: { x: 0.1, y: 0.006 }, outlet: { x: 0.18, y: 0.12 } };
+	const loose = follow(bagged(false, rising), 360), caught = follow(bagged(true, rising), 360);
+	check('an inlet under a bag that would rise holds it down', sound(loose, caught) && loose.y > 90 && caught.y < 55 && caught.share > 0.9 && caught.holds === 1 && loose.holds === 0 && sound(loose, caught), `an oil bag over an inlet on the floor, after 3 s: its middle ${caught.y.toFixed(0)} mm up, ${loose.y.toFixed(0)} mm with the mouths resting`);
+	const inside = { liquid: 'oil', y: 0.06, inlet: { x: 0.1, y: 0.05 }, outlet: { x: 0.18, y: 0.12 } };
+	const astir = follow(bagged(false, inside), 360), pinned = follow(bagged(true, inside), 360);
+	const from = (seen) => Math.hypot(seen.x - 100, seen.y - 50);
+	check('an inlet wholly under a bag holds the bag by its middle', from(pinned) < 3 && from(astir) > 8 && pinned.resting[0] && pinned.holds === 1 && sound(astir, pinned), `an oil bag over an inlet: its middle ${from(pinned).toFixed(1)} mm from the mouth after 3 s, ${from(astir).toFixed(1)} mm with the mouths resting`);
+	const sunk = { liquid: 'syrup', y: 0.033, inlet: { x: 0.18, y: 0.12 }, outlet: { x: 0.092, y: 0.006 } };
+	const stays = follow(bagged(false, sunk), 360), shoved = follow(bagged(true, sunk), 360);
+	check('an outlet under a bag pushes it off, and then works', Math.abs(stays.x - 100) < 5 && stays.resting[1] && shoved.x > 130 && !shoved.resting[1] && shoved.holds === 2 && sound(stays, shoved), `a syrup bag over an outlet on the floor, after 3 s: its middle at x = ${shoved.x.toFixed(0)} mm, ${stays.x.toFixed(0)} mm with the mouths resting`);
+	const stopped = follow(bagged(true, { ...rising, flow: 0 }), 240);
+	check('with the pump stopped a mouth does nothing to the bag over it', stopped.holds === 0 && stopped.y > 60 && sound(stopped), `the oil bag's middle ${stopped.y.toFixed(0)} mm up after 2 s`);
+}
+
+// 14. The step cap: `stats.clipped` counts the updates whose last step the cap made longer than the liquid's
+// speed allows (record 64). The page's automatic way of waiting goes by it.
+{
+	const scene = { liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 };
+	const under = (stepsAtMost, pull, updates) => { const simulation = solver.createSimulation({ ...scene, stepsAtMost }); for (let update = 0; update < updates; update += 1) simulation.update(pull); return { ...simulation.stats }; };
+	const free = under(0, shake(2, 0.8), 240), roomy = under(16, shake(2, 0.8), 240), tight = under(2, shake(2, 0.8), 240), still = under(2, down, 120);
+	check('a cap that never cuts leaves no update counted: none, a roomy one, and a liquid at rest under a tight one', free.clipped === 0 && roomy.clipped === 0 && still.clipped === 0 && still.steps === 120, `${free.clipped}, ${roomy.clipped}, ${still.clipped}`);
+	check('a cap under a hard shake counts the updates it cut short', tight.clipped > 0 && tight.clipped <= 240 && tight.steps < free.steps && free.steps > 2 * 240, `${tight.clipped} of 240 updates, ${tight.steps} steps against ${free.steps} without a cap`);
+}
+// 15. The small things of the heat (record 66). Each is off as before: the checks above hold the box to that.
+{
+	const run = (simulation, pull, updates) => { for (let update = 0; update < updates; update += 1) simulation.update(pull); return simulation; };
+	const totalWarmth = (simulation) => { const { n, warmth } = simulation.state; let total = 0; for (let p = 0; p < n; p += 1) total += warmth[p]; return total; };
+	const inBag = (simulation) => { const { n, around, warmth } = simulation.state; let total = 0; for (let p = 0; p < n - around; p += 1) total += warmth[p]; return total / (n - around); };
+	// Heat through a bag's membrane.
+	const membrane = (membraneHeat) => {
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7, membraneHeat, boiling: false });
+		simulation.bag.set({ x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, liquid: 'water', immersed: true });
+		run(simulation, down, 60); simulation.heat.set([{ x: 0.1, y: 0.06, radius: 0.015, power: 200 }]); run(simulation, down, 60); simulation.heat.set([]);
+		const total = totalWarmth(simulation), held = inBag(simulation);
+		run(simulation, shake(0.5, 2), 360);
+		return { total, after: totalWarmth(simulation), held, then: inBag(simulation) };
+	};
+	const kept = membrane(0), passed = membrane(0.001);
+	check('a membrane passes no heat unless told: what the bag held stays in it, shaken', Math.abs(kept.then / kept.held - 1) < 1e-3, `${kept.held.toFixed(2)} -> ${kept.then.toFixed(2)} K`);
+	check('through a membrane that passes heat the bag cools and the liquid around warms, and the whole heat stays', passed.then < 0.9 * passed.held && Math.abs(passed.after / passed.total - 1) < 1e-3, `the bag ${passed.held.toFixed(2)} -> ${passed.then.toFixed(2)} K, all ${passed.total.toFixed(0)} -> ${passed.after.toFixed(0)}`);
+	const airBag = (walls) => {
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0, membraneHeat: 0.001, walls, boiling: false });
+		simulation.bag.set({ x: 0.1, y: 0.031, radius: 0.03, tension: 10, stiffness: 40 });
+		simulation.heat.set([{ x: 0.1, y: 0.031, radius: 0.02, power: 200 }]); run(simulation, down, 240); simulation.heat.set([]);
+		const hot = simulation.heat.read().mean;
+		return { hot, then: run(simulation, down, 480).heat.read().mean };
+	};
+	const open = airBag(0.002), insulated = airBag(0);
+	check('a bag in the air gives its heat to the room through its membrane, and none where the box passes none', open.then < open.hot - 5 && Math.abs(insulated.then - insulated.hot) < 0.5, `${open.hot.toFixed(1)} -> ${open.then.toFixed(1)} C, insulated ${insulated.hot.toFixed(1)} -> ${insulated.then.toFixed(1)} C`);
+	// The room's temperature, changed while the box runs.
+	const room = (walls) => {
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.5, walls, boiling: false });
+		simulation.heat.set([{ x: 0.1, y: 0.02, radius: 0.015, power: 200 }]); run(simulation, down, 120); simulation.heat.set([]);
+		const was = run(simulation, down, 1).heat.read().mean;
+		simulation.options.ambient = 35;
+		const just = run(simulation, down, 1).heat.read().mean;
+		return { was, just, then: run(simulation, down, 1200).heat.read().mean };
+	};
+	const shut = room(0), warming = room(0.002), never = solver.createSimulation({ liquids: ['water'], fill: 0.5 });
+	never.options.ambient = 5; run(never, down, 2);
+	check('when the room changes, a liquid keeps its temperature and only a box with a temperature goes towards it', Math.abs(shut.just - shut.was) < 0.2 && Math.abs(shut.then - shut.was) < 1.5 && Math.abs(warming.just - warming.was) < 0.5 && warming.then > warming.was + 2 && !never.heat.on && never.heat.read().mean === 5,
+		`insulated ${shut.was.toFixed(1)} -> ${shut.then.toFixed(1)} C, with walls ${warming.was.toFixed(1)} -> ${warming.then.toFixed(1)} C (room 35)`);
+	// Vapour that leaves the box.
+	const leaves = (options) => {
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.5, steamEscapes: true, ...options });
+		const water = () => { const { n, kind } = simulation.state; let count = 0; for (let p = 0; p < n; p += 1) { const name = simulation.kinds[kind[p]].name; if (name === 'water' || name === 'steam') count += 1; } return count; };
+		const had = water();
+		simulation.heat.set([{ x: 0.1, y: 0.02, radius: 0.02, power: 300 }]); run(simulation, down, 1200); simulation.heat.set([]); run(simulation, down, 600);
+		return { had, left: water() + (options.atmosphere ? simulation.bodies.read().steam.particles : 0), gone: simulation.heat.read().vented };
+	};
+	const bare = leaves({}), breathing = leaves({ atmosphere: 101325 }), lidded = leaves({ atmosphere: 101325, sealed: true });
+	check('vapour that leaves an open box takes its liquid with it, and no more: without an atmosphere and with one', bare.gone > 100 && bare.left + bare.gone === bare.had && breathing.gone > 100 && Math.abs(breathing.left + breathing.gone - breathing.had) < 0.5,
+		`${bare.had} = ${bare.left} left + ${bare.gone} gone; ${breathing.had} = ${breathing.left.toFixed(1)} + ${breathing.gone.toFixed(1)}`);
+	check('and none leaves a box with its lid shut', lidded.gone === 0 && Math.abs(lidded.left - lidded.had) < 0.5, `${lidded.had} -> ${lidded.left.toFixed(1)}`);
+	// A thinner air.
+	const thin = (lowBoil) => { const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.5, atmosphere: 101325 / 20, lowBoil }); simulation.heat.set([{ x: 0.1, y: 0.02, radius: 0.02, power: 100 }]); const told = run(simulation, down, 480).heat.read(); return { at: 100 + told.lift, boiled: told.boiled }; };
+	const stays = thin(false), follows = thin(true);
+	check('under a twentieth of the atmosphere water boils at 100 C, or at about 31 C where the boiling point follows the pressure', stays.at === 100 && follows.at > 28 && follows.at < 34 && follows.boiled > stays.boiled, `${stays.at} C (${stays.boiled} boiled), ${follows.at.toFixed(1)} C (${follows.boiled} boiled)`);
+	// A sealed box that water is poured into.
+	const poured = (gasHeat) => {
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.3, atmosphere: 101325, sealed: true, gasHeat });
+		run(simulation, down, 120); simulation.pipes.set([{ flow: 0.002, capacity: 0, source: 'water', inlets: [], outlets: [{ x: 0.1, y: 0.188, radius: 0.008 }] }]); run(simulation, down, 480);
+		const gas = simulation.bodies.read().list.filter((body) => !body.outside).sort((a, b) => b.area - a.area)[0];
+		return { celsius: gas.celsius, pressure: gas.pressure, liquid: simulation.heat.on ? simulation.heat.read().mean : 20 };
+	};
+	const cool = poured(false), squeezed = poured(true);
+	check('water poured into a sealed box warms its gas where asked, and it presses harder; the liquid hardly changes', Math.abs(cool.celsius - 20) < 0.5 && squeezed.celsius > 32 && squeezed.pressure > 1.15 * cool.pressure && Math.abs(squeezed.liquid - 20) < 0.5,
+		`${cool.celsius.toFixed(1)} C +${(cool.pressure / 1000).toFixed(1)} kPa, asked ${squeezed.celsius.toFixed(1)} C +${(squeezed.pressure / 1000).toFixed(1)} kPa, liquid ${squeezed.liquid.toFixed(2)} C`);
+}
+// 16. Strands of seaweed (record 67): chains from roots anywhere, lighter than water, that the liquid drags and that drag it back.
+{
+	const run = (simulation, updates, pull = down) => { for (let update = 0; update < updates; update += 1) simulation.update(pull); return simulation; };
+	const water = (fill, options = {}) => solver.createSimulation({ liquids: ['water'], fill, ...options });
+	const copy = (simulation) => { const { n, x, y, vx, vy } = simulation.state; return [x, y, vx, vy].map((values) => Float64Array.from(values.subarray(0, n))); };
+	const same = (a, b) => a.every((values, k) => values.length === b[k].length && values.every((value, p) => value === b[k][p]));
+	const fastest = (simulation) => { const { n, vx, vy } = simulation.state; let most = 0; for (let p = 0; p < n; p += 1) most = Math.max(most, Math.hypot(vx[p], vy[p])); return most; };
+	// How far off the right length the furthest segment is.
+	const stretch = (strands) => Math.max(...strands.map((strand) => { let most = 0; for (let i = 1; i < strand.x.length; i += 1) most = Math.max(most, Math.abs(Math.hypot(strand.x[i] - strand.x[i - 1], strand.y[i] - strand.y[i - 1]) - strand.spacing)); return most; }));
+	const roots = [0.06, 0.14].map((x) => ({ x, y: 0.004, length: 0.08 }));
+	const still = run(water(0.7), 120);
+	still.weeds.set(roots);
+	run(still, 240);
+	const stood = still.weeds.read(), calm = fastest(still);
+	check('strands in still water stand upright on their roots at their length, and leave the water at rest', stood.length === 2 && stood.every((strand, k) => strand.x[0] === roots[k].x && strand.y[0] === 0.004 && strand.y.at(-1) > 0.08 && Math.abs(strand.x.at(-1) - roots[k].x) < 0.005) && stretch(stood) < 0.0002 && calm < 0.003,
+		`tips ${stood.map((strand) => (strand.y.at(-1) * 1000).toFixed(1)).join(' / ')} mm up, ${(stretch(stood) * 1000).toFixed(3)} mm off length, water at most ${(calm * 1000).toFixed(1)} mm/s`);
+	const tips = [];
+	let worst = 0;
+	for (let update = 0; update < 480; update += 1) { still.update(shake(0.5, 1)); if (update % 10 === 9) { const strands = still.weeds.read(); tips.push(strands[0].x.at(-1)); worst = Math.max(worst, stretch(strands)); } }
+	check('shaken, a strand sways with the water, keeps its root and its length', Math.max(...tips) - Math.min(...tips) > 0.02 && worst < 0.001 && still.weeds.read()[0].x[0] === 0.06, `tip ${(Math.min(...tips) * 1000).toFixed(0)} to ${(Math.max(...tips) * 1000).toFixed(0)} mm, ${(worst * 1000).toFixed(2)} mm off length at most`);
+	// A root moved by hand takes the strand through still water, and the strand takes some water with it.
+	const stirred = run(water(0.7), 60);
+	stirred.weeds.set([{ x: 0.05, y: 0.004, length: 0.08 }]);
+	run(stirred, 240);
+	const before = fastest(stirred);
+	let during = 0;
+	for (let update = 1; update <= 60; update += 1) { stirred.weeds.set([{ x: 0.05 + (0.1 * update) / 60, y: 0.004, length: 0.08 }]); stirred.update(down); during = Math.max(during, fastest(stirred)); }
+	check('a root moved across still water stirs it, and comes to where it was put', before < 0.003 && during > 0.01 && Math.abs(stirred.weeds.read()[0].x[0] - 0.15) < 1e-12, `water ${(before * 1000).toFixed(1)} -> ${(during * 1000).toFixed(0)} mm/s`);
+	const air = water(0);
+	// (From the middle of the floor: nearer a wall than its length, a falling strand comes to rest arched against it.)
+	air.weeds.set([{ x: 0.1, y: 0.004, length: 0.08 }]);
+	run(air, 360);
+	const fallen = air.weeds.read()[0];
+	check('with no liquid a strand lies down on the floor', Math.max(...fallen.y) < 0.008 && Math.abs(fallen.x.at(-1) - 0.1) > 0.06 && stretch([fallen]) < 0.001, `highest ${(Math.max(...fallen.y) * 1000).toFixed(1)} mm, tip ${(fallen.x.at(-1) * 1000).toFixed(0)} mm across`);
+	const shallow = water(0.25);
+	shallow.weeds.set([{ x: 0.1, y: 0.004, length: 0.12 }]);
+	run(shallow, 480);
+	const lies = shallow.weeds.read()[0];
+	check('a strand longer than the water is deep lies along the surface', lies.y.at(-1) > 0.035 && lies.y.at(-1) < 0.065 && Math.abs(lies.x.at(-1) - 0.1) > 0.05, `water 50 mm deep, tip at ${(lies.x.at(-1) * 1000).toFixed(0)}, ${(lies.y.at(-1) * 1000).toFixed(0)} mm`);
+	const circle = water(0.7, { shape: 'circle' });
+	circle.weeds.set([{ x: 0.1, y: 0.006, length: 0.08 }, { x: 0.006, y: 0.1, length: 0.08 }]);
+	let out = 0;
+	for (let update = 0; update < 240; update += 1) { circle.update(shake(2, 0.8)); for (const strand of circle.weeds.read()) for (let i = 0; i < strand.x.length; i += 1) out = Math.max(out, Math.hypot(strand.x[i] - 0.1, strand.y[i] - 0.1)); }
+	check('in a round box no strand leaves the circle, shaken hard', out <= 0.098 + 1e-9, `furthest ${(out * 1000).toFixed(2)} mm from the centre of a circle of 100`);
+	// Unused, or resting: the same bits.
+	const moved = (set) => { const simulation = water(0.5); set(simulation); return copy(run(simulation, 120, shake(0.5, 2))); };
+	check('strands asked for and taken away again leave the box as it was, bit for bit', same(moved(() => {}), moved((simulation) => { simulation.weeds.set(roots); simulation.weeds.set([]); })));
+	check('and strands in it do move its water', !same(moved(() => {}), moved((simulation) => simulation.weeds.set(roots))));
+	const bagged = (immersed, weeds) => { const simulation = water(immersed ? 0.7 : 0); simulation.bag.set({ x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, ...(immersed ? { liquid: 'oil', immersed: true } : {}) }); if (weeds) simulation.weeds.set(roots); return copy(run(simulation, 120, shake(0.5, 2))); };
+	check('with a bag, in the air or in the liquid, strands rest and change nothing', same(bagged(false, false), bagged(false, true)) && same(bagged(true, false), bagged(true, true)));
+}
 if (typeof SharedArrayBuffer === 'function') {
 	const shared = await load('./mac-apic.mjs', 'shared');
 	const memory = new SharedArrayBuffer(shared.MEMORY_BYTES);
@@ -1744,6 +2070,33 @@ if (typeof SharedArrayBuffer === 'function') {
 		const at = firstDifference(one, many, shake(0.5, 2), 240), a = one.gas.read(), b = many.gas.read(), boiled = one.heat.read().boiled;
 		many.threads.use(0, false);
 		check(`with ${wanted} helper(s), the same bits as one thread: air pump and boiling water, shake`, at < 0 && a.drawn === b.drawn && a.drawn > 100 && boiled > 20 && boiled === many.heat.read().boiled, at < 0 ? `${a.drawn} of air drawn, ${boiled} boiled` : `differs from update ${at}`);
+	}
+	{
+		// With sugar, acid and dye in the box (record 59): the densities the threads read are the dissolved ones.
+		const make = (module) => { const simulation = module.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 }); simulation.solutes.set('sugar', 1, { x1: 0.08 }); simulation.solutes.set('acid', 1, { x1: 0.1 }); simulation.solutes.set('base', 1, { x0: 0.1 }); simulation.solutes.set('cyan', 1, { y0: 0.05 }); return simulation; };
+		const one = make(solver), many = make(shared);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(2, 0.8), 180), a = one.solutes.read(), b = many.solutes.read();
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: sugar, acid, base and dye, shaken hard`, at < 0 && JSON.stringify(a) === JSON.stringify(b) && one.state.viscosity.some((value, p) => value !== one.kinds[one.state.kind[p]].viscosity), at < 0 ? '' : `differs at update ${at}`);
+	}
+	{
+		// With a faucet and a drain (record 62): particles come and go on the thread that runs the box.
+		const make = (module) => { const simulation = module.createSimulation({ arrangement: 'columns' }); simulation.pipes.set([{ flow: 0.003, source: 'water', paint: { cyan: 1 }, outlets: [{ x: 0.05, y: 0.18, radius: 0.008 }] }, { flow: 0.003, sink: true, inlets: [{ x: 0.17, y: 0.015, radius: 0.01 }] }]); return simulation; };
+		const one = make(solver), many = make(shared);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(0.5, 2), 180), a = one.pipes.read(), b = many.pipes.read();
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: a faucet and a drain, shake`, at < 0 && a.made === b.made && a.drained === b.drained && a.drained > 100);
+	}
+	{
+		// With strands of seaweed (record 67): they move on the thread that runs the box, and give the threads' particles their change of speed there.
+		const make = (module) => { const simulation = module.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 }); simulation.weeds.set([0.06, 0.1, 0.14].map((x) => ({ x, y: 0.004, length: 0.08 }))); return simulation; };
+		const one = make(solver), many = make(shared);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(0.5, 2), 180), a = one.weeds.read(), b = many.weeds.read();
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: strands of seaweed, shake`, at < 0 && a.length === 3 && a.every((strand, s) => strand.x.every((value, i) => value === b[s].x[i] && strand.y[i] === b[s].y[i])), at < 0 ? '' : `differs at update ${at}`);
 	}
 	for (const worker of workers) await worker.terminate();
 } else console.log('skip helper threads: no SharedArrayBuffer here');

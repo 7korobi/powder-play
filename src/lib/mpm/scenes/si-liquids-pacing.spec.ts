@@ -6,6 +6,8 @@ import {
 	isSiLiquidsProbeTrialComplete,
 	recommendSiLiquidsPacing,
 	siLiquidsMacrostepsPerUpdate,
+	siLiquidsStartPacing,
+	SI_LIQUIDS_COURANT_LIMIT,
 	SI_LIQUIDS_DEFAULT_PACING,
 	SI_LIQUIDS_RENDER_SCALES,
 	SI_LIQUIDS_TIME_SCALES,
@@ -94,6 +96,16 @@ describe('SI liquids pacing options', () => {
 	it('fuses macrosteps to reach the lower update rates', () => {
 		expect(SI_LIQUIDS_UPDATE_RATES.map(siLiquidsMacrostepsPerUpdate)).toEqual([1, 2, 4]);
 		expect(SI_LIQUIDS_DEFAULT_PACING).toEqual({ updateRate: 120, renderScale: 1, timeScale: 1 });
+	});
+
+	it('starts a handheld at 30 updates a second and half speed, anything else at full', () => {
+		expect(siLiquidsStartPacing((query) => query === '(pointer: coarse) and (hover: none)')).toEqual({
+			updateRate: 30,
+			renderScale: 1,
+			timeScale: 0.5
+		});
+		expect(siLiquidsStartPacing(() => false)).toEqual(SI_LIQUIDS_DEFAULT_PACING);
+		expect(SI_LIQUIDS_COURANT_LIMIT).toBe(0.6);
 	});
 
 	it('classifies headroom against the comfortable and minimum margins', () => {

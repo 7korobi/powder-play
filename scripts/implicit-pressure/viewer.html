@@ -14,7 +14,7 @@
 <meta name="claude:search" content="200 mm の容器（四角か円）に入れた油・水・シロップを、圧力を陰的に解く試作の計算で動かして見るページ。容器を傾ける・揺する・転がす、ポンプの入口と出口を置いて液体を流す、水車（羽根は細い板か太い板）を置いて液体やモーターで回す、液体を詰めたゴム袋を箱に落として揺する（床や壁との摩擦のあり・なしを選べる）、袋を箱の液体の中に置いて中身の重さで浮き沈みさせる、入口や出口の丸を袋に差して箱の液体で袋を膨らませたり袋の中身を箱に出したりする、箱の外のタンクとつないだポンプで袋を膨らませたり萎ませたりする、空気を吸ったポンプで泡を出す、温める点と冷やす点で対流を起こす、水やシロップを沸騰させて、膨らんだ蒸気がふたまで昇り、しずくになって落ちるのを見る、計算の重さを測る、といった操作ができる。暗い背景の盤面に黄・青・赤の液面が描かれ、横に操作の欄が並ぶ。流体シミュレーション、液体のサンドボックス、MAC 格子と APIC の実験ページ。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap" rel="stylesheet" crossorigin="anonymous">
 <style>
 /*
   Layout: one screen. A heading row; under it the square box on the left, as large as the height
@@ -211,6 +211,14 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 .ports .pin.off .rim.light { stroke: #8b949e; }
 .ports .pin.dry .rim.light { stroke-dasharray: 4 3; }
 .ports .pin.tied .rim.light { stroke-width: 3px; }
+.ports .stem path { fill: none; vector-effect: non-scaling-stroke; stroke-linecap: round; stroke-linejoin: round; }
+.ports .stem .dark { stroke: #090c10; stroke-width: 8px; }
+.ports .stem .light { stroke: #4fbf67; stroke-width: 5px; }
+.ports .root { pointer-events: all; cursor: grab; touch-action: none; outline: none; }
+.ports .root:active { cursor: grabbing; }
+.ports .root .dot { fill: #c9a36b; stroke: #090c10; stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+.ports .root:focus-visible .dot { stroke: #ffd166; stroke-width: 3px; }
+.ports .stem[hidden], .ports .root[hidden] { display: none; }
 .ports .pin.heater .rim.light { stroke: #ff9a52; }
 .ports .pin.cooler .rim.light { stroke: #7cc8ff; }
 .ports .pin.heater .sign { fill: #ffc79c; }
@@ -266,6 +274,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 	.load > div:last-child { grid-column: auto; }
 	.panel { padding-right: 0; overflow: visible; }
 }
+canvas.adding { cursor: crosshair; }
 </style>
 </head>
 <body>
@@ -288,7 +297,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 				</div>
 			</div>
 			<div class="under">
-				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります。入口と出口の丸、温める点と冷やす点、水車は、つまんで動かせます。箱の液体の中の袋の上で丸を離すと、袋に差さります。</p>
+				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります（「指でさわると」が「傾ける」のとき）。入口と出口の丸、温める点と冷やす点、水車は、つまんで動かせます。箱の液体の中の袋の上で丸を離すと、袋に差さります。</p>
 				<ul class="legend" id="legend" aria-label="液体"></ul>
 			</div>
 			<dl class="load">
@@ -336,7 +345,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 				<div class="field">
 					<span class="label" id="awake-label">更新の合間</span>
 					<div class="segments" id="awake" role="radiogroup" aria-labelledby="awake-label"></div>
-					<p>端末は、合間に休むスレッドを遅く走らせます（測った端末で、同じ計算に 2〜5 倍の時間）。休まない は合間も回り続けて全力を出しますが、コアを 1 つ使い続けます。自動は、計算が重いあいだだけ回り続けます。</p>
+					<p>端末は、合間に休むスレッドを遅く走らせます（測った端末で、同じ計算に 2〜5 倍の時間）。休まない は合間も回り続けて全力を出しますが、コアを 1 つ使い続けます。自動は、計算が重いあいだと、刻みの上限が刻みを削ったあとだけ、回り続けます。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="helpers-label">手伝いのスレッド</span>
@@ -365,15 +374,71 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 					<label class="check" for="hold-tilt"><input id="hold-tilt" type="checkbox">指を離しても傾きを保つ</label>
 					<button type="button" id="level">真下に戻す</button>
 				</div>
+				<div class="row">
+					<button type="button" id="device-tilt" aria-pressed="false">端末の傾きを使う</button>
+				</div>
+				<p class="hint" id="device-tilt-hint">端末を傾けると液体も傾き、振ると揺れます。</p>
+			</fieldset>
+
+			<fieldset class="group">
+				<legend>色と溶けているもの</legend>
+				<p>水とシロップには、染料（青緑・赤紫・黄）、酸とアルカリ、砂糖、光る液が溶けます（油には溶けません）。染料は絵の具のように混ざり、黄と青緑で緑になります。酸とアルカリは打ち消し合って温まり、指示薬の色で見分けます。砂糖水は重いので沈みます。</p>
+				<div class="field">
+					<span class="label" id="touch-label">指でさわると</span>
+					<div class="segments" id="touch" role="radiogroup" aria-labelledby="touch-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="solute-label">足すもの</span>
+					<div class="segments" data-columns="2" id="solute" role="radiogroup" aria-labelledby="solute-label"></div>
+				</div>
+				<div class="row">
+					<button type="button" id="dye-halves">左右を黄と青緑に</button>
+					<button type="button" id="dye-acidbase">左右を酸とアルカリに</button>
+				</div>
+				<div class="row">
+					<button type="button" id="dye-sugar">水の上半分を砂糖水に</button>
+					<button type="button" id="dye-glow">左右を光る液 A と B に</button>
+				</div>
+				<div class="row">
+					<button type="button" id="dye-clear">色と溶けたものを抜く</button>
+				</div>
+				<div class="field">
+					<span class="label" id="dark-label">箱の明るさ</span>
+					<div class="segments" id="dark" role="radiogroup" aria-labelledby="dark-label"></div>
+					<p class="hint">光る液 A と B は、出会った所が光り、使い切ると消えます。暗い箱では、温める点も光ります。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="indicator-label">指示薬</span>
+					<div class="segments" id="indicator" role="radiogroup" aria-labelledby="indicator-label"></div>
+					<p class="hint" id="indicator-hint"></p>
+				</div>
 			</fieldset>
 
 			<fieldset class="group">
 				<legend>入口と出口</legend>
-				<p>入口はまわりの液体を吸い込み、管を通って、出口から出て重力で落ちます。出口は、シャワーヘッドのように出し方を切り替えられます。丸の色は、いま通っている液体です。液体は管と容器の合計で保たれます。</p>
+				<p>入口はまわりの液体を吸い込み、管を通って、出口から出て重力で落ちます。出口は、シャワーヘッドのように出し方を切り替えたり、「噴水」で上へ噴き上げたりできます。丸の色は、いま通っている液体です。液体は管と容器の合計で保たれます。</p>
+				<p>「蛇口」は、箱の外から液体を注ぎます（箱の 9 割で止まります）。「排水口」は、吸った液体を捨てます。どちらも、ポンプを回していなくても、下の流量で働きます。</p>
 				<p>袋が箱の液体の中にあるときは、入口や出口の丸を袋の上で離すと、袋のまん中に差さって、袋と一緒に動きます。出口を差すと、入口が吸った箱の液体で袋が膨らみます。入口を差すと、袋の中身が出口から箱に出て、袋が萎みます。丸をつまんで袋の外へ引き出すと抜けます。袋につないでいるあいだ、流量は毎秒 20 cm² までです。袋が口の上に来て隠しているあいだ、その口は休みます（記録34）。</p>
 				<div class="row">
 					<button type="button" id="pump" aria-pressed="false">ポンプを回す</button>
 					<button type="button" id="swap-ports">入口と出口を入れ替える</button>
+				</div>
+				<div class="field">
+					<span class="label" id="pump-count-label">ポンプの数</span>
+					<div class="segments" id="pump-count" role="radiogroup" aria-labelledby="pump-count-label"></div>
+				</div>
+				<label class="check" for="mouths"><input id="mouths" type="checkbox" checked>袋が口をふさいだら、入口は吸い付き、出口は押しのける</label>
+				<div class="field">
+					<span class="label" id="faucet-label">蛇口</span>
+					<div class="segments" id="faucet" role="radiogroup" aria-labelledby="faucet-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="faucet-paint-label">蛇口の色</span>
+					<div class="segments" id="faucet-paint" role="radiogroup" aria-labelledby="faucet-paint-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="drain-label">排水口</span>
+					<div class="segments" id="drain" role="radiogroup" aria-labelledby="drain-label"></div>
 				</div>
 				<div class="field">
 					<label class="label" for="pump-flow">流量 <output id="pump-flow-value" for="pump-flow">30 cm²/s</output></label>
@@ -398,6 +463,8 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 				<dl class="figures">
 					<dt>入口</dt><dd id="inlet-now">–</dd>
 					<dt>出口</dt><dd id="outlet-now">–</dd>
+					<dt>蛇口</dt><dd id="faucet-now">–</dd>
+					<dt>排水口</dt><dd id="drain-now">–</dd>
 					<dt>管の中身</dt><dd><span class="strip" id="pipe-strip" aria-hidden="true"></span><span id="pipe-now">–</span></dd>
 				</dl>
 			</fieldset>
@@ -405,7 +472,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 			<fieldset class="group">
 				<legend>空気と熱</legend>
 				<p>「空気」をありにすると、入口が液面より上にあるあいだ、ポンプは空気を吸います。出口が液体の中にあれば、空気は泡になって出て、昇り、液面で消えます。袋の中身に空気を選ぶと、浮き袋になります。</p>
-				<p>温める点と冷やす点は、絵の上の丸をつまんで動かせます。袋が箱の液体の中にあるときは、丸を袋の上で離すと、袋のまん中に差さります。温まった液体は軽くなって昇ります。水は 100 ℃、シロップは 105 ℃で沸きます。沸点の粒は、さらに熱（気化熱）をためてから、元の 4 倍に膨らんだ蒸気の泡になります。蒸気は液面を抜けて、ふた（上の壁）まで昇り、ふたに熱を渡して元の液体のしずくに戻り、落ちてきます。箱の熱が外へ出るのは、ここだけです。油は沸きません。</p>
+				<p>温める点と冷やす点は、絵の上の丸をつまんで動かせます。袋が箱の液体の中にあるときは、丸を袋の上で離すと、袋のまん中に差さります。温まった液体は軽くなって昇ります。水は 100 ℃、シロップは 105 ℃で沸きます。沸点の粒は、さらに熱（気化熱）をためてから、元の 4 倍に膨らんだ蒸気の泡になります。蒸気は液面を抜けて、ふた（上の壁）まで昇り、ふたに熱を渡して元の液体のしずくに戻り、落ちてきます。下の「箱の温度」と「上まで昇った蒸気」を変えなければ、箱の熱が外へ出るのは、ここだけです。油は沸きません。</p>
 				<div class="field">
 					<span class="label" id="air-label">空気</span>
 					<div class="segments" id="air" role="radiogroup" aria-labelledby="air-label"></div>
@@ -436,6 +503,16 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 				</div>
 				<p class="hint" id="walls-hint"></p>
 				<div class="field">
+					<span class="label" id="room-label">室温</span>
+					<div class="segments" id="room" role="radiogroup" aria-labelledby="room-label"></div>
+					<p>箱のまわりの温度です。「箱の温度」が「切」でなければ、液体はこの温度へ近づきます。変えた瞬間には、液体の温度は変わりません（熱を通さない箱で、まだ温めも冷やしもしていなければ、はじめから室温です）。「気体」が「入」のあいだに変えると、箱を作り直します。「温度の色」は、室温より高いか低いかを表します。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="vent-label">上まで昇った蒸気</span>
+					<div class="segments" id="vent" role="radiogroup" aria-labelledby="vent-label"></div>
+					<p>「外へ逃げる」では、蒸気は戻らず、そのぶん液体が減ります。「気体」が「入」のときは、ふたを開けていると、外へ出た蒸気が逃げます。ふたを閉めた箱では、逃げません。</p>
+				</div>
+				<div class="field">
 					<span class="label" id="heat-view-label">温度の色</span>
 					<div class="segments" id="heat-view" role="radiogroup" aria-labelledby="heat-view-label"></div>
 				</div>
@@ -464,6 +541,16 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 				<div class="field">
 					<span class="label" id="air-bubble-label">吹き込んだ空気の泡</span>
 					<div class="segments" id="air-bubble" role="radiogroup" aria-labelledby="air-bubble-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="low-boil-label">沸点</span>
+					<div class="segments" id="low-boil" role="radiogroup" aria-labelledby="low-boil-label"></div>
+					<p>「気圧に合わせる」では、空気が薄いほど低い温度で沸きます。1/20 気圧なら、水は約 31 ℃で沸きます。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="gas-heat-label">気体の熱の出入り</span>
+					<div class="segments" id="gas-heat" role="radiogroup" aria-labelledby="gas-heat-label"></div>
+					<p>「あり」では、ふたを閉めた箱の気体は、液体が増えて縮むと温まり、減って広がると冷えます。蛇口で一気に注ぐと、20〜30 ℃ ほど温まり、数秒で、ふれている液体の温度に戻ります。気体とふれている液体の間でも熱が移りますが、気体が持つ熱はわずかなので、液体の温度はほとんど変わりません。</p>
 				</div>
 				<dl class="figures">
 					<dt>箱の気体</dt><dd id="gas-pressure">–</dd>
@@ -510,6 +597,19 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 			</fieldset>
 
 			<fieldset class="group">
+				<legend>海藻</legend>
+				<p>箱の床に根を張った帯です。水より軽いので立ち上がり、流れに引かれて揺れます。帯も液体を引き返しますが、液体は帯を通り抜けます。水の外に出た所は垂れます。根もとの丸をつまむと、壁や天井にも動かせます。ゴム袋を置いているあいだは、出しません。水車の羽根は通り抜けます。</p>
+				<div class="field">
+					<span class="label" id="weed-count-label">本数</span>
+					<div class="segments" id="weed-count" role="radiogroup" aria-labelledby="weed-count-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="weed-length-label">長さ <span class="unit">mm</span></span>
+					<div class="segments" id="weed-length" role="radiogroup" aria-labelledby="weed-length-label"></div>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
 				<legend>ゴム袋</legend>
 				<p>液体を詰めた丸いゴムの袋を、箱の中に落とします。傾けたり揺すったりすると、袋ごと動きます。置いているあいだ、容器は四角になり、水車は休みます。入口と出口のポンプは、袋のまわりが「空気」のあいだは休み、「箱の液体」のあいだは使えて、口を袋に差せます。袋のまわりを「箱の液体」にすると、はじめの状態の液体が袋のまわりに残り、袋は中身の重さで浮いたり沈んだりします。袋の液体の量は袋の大きさで決まり、タンクとつないだポンプで増やしたり減らしたりできます。床や壁との摩擦を「あり」にしておくと、置いた袋はその場にとどまります（記録28〜34）。</p>
 				<div class="row">
@@ -542,6 +642,11 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 					<span class="label" id="bag-friction-label">床や壁との摩擦</span>
 					<div class="segments" id="bag-friction" role="radiogroup" aria-labelledby="bag-friction-label"></div>
 					<p>「あり」では、床や壁に触れている膜がすべりにくくなります（摩擦係数 0.5）。置いた袋はその場にとどまり、傾けたり押したりすると、膜がキャタピラのように回って転がります。転がりは、押すのをやめるとすぐに止まります。「なし」では、氷の上のようにすべり続けます。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="membrane-heat-label">膜の熱</span>
+					<div class="segments" id="membrane-heat" role="radiogroup" aria-labelledby="membrane-heat-label"></div>
+					<p>「ゆっくり」と「速い」では、膜をはさんで熱が移り、袋の中の液体と、まわりの液体の温度がそろっていきます。熱の合計は変わりません。袋が空気の中にあるときは、「箱の温度」が「切」でなければ、袋の液体が室温へ近づきます（二つの遅いほうの速さで）。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="tank-way-label">タンクとつないだポンプ</span>
@@ -768,8 +873,15 @@ function engine(createSimulation, send) {
 		// Record 51: with an atmosphere, in a sealed box. The pump of `bubbles`, whose air now leaves as bubbles that have a pressure; and
 		// the point of `boil`, half as strong, whose water boils into vapour that takes 142 times its room.
 		{ id: 'gas', seconds: 3, scenario: 'down', atmosphere: 101325, sealed: true, air: true, pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.1, y: 0.015, radius: 0.008 }] }] },
-		{ id: 'steam', seconds: 4, scenario: 'down', atmosphere: 101325, sealed: true, heat: [{ x: 0.1, y: 0.07, radius: 0.012, power: 300 }] }
+		{ id: 'steam', seconds: 4, scenario: 'down', atmosphere: 101325, sealed: true, heat: [{ x: 0.1, y: 0.07, radius: 0.012, power: 300 }] },
+		// Record 67: three strands of seaweed on the floor, under the same shake as `shake`.
+		{ id: 'weed', seconds: 4, scenario: 'shake', weeds: [0.06, 0.1, 0.14].map((x) => ({ x, y: 0.004, length: 0.08 })) }
 	];
+	// Record 63: the largest bag in the liquid, under the same shake as `shake`. The page has it measured where such a
+	// bag is computed: on a thread of its own where there is one (`sunk: 'only'`), else after the others (`'with'`).
+	const BENCH_SUNK = [{ id: 'sunk', seconds: 3, scenario: 'shake', bag: { x: 0.1, y: 0.0456, radius: 0.045, tension: 10, stiffness: 40, friction: 0.5, immersed: true } }];
+	// (A thread of its own has not run a bag yet: it warms up with one.)
+	const BENCH_SUNK_WARM = { ...BENCH_SUNK[0], id: 'warm', seconds: 1 };
 	/** Seconds over which what passes a port is averaged before the page colours the port by it. */
 	const FLOW_SECONDS = 0.3;
 	// Helper threads (record 22): how many of those that have joined are put to work is tried out while
@@ -782,16 +894,17 @@ function engine(createSimulation, send) {
 	 * or choosing between the two as the engine does by itself. By the clock every scene runs the three
 	 * ways back to back, so they are compared in the same state of the device.
 	 */
-	function benchPlan(paced) {
-		if (!paced) return BENCH.map((part) => ({ ...part, wait: 'none' }));
-		const plan = [{ ...BENCH[0], wait: 'none' }];
-		for (const part of BENCH.slice(1)) plan.push({ ...part, wait: 'rest' }, { ...part, wait: 'poll' }, { ...part, wait: 'auto' });
+	function benchPlan(paced, sunk = 'none') {
+		const parts = sunk === 'only' ? [BENCH_SUNK_WARM, ...BENCH_SUNK] : sunk === 'with' ? [...BENCH, ...BENCH_SUNK] : BENCH;
+		if (!paced) return parts.map((part) => ({ ...part, wait: 'none' }));
+		const plan = [{ ...parts[0], wait: 'none' }];
+		for (const part of parts.slice(1)) plan.push({ ...part, wait: 'rest' }, { ...part, wait: 'poll' }, { ...part, wait: 'auto' });
 		return plan;
 	}
 
 	let simulation = null;
 	// (`atmosphere`, `sealed`, `walls`, `airBubble`: gas with a pressure and the box's own temperature, records 42 to 50. None of it unless the page asks.)
-	let tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: false, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64 };
+	let tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: false, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64, indicator: 'none', mouths: true, dark: false, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false };
 	/**
 	 * The helper threads at work. They follow the engine's own way of waiting: while it polls (the work
 	 * is heavy) they keep watch between jobs, each on a core of its own; while it sleeps between updates
@@ -818,6 +931,8 @@ function engine(createSimulation, send) {
 	const heatAt = (of, list, inLiquid) => list.map(({ x, y, radius, power, bag: inBag }) => (inBag && inLiquid ? { x, y, radius: Math.min(radius, TANK_RADIUS), power, bag: true } : { x, y, radius, power }));
 	/** The wheel the page has set (the solver's `wheel.set`), or null for none: every scene it starts gets it. */
 	let wheeling = null;
+	/** The strands of seaweed the page asks for (record 67): each a root (m) and a length. */
+	let weeding = [];
 	/**
 	 * Whether the scene that runs has a bag (the solver's `bag.set`). It then has no wheel, and in the air no pipes either: the solver
 	 * does not take them together. The bag lies in the air, alone in the box, or (`immersed`, record 33) in the scene's own liquid,
@@ -856,7 +971,8 @@ function engine(createSimulation, send) {
 	let shownExchanges = 0;
 	// How many liquids and gases the page has been told of: a gas joins them when it first appears.
 	let shownKinds = 0;
-	/** `tilt` is the lab's: the direction that is down, y pointing down the screen, at most 1 g long. */
+	/** `tilt` is the lab's: the direction that is down, y pointing down the screen. A finger gives at most 1 g; the
+	 *  phone's own sensor (record 63) what it feels, at most DEVICE_PULL of it. */
 	let motion = { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: false };
 	let running = true, speed = 1, failed = false;
 	// How the engine waits for the next update: `false` sleeps, `true` polls (a core kept busy), and
@@ -900,8 +1016,10 @@ function engine(createSimulation, send) {
 	}
 
 	/**
-	 * After an update, decides how the automatic way waits for the next. `bound` says the update took
-	 * as many steps as the automatic cap allows: the engine polls before it lets the cap thin the liquid out.
+	 * After an update, decides how the automatic way waits for the next. `bound` says the automatic cap cut
+	 * the update's last step short: the engine polls, where a step is cheaper and the cap lets more through,
+	 * before the cap thins the liquid out. (Until record 64 reaching the cap was enough, cut or not. A drop
+	 * that falls fast now and then, or a warm point, then kept the engine polling for nothing.)
 	 */
 	function judge(seen, ms, bound) {
 		seen.load = seen.load === null ? ms : seen.load + 0.1 * (ms - seen.load);
@@ -952,6 +1070,7 @@ function engine(createSimulation, send) {
 		options.driftSeconds = tuning.driftSeconds;
 		options.courant = tuning.courant;
 		options.releaseRounds = tuning.releaseRounds;
+		options.mouths = tuning.mouths ?? true;
 		options.stepsAtMost = tuning.capAutomatic ? automaticCap() : tuning.stepsAtMost;
 		options.viscosityScale = tuning.viscosityScale;
 		for (const { name } of of.kinds) of.setViscosity(name, name === 'water' ? tuning.waterViscosity : of.liquids[name].viscosity);
@@ -964,11 +1083,15 @@ function engine(createSimulation, send) {
 		simulation.options.air = tuning.air; simulation.options.expansion = tuning.expansion; simulation.options.boiling = tuning.boiling;
 		// (Record 51: the lid, the box's own temperature and the size of a bubble of blown air change while the box runs. The atmosphere is the scene's: the page starts the box over for it.)
 		simulation.options.sealed = tuning.sealed; simulation.options.walls = tuning.walls; simulation.options.airBubble = tuning.airBubble;
+		// (Record 66: the small things of the heat, all of which may change while the box runs. The room's temperature with a gas's pressure at work starts the box over, on the page.)
+		simulation.options.ambient = tuning.ambient; simulation.options.membraneHeat = tuning.membraneHeat; simulation.options.steamEscapes = tuning.steamEscapes; simulation.options.lowBoil = tuning.lowBoil; simulation.options.gasHeat = tuning.gasHeat;
 	}
 
-	function build(scene, pipesOf = [], wheelOf = null, bagOf = null, heatOf = []) {
-		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
+	function build(scene, pipesOf = [], wheelOf = null, bagOf = null, heatOf = [], weedsOf = []) {
+		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, ambient: scene.ambient ?? tuning.ambient, membraneHeat: scene.membraneHeat ?? tuning.membraneHeat, steamEscapes: scene.steamEscapes ?? tuning.steamEscapes, lowBoil: scene.lowBoil ?? tuning.lowBoil, gasHeat: scene.gasHeat ?? tuning.gasHeat, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
 		applyTuning(made);
+		// (Not with a bag: the solver rests them then.)
+		if (!bagOf && weedsOf.length > 0) made.weeds.set(weedsOf);
 		if (bagOf) {
 			made.bag.set(bagOf);
 			// The tank, if the bag has one: so many times the bag's own liquid, the liquids the bag holds in turn. (With
@@ -1014,6 +1137,8 @@ function engine(createSimulation, send) {
 		flowing.held = now.pipes.map((pipe) => pipe.held * of.box.spacing * of.box.spacing);
 		// (A port the bag has come to lie over has nothing to work on: record 34.)
 		flowing.resting = now.ports.map((port) => port.resting);
+		// (Record 63: a mouth that holds a bag, or pushes it off.)
+		flowing.holds = now.ports.map((port) => port.holds);
 	}
 
 	// The arrays below reach the page as copies. Handing a buffer over instead (a transfer) detaches it,
@@ -1032,6 +1157,155 @@ function engine(createSimulation, send) {
 		});
 	}
 
+	// What is dissolved, as colours (records 59 and 60). Dyes mix as paint does: each takes its share of the light.
+	// Acid and base show by an indicator's colours, when one is chosen; sugar pales the liquid a little.
+	const DYES = [[0, 0.68, 0.86], [0.9, 0.1, 0.55], [0.98, 0.84, 0.05]];
+	const PALE = [0.92, 0.94, 1];
+	const GLOW_TINTS = [[0.66, 0.96, 0.6], [0.6, 0.8, 1]];
+	/** An indicator's colour by base less acid, from -1 to 1. */
+	const INDICATORS = {
+		btb: [[-1, 0.96, 0.8, 0.08], [-0.1, 0.9, 0.78, 0.1], [0, 0.16, 0.66, 0.32], [0.1, 0.1, 0.4, 0.86], [1, 0.07, 0.18, 0.66]],
+		cabbage: [[-1, 0.86, 0.1, 0.22], [-0.2, 0.86, 0.26, 0.56], [0, 0.46, 0.24, 0.72], [0.2, 0.05, 0.62, 0.6], [1, 0.76, 0.8, 0.12]]
+	};
+	/** A box blur of radius two, across and then up, three times over: about a Gaussian 2.4 cells wide. */
+	function spread(values, across) {
+		let from = Float32Array.from(values), to = new Float32Array(values.length);
+		for (let pass = 0; pass < 6; pass += 1) {
+			const step = pass % 2 === 0 ? 1 : across, line = pass % 2 === 0 ? across : 1;
+			for (let l = 0; l < across; l += 1) {
+				for (let k = 0; k < across; k += 1) {
+					let total = 0;
+					for (let d = -2; d <= 2; d += 1) total += from[l * line + Math.min(across - 1, Math.max(0, k + d)) * step];
+					to[l * line + k * step] = total / 5;
+				}
+			}
+			[from, to] = [to, from];
+		}
+		return from;
+	}
+	/**
+	 * The light in the box (record 65), or null where nothing shines. For every cell of the solver's grid, row by row from
+	 * the floor, four bytes: how much two liquids that shine where they meet are together there, and how much a point that
+	 * warms stands there; then the same two spread around, for the light they throw on what is near.
+	 */
+	function lightOf(of) {
+		// (A warm point shows its glow in a darkened box only.)
+		const warming = tuning.dark ? heating.filter((point) => point.power > 0) : [], meeting = of.solutes.on;
+		if (!meeting && warming.length === 0) return null;
+		const size = of.box.cell, across = Math.round(of.box.size / size), cool = new Float32Array(across * across), warm = new Float32Array(across * across);
+		let shines = false, hot = false;
+		if (meeting) {
+			const { n, x, y } = of.state, a = of.solutes.values('glowA'), b = of.solutes.values('glowB');
+			for (let p = 0; p < n; p += 1) {
+				const much = a[p] * b[p];
+				if (!(much > 0.004)) continue;
+				const i = Math.min(across - 1, Math.max(0, Math.floor(x[p] / size))), j = Math.min(across - 1, Math.max(0, Math.floor(y[p] / size)));
+				cool[j * across + i] += much;
+				shines = true;
+			}
+			// (The square root: where the two have only just met it can be seen, and a cell full of both does not glare.)
+			for (let c = 0; c < cool.length; c += 1) cool[c] = Math.sqrt(Math.min(1, 0.5 * cool[c]));
+		}
+		for (const point of warming) {
+			// (A point that is tied to the bag warms at its middle, wherever it was put.)
+			const held = point.bag ? of.bag.read() : null, at = held?.middle ?? point, reach = 1.5 * point.radius, much = Math.min(1, 0.4 + point.power / 400);
+			for (let j = Math.max(0, Math.floor((at.y - reach) / size)); j < across && (j + 0.5) * size < at.y + reach; j += 1) {
+				for (let i = Math.max(0, Math.floor((at.x - reach) / size)); i < across && (i + 0.5) * size < at.x + reach; i += 1) {
+					const far = Math.hypot((i + 0.5) * size - at.x, (j + 0.5) * size - at.y) / reach, c = j * across + i;
+					if (far < 1) { warm[c] = Math.max(warm[c], much * (1 - far * far)); hot = true; }
+				}
+			}
+		}
+		if (!shines && !hot) return null;
+		// (A map with nothing in it is not spread: it stays as it is.)
+		const out = new Uint8Array(4 * across * across), coolAround = shines ? spread(cool, across) : cool, warmAround = hot ? spread(warm, across) : warm;
+		for (let c = 0; c < cool.length; c += 1) {
+			out[4 * c] = Math.round(255 * Math.min(1, cool[c]));
+			out[4 * c + 1] = Math.round(255 * Math.min(1, warm[c]));
+			out[4 * c + 2] = Math.round(255 * Math.min(1, coolAround[c]));
+			out[4 * c + 3] = Math.round(255 * Math.min(1, 1.6 * warmAround[c]));
+		}
+		return out;
+	}
+	/** A colour and its strength by particle, four bytes each, or null where nothing shows. Gases and oil have none. */
+	function dyesOf(of) {
+		const stops = INDICATORS[tuning.indicator] ?? null;
+		if (!stops && !of.solutes.on) return null;
+		const { n, kind } = of.state;
+		const [cyan, magenta, yellow, acid, base, sugar, glowA, glowB] = ['cyan', 'magenta', 'yellow', 'acid', 'base', 'sugar', 'glowA', 'glowB'].map((name) => of.solutes.values(name));
+		// (How much of the colour a liquid takes: syrup keeps some of its own, so that it can still be told from water.)
+		const wet = of.kinds.map(({ name }) => (of.liquids[name].dissolves ? (name === 'syrup' ? 0.78 : 1) : 0));
+		const out = new Uint8Array(4 * n), colour = [0, 0, 0];
+		for (let p = 0; p < n; p += 1) {
+			if (!wet[kind[p]]) continue;
+			let strength = 0;
+			if (stops) {
+				const at = Math.max(-1, Math.min(1, base[p] - acid[p]));
+				let i = 1;
+				while (i < stops.length - 1 && at > stops[i][0]) i += 1;
+				const low = stops[i - 1], high = stops[i], share = (at - low[0]) / (high[0] - low[0]);
+				for (let a = 0; a < 3; a += 1) colour[a] = low[a + 1] + share * (high[a + 1] - low[a + 1]);
+				strength = 0.88;
+			}
+			const c = Math.max(0, cyan[p]), m = Math.max(0, magenta[p]), w = Math.max(0, yellow[p]), top = Math.max(c, m, w);
+			if (top > 0.002) {
+				const much = 0.92 * Math.min(1, c + m + w), share = strength > 0 ? much : 1;
+				for (let a = 0; a < 3; a += 1) {
+					const paint = (1 - (c / top) * (1 - DYES[0][a])) * (1 - (m / top) * (1 - DYES[1][a])) * (1 - (w / top) * (1 - DYES[2][a]));
+					colour[a] = share === 1 ? paint : colour[a] + share * (paint - colour[a]);
+				}
+				strength = Math.max(strength, much);
+			}
+			const sweet = Math.min(1, sugar[p]);
+			if (sweet > 0.002) {
+				if (strength > 0) for (let a = 0; a < 3; a += 1) colour[a] += 0.15 * sweet * (PALE[a] - colour[a]);
+				else { for (let a = 0; a < 3; a += 1) colour[a] = PALE[a]; strength = 0.3 * sweet; }
+			}
+			// (The two that shine on meeting are all but clear: a faint tint tells where each is. Record 65.)
+			const lit = Math.min(1, glowA[p] + glowB[p]);
+			if (lit > 0.002 && strength < 0.25 * lit) {
+				const share = glowA[p] / (glowA[p] + glowB[p]);
+				for (let a = 0; a < 3; a += 1) colour[a] = share * GLOW_TINTS[0][a] + (1 - share) * GLOW_TINTS[1][a];
+				strength = 0.25 * lit;
+			}
+			if (strength > 0) {
+				for (let a = 0; a < 3; a += 1) out[4 * p + a] = Math.round(255 * colour[a]);
+				out[4 * p + 3] = Math.round(255 * strength * wet[kind[p]]);
+			}
+		}
+		return out;
+	}
+	/** Puts something into the liquids, or takes it out: a drop at a place, one of the page's ready-made ways, or everything. */
+	function pour({ name, at, preset, clear }) {
+		const { solutes } = simulation;
+		if (clear) { solutes.clear(); return; }
+		if (preset) {
+			solutes.clear();
+			if (preset === 'halves') { solutes.set('yellow', 1, { x1: 0.1 }); solutes.set('cyan', 1, { x0: 0.1 }); }
+			else if (preset === 'acidbase') { solutes.set('acid', 1, { x1: 0.1 }); solutes.set('base', 1, { x0: 0.1 }); }
+			else if (preset === 'glow') { solutes.set('glowA', 1, { x1: 0.1 }); solutes.set('glowB', 1, { x0: 0.1 }); }
+			else if (preset === 'sugar') {
+				// The upper half, by count, of the water (of the syrup, where there is none): sugared, and dyed so that it can be
+				// watched going down through the rest. (On syrup it would hardly move: as heavy, and both are thick.)
+				const { n, y, kind } = simulation.state, heights = [];
+				const into = simulation.kinds.some(({ name }) => name === 'water') ? 'water' : 'syrup';
+				for (let p = 0; p < n; p += 1) if (simulation.kinds[kind[p]].name === into) heights.push(y[p]);
+				heights.sort((a, b) => a - b);
+				const where = { y0: heights[heights.length >> 1] ?? 0.1, kinds: [into] };
+				solutes.set('sugar', 1, where);
+				solutes.set('magenta', 1, where);
+			}
+			return;
+		}
+		// ('none': what is there goes, at that place.)
+		if (name === 'none') for (const held of Object.keys(solutes.read())) solutes.set(held, 0, at);
+		else solutes.set(name, 1, at);
+	}
+
+	/** The mist as it was last told, and of which box (record 61). */
+	let lingering = null;
+	const MIST_SECONDS = 0.7;
+
 	function frame(of = simulation) {
 		const { n, x, y } = of.state;
 		const positions = new Float32Array(2 * n);
@@ -1046,6 +1320,7 @@ function engine(createSimulation, send) {
 			const tops = of.kinds.map(({ name }) => { const liquid = of.liquids[name]; return liquid.gas ? (liquid.liquid ? of.liquids[liquid.liquid].boil + lift : Infinity) : liquid.vapour && of.options.boiling ? liquid.boil + lift : Infinity; });
 			for (let p = 0; p < n; p += 1) { const celsius = ambient + warmth[p], top = tops[kind[p]], half = Math.round(2 * (celsius < top ? celsius : top)); warm[p] = half < 0 ? 0 : half > 255 ? 255 : half; }
 			message.warmth = warm;
+			message.room = ambient;
 		}
 		// A gas has joined the box's liquids (air a pump has drawn, steam off boiling water): the page needs the names anew, with the particles' kinds.
 		if (of.kinds.length !== shownKinds) {
@@ -1057,13 +1332,23 @@ function engine(createSimulation, send) {
 		if (of.state.exchanges !== shownExchanges) { shownExchanges = of.state.exchanges; message.kind = Uint8Array.from(of.state.kind); }
 		if (flowing && flowing.of === of) {
 			// (`pumpAt`: the place of the page's own pipe and of its first port among them. A tank's come first.)
-			message.flow = { rates: flowing.rates, asked: flowing.asked, held: flowing.held, resting: flowing.resting, pumpAt: of === simulation && tanked ? 1 : 0, content: flowing.held.map((_, pipe) => of.pipes.content(pipe, 16)) };
+			message.flow = { rates: flowing.rates, asked: flowing.asked, held: flowing.held, resting: flowing.resting, holds: flowing.holds, pumpAt: of === simulation && tanked ? 1 : 0, content: flowing.held.map((_, pipe) => of.pipes.content(pipe, 16)) };
 		}
+		// What is dissolved, as colours. (The measurement's scenes go without: their frames are as they were.)
+		const dye = bench ? null : dyesOf(of);
+		if (dye) message.dye = dye;
+		const light = bench ? null : lightOf(of);
+		if (light) message.light = light;
 		// The wheel as it stands and turns, for the page to draw it by.
 		const turning = of.wheel.read();
 		if (turning) message.wheel = turning;
 		// The bag's membrane as it lies (its nodes in order), with its pull and the pressure inside, for the page to draw it by.
 		const held = of.bag.read();
+		// The strands of seaweed (record 67): their nodes, for the page to draw them by. (A bag rests them.)
+		if (!held) {
+			const strands = of.weeds.read();
+			if (strands.length > 0) message.weeds = strands.map(({ x, y }) => ({ x: Float32Array.from(x), y: Float32Array.from(y) }));
+		}
 		if (held) {
 			message.bag = { x: Float32Array.from(held.x), y: Float32Array.from(held.y), tension: held.tension.mean, pressure: held.pressure ? [held.pressure.least, held.pressure.mean, held.pressure.most] : null, area: held.area, liquid: held.liquid, onWall: held.held };
 			// How many particles the bag holds; and with liquid around it, how many those are and the pressure within less the pressure without.
@@ -1076,7 +1361,21 @@ function engine(createSimulation, send) {
 			if (of === simulation && tanked) message.bag.tank = { x: held.middle.x, y: held.middle.y, up: Math.min(held.up, Math.max(0, (TANK_PUSH - held.laplace) / (0.25 * TANK_PUSH))), full: held.up, spare: held.spare ?? 1, down: held.down, push: TANK_PUSH, way: tanking.way, flow: tanking.flow };
 		}
 		// Gas with a pressure (record 51): how much of the gas in each cell of the solver's grid is vapour, for the mist the page draws. (Only while there is some.)
-		if (of.options.atmosphere > 0 && !held) { const across = Math.round(of.box.size / of.box.cell), mist = new Uint8Array(across * across); if (of.bodies.mist(mist)) message.mist = mist; }
+		// (Record 61: what has just turned back into liquid stays on the picture for a while, fading: a vapour lasts 0.2 s, and the eye needs longer.)
+		if (of.options.atmosphere > 0 && !held) {
+			const across = Math.round(of.box.size / of.box.cell), mist = new Uint8Array(across * across);
+			const some = of.bodies.mist(mist);
+			if (lingering?.of !== of) lingering = some ? { of, time: of.time, cells: Float32Array.from(mist) } : null;
+			else {
+				const keep = Math.exp(-Math.max(0, of.time - lingering.time) / MIST_SECONDS), { cells } = lingering;
+				lingering.time = of.time;
+				let most = 0;
+				for (let c = 0; c < cells.length; c += 1) { cells[c] = Math.max(mist[c], cells[c] * keep); mist[c] = cells[c]; if (cells[c] > most) most = cells[c]; }
+				// (Under half a percent of vapour there is nothing left to see.)
+				if (most < 1.5) lingering = null;
+			}
+			if (some || lingering) message.mist = mist;
+		} else lingering = null;
 		send(message);
 	}
 
@@ -1086,7 +1385,7 @@ function engine(createSimulation, send) {
 		const bagOf = scene.bag ?? null;
 		if (bagOf?.way) tanking = { way: bagOf.way, flow: bagOf.flow > 0 ? bagOf.flow : tanking.flow };
 		try {
-			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf ? 'box' : scene.shape ?? 'box' }, pipesNow(Boolean(bagOf?.immersed)), wheeling, bagOf, heating);
+			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf ? 'box' : scene.shape ?? 'box' }, pipesNow(Boolean(bagOf?.immersed)), wheeling, bagOf, heating, weeding);
 		} catch (error) {
 			// What the solver refuses is reported, not thrown: the page tells it and waits for another scene.
 			simulation = null; bagged = false; tanked = false; immersedBag = false; failed = true;
@@ -1145,7 +1444,7 @@ function engine(createSimulation, send) {
 		if (tuning.capAutomatic) of.options.stepsAtMost = automaticCap();
 		standBy(of);
 		const shared = of.spent.transfer + of.spent.advect;
-		const before = performance.now();
+		const before = performance.now(), clipped = of.stats.clipped;
 		let steps;
 		try { steps = of.update(pullAt); } catch (error) {
 			failed = true;
@@ -1159,7 +1458,7 @@ function engine(createSimulation, send) {
 		stepCount[kind] += 1;
 		stepMs[kind] = stepMs[kind] === null ? ms / steps : stepMs[kind] + Math.max(0.05, 1 / stepCount[kind]) * (ms / steps - stepMs[kind]);
 		// (A simulation with a bag takes the steps it needs: the solver sets no cap on them, so none binds it. Record 29.)
-		return { ms, steps, bound: tuning.capAutomatic && !holdsBag() && of.options.stepsAtMost > 0 && steps >= of.options.stepsAtMost };
+		return { ms, steps, bound: tuning.capAutomatic && !holdsBag() && of.stats.clipped > clipped };
 	}
 
 	function benchNext() {
@@ -1171,7 +1470,7 @@ function engine(createSimulation, send) {
 			return;
 		}
 		const part = bench.plan[bench.index];
-		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true, atmosphere: part.atmosphere ?? 0, sealed: part.sealed ?? false, walls: 0, airBubble: 64 }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? []);
+		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag && !part.bag.immersed ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true, atmosphere: part.atmosphere ?? 0, sealed: part.sealed ?? false, walls: 0, airBubble: 64, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? [], part.weeds ?? []);
 		bench.simulation = of;
 		bench.pullAt = part.shakeG
 			? (time) => { pull[0] = part.shakeG * G * Math.sin(2 * Math.PI * part.shakeHz * time); pull[1] = -G; return pull; }
@@ -1377,7 +1676,12 @@ function engine(createSimulation, send) {
 	setTimeout(tick, 1);
 
 	return (message) => {
-		if (message.type === 'tune') { tuning = { ...tuning, ...message.values }; applyTuning(); applyClimate(); }
+		if (message.type === 'tune') {
+			const { indicator, dark } = tuning;
+			tuning = { ...tuning, ...message.values }; applyTuning(); applyClimate();
+			// (The indicator only changes the colours, a dark box only the light: show them at once.)
+			if ((tuning.indicator !== indicator || tuning.dark !== dark) && simulation && !bench && !failed) frame();
+		}
 		else if (message.type === 'motion') motion = message.motion;
 		else if (message.type === 'pace') {
 			const way = message.awake === 'auto' ? 'auto' : Boolean(message.awake);
@@ -1386,6 +1690,13 @@ function engine(createSimulation, send) {
 			last = performance.now(); owed = 0; mark = null;
 		}
 		else if (message.type === 'kick') kickPending = true;
+		else if (message.type === 'solute') {
+			if (simulation && !bench && !failed) {
+				try { pour(message); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// Shown at once, also while the simulation is paused.
+				frame();
+			}
+		}
 		else if (message.type === 'pipes') {
 			piping = message.pipes;
 			// (Beside a bag in the scene's liquid the pipes work, after the tank's: record 34. With a bag in the air they wait.)
@@ -1419,12 +1730,20 @@ function engine(createSimulation, send) {
 				frame();
 			}
 		}
+		else if (message.type === 'weeds') {
+			weeding = message.weeds ?? [];
+			if (simulation && !bench && !failed && !bagged) {
+				try { simulation.weeds.set(weeding); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// Shown at once, also while the simulation is paused.
+				frame();
+			}
+		}
 		else if (message.type === 'scene') { bench = null; start(message); }
 		else if (message.type === 'bench' && !bench) {
 			// The solver keeps one box, so the measurement takes the scene's over: the page starts a scene again when it ends.
 			simulation = null;
 			failed = false;
-			bench = { paced: Boolean(message.paced), plan: benchPlan(Boolean(message.paced)), index: -1, results: [] };
+			bench = { paced: Boolean(message.paced), plan: benchPlan(Boolean(message.paced), message.sunk), index: -1, results: [] };
 			benchNext();
 		}
 	};
@@ -1440,6 +1759,8 @@ precision highp float;
 layout(location = 0) in vec2 a_corner;
 layout(location = 1) in vec2 a_position;
 layout(location = 2) in float a_channel;
+layout(location = 4) in vec4 a_dye;
+flat out vec4 v_dye;
 uniform float u_size;
 uniform float u_kernel;
 uniform float u_area;
@@ -1450,6 +1771,7 @@ out vec2 v_offset;
 flat out vec4 v_weights;
 const float PI = 3.14159265358979;
 void main() {
+	v_dye = a_dye;
 	int mirror = gl_InstanceID & 3;
 	bool mirrorX = mirror == 1 || mirror == 3;
 	bool mirrorY = mirror == 2 || mirror == 3;
@@ -1492,7 +1814,10 @@ const SPLAT_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_offset;
 flat in vec4 v_weights;
-out vec4 o_density;
+flat in vec4 v_dye;
+layout(location = 0) out vec4 o_density;
+// (Records 59 and 60: the colour of what is dissolved, by the same weights. Kept only while something is.)
+layout(location = 1) out vec4 o_dye;
 void main() {
 	float span = length(v_offset);
 	float q = min(span / v_weights.w, 1.0);
@@ -1504,7 +1829,8 @@ void main() {
 	float density = v_weights.x * kernel;
 	int channel = int(v_weights.y + 0.5);
 	// (Channel 3 is a gas: neither liquid nor droplet. It is drawn as a bubble afterwards.)
-	if (channel > 2) { o_density = vec4(0.0); return; }
+	if (channel > 2) { o_density = vec4(0.0); o_dye = vec4(0.0); return; }
+	o_dye = vec4(v_dye.rgb, 1.0) * (v_dye.a * density);
 	o_density = vec4(channel == 0 ? density : 0.0, channel == 1 ? density : 0.0, disc, channel == 2 ? density : 0.0);
 }`;
 const SCREEN_VERTEX = `#version 300 es
@@ -1519,7 +1845,27 @@ uniform vec3 u_colors[3];
 // (Record 51.) The vapour in the gas, a value per cell of the solver's grid: where there is no liquid, it shows as mist.
 uniform sampler2D u_mist;
 uniform float u_misty;
+uniform highp sampler2D u_dye;
+uniform float u_dyed;
+// (Record 61.) The thin walls in the liquid: red near a paddle or a membrane, green inside a bag; and a dim tone of what the bag holds.
+uniform sampler2D u_walls;
+uniform float u_walled;
+uniform vec3 u_inside;
+// (Record 65.) The box's light by cell of the solver's grid: what shines there (two liquids that meet; a point that warms),
+// then the same spread around. In a darkened box (u_dark) the rest is hardly seen, and the warm points glow as well.
+uniform sampler2D u_light;
+uniform float u_lit;
+uniform float u_dark;
 out vec4 o_color;
+/** What is shown there, under the box's light: the light from around lifts it, most along the surface (edge), and what shines adds its own. */
+vec3 lighted(vec3 shown, float edge) {
+	vec4 light = u_lit > 0.5 ? texture(u_light, gl_FragCoord.xy / vec2(textureSize(u_density, 0))) : vec4(0.0);
+	vec3 cool = vec3(0.28, 0.86, 1.0), warm = vec3(1.0, 0.55, 0.16) * u_dark;
+	vec3 around = cool * light.b + warm * light.a, source = cool * light.r + warm * light.g;
+	// (In a bright box there is little room above the liquid's own colour: the light adds less there.)
+	bool dim = u_dark > 0.5;
+	return shown * ((dim ? 0.2 : 1.0) + (dim ? 1.0 : 0.15) * around) + (dim ? 0.65 : 0.3) * source + (0.12 + 0.6 * edge) * around;
+}
 float totalAt(ivec2 coordinate) {
 	ivec2 size = textureSize(u_density, 0);
 	vec4 texel = texelFetch(u_density, clamp(coordinate, ivec2(0), size - ivec2(1)), 0);
@@ -1531,8 +1877,10 @@ void main() {
 	if (u_misty > 0.5) {
 		// (The square root: a tenth of vapour in the air over the liquid shows, and a bubble of nothing but vapour does not glare.)
 		float mist = sqrt(texture(u_mist, gl_FragCoord.xy / vec2(textureSize(u_density, 0))).r);
-		background = mix(background, vec3(0.74, 0.80, 0.86), 0.5 * mist);
+		background = mix(background, vec3(0.74, 0.80, 0.86), 0.7 * mist);
 	}
+	vec2 wall = u_walled > 0.5 ? texture(u_walls, gl_FragCoord.xy / vec2(textureSize(u_density, 0))).rg : vec2(0.0);
+	background = mix(background, u_inside, wall.g);
 	vec4 texel = texelFetch(u_density, coordinate, 0);
 	float total = texel.x + texel.y + texel.w;
 	vec2 gradient = 0.5 * vec2(
@@ -1540,13 +1888,14 @@ void main() {
 		totalAt(coordinate + ivec2(0, 1)) - totalAt(coordinate - ivec2(0, 1))
 	);
 	float gradientPerPixel = max(length(gradient), 1.0e-5);
-	// Signed distance to the 0.5 density level in pixels, positive inside the liquid.
-	float insidePixels = (total - 0.5) / gradientPerPixel;
+	// Signed distance to the 0.5 density level in pixels, positive inside the liquid. Close to a thin wall the level is
+	// lower: the liquid reaches the wall, but no particle's weight comes from behind it.
+	float insidePixels = (total - mix(0.5, 0.2, wall.r)) / gradientPerPixel;
 	float surfaceCoverage = clamp(insidePixels + 0.5, 0.0, 1.0);
 	float dropletCoverage = clamp(texel.z, 0.0, 1.0);
 	float coverage = max(surfaceCoverage, dropletCoverage);
 	if (coverage <= 1.0e-4) {
-		o_color = vec4(background, 1.0);
+		o_color = vec4(lighted(background, 0.0), 1.0);
 		return;
 	}
 	// Each liquid keeps its colour where it dominates; shares near a half blend, which reads
@@ -1556,6 +1905,11 @@ void main() {
 	float sharpenedSum = sharpened.x + sharpened.y + sharpened.z;
 	vec3 blend = sharpenedSum > 1.0e-4 ? sharpened / sharpenedSum : shares;
 	vec3 color = blend.x * u_colors[0] + blend.y * u_colors[1] + blend.z * u_colors[2];
+	// Over the liquid's own colour, the colour of what is dissolved, as much of it as there is.
+	if (u_dyed > 0.5) {
+		vec4 dye = texelFetch(u_dye, coordinate, 0);
+		if (dye.a > 1.0e-6) color = mix(color, dye.rgb / dye.a, clamp(dye.a / max(total, 1.0e-6), 0.0, 1.0));
+	}
 	float dominantShare = max(shares.x, max(shares.y, shares.z));
 	float interfaceHighlight = (1.0 - smoothstep(0.06, 0.24, dominantShare - 0.5)) * 0.18;
 	color = mix(color, vec3(0.96, 0.89, 0.68), interfaceHighlight);
@@ -1563,7 +1917,7 @@ void main() {
 	float rim = (1.0 - smoothstep(0.0, 2.5, insidePixels)) * surfaceCoverage;
 	float spray = max(dropletCoverage - surfaceCoverage, 0.0);
 	color = mix(color, vec3(0.72, 0.88, 1.0), clamp(0.45 * rim + 0.35 * spray, 0.0, 1.0));
-	o_color = vec4(mix(background, color, coverage), 1.0);
+	o_color = vec4(lighted(mix(background, color, coverage), rim * coverage), 1.0);
 }`;
 // The particle view: every particle as a dot in its liquid's colour.
 const DOT_VERTEX = `#version 300 es
@@ -1571,8 +1925,10 @@ precision highp float;
 layout(location = 0) in vec2 a_corner;
 layout(location = 1) in vec2 a_position;
 layout(location = 2) in float a_channel;
+layout(location = 4) in vec4 a_dye;
 uniform float u_size;
 uniform float u_radius;
+uniform float u_dyed;
 uniform vec3 u_colors[4];
 out vec2 v_local;
 out vec3 v_color;
@@ -1580,7 +1936,7 @@ void main() {
 	// (A vapour, channel 4, takes four particles' room: twice as wide. Record 40.)
 	gl_Position = vec4(2.0 * (a_position + a_corner * u_radius * (a_channel > 3.5 ? 2.0 : 1.0)) / u_size - 1.0, 0.0, 1.0);
 	v_local = a_corner;
-	v_color = u_colors[int(min(a_channel, 3.0) + 0.5)];
+	v_color = mix(u_colors[int(min(a_channel, 3.0) + 0.5)], a_dye.rgb, u_dyed * a_dye.a);
 }`;
 const DOT_FRAGMENT = `#version 300 es
 precision highp float;
@@ -1678,7 +2034,7 @@ function createRenderer(canvas) {
 	const splat = link(SPLAT_VERTEX, SPLAT_FRAGMENT);
 	const composite = link(SCREEN_VERTEX, COMPOSITE_FRAGMENT);
 	const dots = link(DOT_VERTEX, DOT_FRAGMENT), bubbles = link(BUBBLE_VERTEX, BUBBLE_FRAGMENT), warm = link(HEAT_VERTEX, HEAT_FRAGMENT);
-	const corners = gl.createBuffer(), positions = gl.createBuffer(), channels = gl.createBuffer(), warmths = gl.createBuffer();
+	const corners = gl.createBuffer(), positions = gl.createBuffer(), channels = gl.createBuffer(), warmths = gl.createBuffer(), dyes = gl.createBuffer();
 	gl.bindBuffer(gl.ARRAY_BUFFER, corners);
 	gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 	/** A square per instance; the particle data moves on once per `every` instances. */
@@ -1696,6 +2052,10 @@ function createRenderer(canvas) {
 		gl.enableVertexAttribArray(2);
 		gl.vertexAttribPointer(2, 1, gl.UNSIGNED_BYTE, false, 0, 0);
 		gl.vertexAttribDivisor(2, every);
+		gl.bindBuffer(gl.ARRAY_BUFFER, dyes);
+		gl.enableVertexAttribArray(4);
+		gl.vertexAttribPointer(4, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+		gl.vertexAttribDivisor(4, every);
 		// (The temperature goes with the single squares only: the liquid's own picture does not use it.)
 		if (every === 1) {
 			gl.bindBuffer(gl.ARRAY_BUFFER, warmths);
@@ -1709,7 +2069,7 @@ function createRenderer(canvas) {
 	// Four instances per particle in the liquid view: itself and its mirror images.
 	const splatSquares = squares(4), dotSquares = squares(1), noInput = gl.createVertexArray();
 	const colors = new Float32Array(LIQUIDS.flatMap(({ color }) => color)), dotColors = new Float32Array([...LIQUIDS.flatMap(({ color }) => color), ...GASES[0].color]);
-	let count = 0, box = { size: 0.2, spacing: 0.0025, shape: 'box' }, target = null, warmed = false;
+	let count = 0, box = { size: 0.2, spacing: 0.0025, shape: 'box' }, target = null, warmed = false, dyed = false, room = 20;
 	// The mist (record 51): a byte per cell of the solver's grid, smoothed between cells by the texture's filter.
 	const mist = gl.createTexture();
 	let misty = false;
@@ -1717,6 +2077,30 @@ function createRenderer(canvas) {
 	for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
 	gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 	gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1));
+	// The light (record 65): four bytes a cell of the solver's grid, smoothed between cells like the mist.
+	const light = gl.createTexture();
+	let lit = false, dark = false;
+	gl.bindTexture(gl.TEXTURE_2D, light);
+	for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
+	gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+	// The thin walls (record 61): drawn on a small picture of the box, its first row the floor.
+	const WALLS_ACROSS = 128, wallsSheet = Object.assign(document.createElement('canvas'), { width: WALLS_ACROSS, height: WALLS_ACROSS });
+	const pen = wallsSheet.getContext('2d'), walls = gl.createTexture();
+	let walled = false, inside = [0, 0, 0];
+	gl.bindTexture(gl.TEXTURE_2D, walls);
+	for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
+	gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+
+	/** A half-float picture the size of the canvas, read back texel for texel. */
+	const picture = () => {
+		const texture = gl.createTexture();
+		gl.bindTexture(gl.TEXTURE_2D, texture);
+		gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, canvas.width, canvas.height);
+		for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
+			gl.texParameteri(gl.TEXTURE_2D, name, value);
+		}
+		return texture;
+	};
 
 	return {
 		canAdd,
@@ -1725,14 +2109,9 @@ function createRenderer(canvas) {
 		get pixels() { return canvas.width; },
 		resize(pixels) {
 			canvas.width = canvas.height = Math.min(pixels, gl.getParameter(gl.MAX_TEXTURE_SIZE));
-			if (target) { gl.deleteFramebuffer(target.framebuffer); gl.deleteTexture(target.texture); target = null; }
+			if (target) { gl.deleteFramebuffer(target.framebuffer); gl.deleteTexture(target.texture); if (target.dye) gl.deleteTexture(target.dye); target = null; }
 			if (!canAdd) return;
-			const texture = gl.createTexture();
-			gl.bindTexture(gl.TEXTURE_2D, texture);
-			gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, canvas.width, canvas.height);
-			for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
-				gl.texParameteri(gl.TEXTURE_2D, name, value);
-			}
+			const texture = picture();
 			const framebuffer = gl.createFramebuffer();
 			gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
 			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
@@ -1749,14 +2128,67 @@ function createRenderer(canvas) {
 			gl.bufferData(gl.ARRAY_BUFFER, 8 * count, gl.DYNAMIC_DRAW);
 			gl.bindBuffer(gl.ARRAY_BUFFER, warmths);
 			gl.bufferData(gl.ARRAY_BUFFER, count, gl.DYNAMIC_DRAW);
+			gl.bindBuffer(gl.ARRAY_BUFFER, dyes);
+			gl.bufferData(gl.ARRAY_BUFFER, 4 * count, gl.DYNAMIC_DRAW);
 			warmed = false;
+			dyed = false;
+		},
+		/** The colour of what is dissolved and its strength, four bytes a particle, or null where nothing shows. */
+		setDyes(values) {
+			dyed = Boolean(values) && values.length === 4 * count;
+			if (!dyed) return;
+			gl.bindBuffer(gl.ARRAY_BUFFER, dyes);
+			gl.bufferSubData(gl.ARRAY_BUFFER, 0, values);
 		},
 		/** The particles' temperatures in half degrees Celsius (a byte each), or null where the box has no heat. */
-		setWarmth(values) {
+		setWarmth(values, at = 20) {
+			room = at;
 			warmed = Boolean(values) && values.length === count;
 			if (!warmed) return;
 			gl.bindBuffer(gl.ARRAY_BUFFER, warmths);
 			gl.bufferSubData(gl.ARRAY_BUFFER, 0, values);
+		},
+		/**
+		 * The thin walls in the liquid, in metres, or null where there is none: a wheel as the engine tells it, the nodes of a
+		 * bag's membrane in their order (`bag.x`, `bag.y`), and the tone to show inside the membrane.
+		 */
+		setWalls(shape) {
+			walled = Boolean(shape) && pen !== null;
+			if (!walled) return;
+			const scale = WALLS_ACROSS / box.size, { wheel, bag } = shape;
+			pen.globalCompositeOperation = 'source-over';
+			pen.fillStyle = '#000';
+			pen.fillRect(0, 0, WALLS_ACROSS, WALLS_ACROSS);
+			pen.globalCompositeOperation = 'lighter';
+			pen.lineCap = pen.lineJoin = 'round';
+			pen.strokeStyle = '#f00';
+			if (bag) {
+				pen.beginPath();
+				for (let k = 0; k < bag.x.length; k += 1) pen[k === 0 ? 'moveTo' : 'lineTo'](bag.x[k] * scale, bag.y[k] * scale);
+				pen.closePath();
+				pen.fillStyle = '#0f0';
+				pen.fill();
+				pen.lineWidth = 0.006 * scale;
+				pen.stroke();
+				inside = shape.inside;
+			}
+			if (wheel) {
+				const turned = Math.atan2(wheel.sin, wheel.cos);
+				pen.lineWidth = (wheel.thickness + 0.006) * scale;
+				pen.beginPath();
+				for (let k = 0; k < wheel.paddles; k += 1) {
+					const angle = turned + (2 * Math.PI * k) / wheel.paddles;
+					pen.moveTo((wheel.x + wheel.hub * Math.cos(angle)) * scale, (wheel.y + wheel.hub * Math.sin(angle)) * scale);
+					pen.lineTo((wheel.x + wheel.radius * Math.cos(angle)) * scale, (wheel.y + wheel.radius * Math.sin(angle)) * scale);
+				}
+				pen.stroke();
+				pen.beginPath();
+				pen.arc(wheel.x * scale, wheel.y * scale, (wheel.hub + 0.003) * scale, 0, 2 * Math.PI);
+				pen.fillStyle = '#f00';
+				pen.fill();
+			}
+			gl.bindTexture(gl.TEXTURE_2D, walls);
+			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, wallsSheet);
 		},
 		/** The vapour in the gas, a byte per cell of the solver's grid, row by row from the floor; or null where there is none to show. */
 		setMist(values) {
@@ -1767,6 +2199,16 @@ function createRenderer(canvas) {
 			gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 			gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, across, across, 0, gl.RED, gl.UNSIGNED_BYTE, values);
 		},
+		/** The box's light, four bytes a cell of the solver's grid, row by row from the floor; or null where nothing shines. */
+		setLight(values) {
+			lit = Boolean(values);
+			if (!lit) return;
+			const across = Math.round(Math.sqrt(values.length / 4));
+			gl.bindTexture(gl.TEXTURE_2D, light);
+			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, across, across, 0, gl.RGBA, gl.UNSIGNED_BYTE, values);
+		},
+		/** Whether the box is darkened, so that what shines is seen. */
+		setDark(value) { dark = value; },
 		setPositions(values) {
 			if (values.length !== 2 * count) return;
 			gl.bindBuffer(gl.ARRAY_BUFFER, positions);
@@ -1778,6 +2220,12 @@ function createRenderer(canvas) {
 			gl.viewport(0, 0, canvas.width, canvas.height);
 			if (mode === 'liquid' && target) {
 				gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+				// (A second picture for the colour of what is dissolved: made when first needed, written only while something shows.)
+				if (dyed && !target.dye) {
+					target.dye = picture();
+					gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, target.dye, 0);
+				}
+				gl.drawBuffers(dyed ? [gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1] : [gl.COLOR_ATTACHMENT0]);
 				gl.clearColor(0, 0, 0, 0);
 				gl.clear(gl.COLOR_BUFFER_BIT);
 				gl.enable(gl.BLEND);
@@ -1802,6 +2250,20 @@ function createRenderer(canvas) {
 				gl.bindTexture(gl.TEXTURE_2D, mist);
 				gl.uniform1i(gl.getUniformLocation(composite, 'u_mist'), 1);
 				gl.uniform1f(gl.getUniformLocation(composite, 'u_misty'), misty ? 1 : 0);
+				gl.activeTexture(gl.TEXTURE2);
+				gl.bindTexture(gl.TEXTURE_2D, dyed ? target.dye : mist);
+				gl.uniform1i(gl.getUniformLocation(composite, 'u_dye'), 2);
+				gl.uniform1f(gl.getUniformLocation(composite, 'u_dyed'), dyed ? 1 : 0);
+				gl.activeTexture(gl.TEXTURE3);
+				gl.bindTexture(gl.TEXTURE_2D, walls);
+				gl.uniform1i(gl.getUniformLocation(composite, 'u_walls'), 3);
+				gl.uniform1f(gl.getUniformLocation(composite, 'u_walled'), walled ? 1 : 0);
+				gl.uniform3fv(gl.getUniformLocation(composite, 'u_inside'), inside);
+				gl.activeTexture(gl.TEXTURE4);
+				gl.bindTexture(gl.TEXTURE_2D, light);
+				gl.uniform1i(gl.getUniformLocation(composite, 'u_light'), 4);
+				gl.uniform1f(gl.getUniformLocation(composite, 'u_lit'), lit ? 1 : 0);
+				gl.uniform1f(gl.getUniformLocation(composite, 'u_dark'), dark ? 1 : 0);
 				gl.activeTexture(gl.TEXTURE0);
 				gl.bindVertexArray(noInput);
 				gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1815,6 +2277,7 @@ function createRenderer(canvas) {
 				gl.uniform1f(gl.getUniformLocation(dots, 'u_size'), box.size);
 				gl.uniform1f(gl.getUniformLocation(dots, 'u_radius'), 0.45 * box.spacing);
 				gl.uniform3fv(gl.getUniformLocation(dots, 'u_colors'), dotColors);
+				gl.uniform1f(gl.getUniformLocation(dots, 'u_dyed'), dyed ? 1 : 0);
 				gl.bindVertexArray(dotSquares);
 				gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
 				gl.disable(gl.BLEND);
@@ -1827,7 +2290,7 @@ function createRenderer(canvas) {
 				gl.useProgram(warm);
 				gl.uniform1f(gl.getUniformLocation(warm, 'u_size'), box.size);
 				gl.uniform1f(gl.getUniformLocation(warm, 'u_radius'), 1.6 * box.spacing);
-				gl.uniform1f(gl.getUniformLocation(warm, 'u_ambient'), 20);
+				gl.uniform1f(gl.getUniformLocation(warm, 'u_ambient'), room);
 				gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
 			}
 			if (mode === 'liquid' && target) {
@@ -1880,10 +2343,23 @@ const LIQUID_SETS = [
 	{ value: ['water'], label: '水のみ' }
 ];
 const scene = { liquids: LIQUID_SETS[0].value, arrangement: 'columns', fill: 0.7, shape: 'box' };
-// The pipe of this page: one inlet and one outlet, in millimetres with y up (the solver's frame), the
-// pump's rate in cm²/s and the pipe's own volume in cm².
-const PIPE_START = { box: { inlet: { x: 50, y: 30 }, outlet: { x: 150, y: 170 } }, circle: { inlet: { x: 70, y: 35 }, outlet: { x: 135, y: 160 } } };
-const piping = { on: false, flow: 30, capacity: 5, inlet: { ...PIPE_START.box.inlet, radius: 10, inBag: false }, outlet: { ...PIPE_START.box.outlet, radius: 10, shower: 'stream', inBag: false } };
+// The pipes of this page: one to three pumps, each with one inlet and one outlet, in millimetres with y up (the
+// solver's frame), the pumps' rate in cm²/s and a pipe's own volume in cm². Since record 62 there are also a
+// faucet (a pipe that makes its liquid) and a drain (one that keeps nothing), which run at the same rate.
+const PIPE_START = {
+	box: { pumps: [{ inlet: { x: 50, y: 30 }, outlet: { x: 150, y: 170 } }, { inlet: { x: 150, y: 30 }, outlet: { x: 50, y: 170 } }, { inlet: { x: 100, y: 50 }, outlet: { x: 100, y: 130 } }], faucet: { x: 100, y: 188 }, drain: { x: 100, y: 10 } },
+	circle: { pumps: [{ inlet: { x: 70, y: 35 }, outlet: { x: 135, y: 160 } }, { inlet: { x: 130, y: 35 }, outlet: { x: 65, y: 160 } }, { inlet: { x: 100, y: 50 }, outlet: { x: 100, y: 135 } }], faucet: { x: 100, y: 182 }, drain: { x: 100, y: 14 } }
+};
+const pumpAt = (start) => ({ inlet: { ...start.inlet, radius: 10, inBag: false }, outlet: { ...start.outlet, radius: 10, shower: 'stream', inBag: false } });
+// (The first pump's mouths are `piping.inlet` and `piping.outlet`; the second's and third's are in `more`.)
+const piping = { on: false, flow: 30, capacity: 5, count: 1, ...pumpAt(PIPE_START.box.pumps[0]), more: PIPE_START.box.pumps.slice(1).map(pumpAt) };
+const faucet = { liquid: 'none', paint: 'none', radius: 8, ...PIPE_START.box.faucet };
+const drain = { on: false, radius: 10, ...PIPE_START.box.drain };
+const FAUCETS = [{ value: 'none', label: 'なし' }, { value: 'water', label: '水' }, { value: 'oil', label: '油' }, { value: 'syrup', label: 'シロップ' }];
+const FAUCET_PAINTS = [{ value: 'none', label: 'なし', color: null }, { value: 'yellow', label: '黄', color: '#f2c230' }, { value: 'cyan', label: '青緑', color: '#1fb5c0' }, { value: 'magenta', label: '赤紫', color: '#c23a8e' }];
+/** Every pump's mouths, and those of the pumps that are in the box. */
+const allPumps = () => [piping, ...piping.more];
+const pumpsNow = () => allPumps().slice(0, piping.count);
 // Beside a bag that lies in the scene's liquid a port may be put in the bag (record 34): `inBag`, set where the port is let go of
 // within the membrane. It then sits at the middle of the bag and moves with it (drawn BAG_PORT_RADIUS mm wide, as the hose's end
 // there is), and the pump runs no faster than BAG_FLOW_MOST (cm²/s). Taken hold of, the port comes out again.
@@ -1891,7 +2367,9 @@ const BAG_FLOW_MOST = 20, BAG_PORT_RADIUS = 8;
 /** Whether the pipes work beside a bag right now: one lies in the scene's liquid. */
 const besideBag = () => bagging.on && bagging.around === 'liquid';
 /** Whether a port sits in the bag right now. */
-const tied = (port) => port.inBag && besideBag();
+const tied = (port) => Boolean(port.inBag) && besideBag();
+/** Whether any pump has a mouth in the bag. */
+const anyTied = () => pumpsNow().some((pump) => tied(pump.inlet) || tied(pump.outlet));
 // How the outlet lets the liquid out, as a shower head is switched (record 24). `open` is the share of
 // the mouth the liquid leaves by (a fifth: five times as fast, in drops) and `spread` how far the
 // outermost nozzles point outward, as sideways speed over the speed along gravity (0.47 is 25 degrees,
@@ -1899,7 +2377,9 @@ const tied = (port) => port.inBag && besideBag();
 const SHOWERS = {
 	stream: { label: 'まとめる', spread: 0, open: 1, rays: 0 },
 	shower: { label: 'シャワー', spread: 0.47, open: 0.2, rays: 26 },
-	wide: { label: '広く散らす', spread: 1.2, open: 0.15, rays: 50 }
+	wide: { label: '広く散らす', spread: 1.2, open: 0.15, rays: 50 },
+	// (Record 62: against gravity, fast enough through a sixth of the mouth to rise some 5 cm at 30 cm²/s.)
+	fountain: { label: '噴水', spread: 0.15, open: 0.15, rays: 20, up: true }
 };
 // The wheel of this page (record 25): its axle in millimetres with y up, as the ports are; the motor's
 // speed in turns a second, counter-clockwise positive, as the solver turns; and the load on its bearing.
@@ -1941,7 +2421,7 @@ const TANK_WAYS = [{ value: 'in', label: '入れる' }, { value: 'stop', label: 
 const TANK_FLOWS = [5, 10, 20];
 const TANK_HOLDS = 2;
 const bagging = { on: false, around: 'air', content: 'scene', radius: 30, tension: 'middle', stiffness: 'soft', friction: 'some', way: 'stop', flow: 10 };
-const tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64 };
+const tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64, indicator: 'none', mouths: true, dark: false, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false };
 // Gas with a pressure (records 42 to 50; on the page since version 24). Switching it on or off starts the box over, as the pressure does; the lid,
 // the size of a bubble of blown air and the box's own temperature change while the box runs. Not with a bag in the box: the solver leaves it out there.
 const ATMOSPHERE = 101325;
@@ -1964,8 +2444,8 @@ const heating = {
 	heater: { level: 'off', x: 100, y: 15, radius: 15, inBag: false, sign: 1 },
 	cooler: { level: 'off', x: 100, y: 120, radius: 15, inBag: false, sign: -1 }
 };
-const BENCH_LABELS = { rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）', wheel: '水車（ポンプ 30 cm²/s の流れで回る）', bag: 'ゴム袋（半径 45 mm）の揺らし 0.5 g・2 Hz', bubbles: '泡（空気を吸うポンプ 10 cm²/s）', boil: '沸騰（水の層を温める）', gas: '気体の泡（閉じた箱。空気を吸うポンプ 10 cm²/s）', steam: '蒸気（閉じた箱。水の層を温める）' };
-const BENCH_SHORT = { rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ', wheel: '水車', bag: 'ゴム袋', bubbles: '泡', boil: '沸騰', gas: '気体の泡', steam: '蒸気' };
+const BENCH_LABELS = { sunk: 'ゴム袋（液体の中）0.5 g・2 Hz', rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）', wheel: '水車（ポンプ 30 cm²/s の流れで回る）', bag: 'ゴム袋（半径 45 mm）の揺らし 0.5 g・2 Hz', bubbles: '泡（空気を吸うポンプ 10 cm²/s）', boil: '沸騰（水の層を温める）', gas: '気体の泡（閉じた箱。空気を吸うポンプ 10 cm²/s）', steam: '蒸気（閉じた箱。水の層を温める）', weed: '海藻 3 本の揺らし 0.5 g・2 Hz' };
+const BENCH_SHORT = { sunk: '液中の袋', rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ', wheel: '水車', bag: 'ゴム袋', bubbles: '泡', boil: '沸騰', gas: '気体の泡', steam: '蒸気', weed: '海藻' };
 const WAIT_LABELS = { rest: '休む', poll: '休まない', auto: '自動' };
 const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
 /**
@@ -1973,9 +2453,9 @@ const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
  * of the page's version. (A version published again with nothing but a comment changed keeps its
  * number, so the artifact's own count of publications runs one ahead since the twelfth.)
  */
-const REVISION = '記録51・第24版';
+const REVISION = '記録67・第32版';
 const play = { paused: false, speed: 1, awake: 'auto' };
-const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null };
+const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null, felt: null };
 const view = { mode: 'liquid', scale: 1, heat: true };
 
 /**
@@ -2002,6 +2482,8 @@ let bagShown = null; // the bag as the engine last told it: its membrane's nodes
 let bagFirst = 0; // the particles the bag held when it was put in
 let waiting = null; // positions not yet uploaded
 let pull = [0, -1];
+// The way the signs of the pipes point: along the pull, and where it was while there is next to none (a phone lying flat).
+let turned = 0;
 let dirty = false;
 let drawn = 0, drawnSince = performance.now(), framesPerSecond = 0;
 let paceSamples = [];
@@ -2018,6 +2500,7 @@ function makeRenderer() {
 		viewChoice.enable((value) => value === 'particles');
 		element('view-note').hidden = false;
 	}
+	renderer.setDark(dyeing.dark);
 	if (shown) { renderer.setScene(shown.channels, shown.box); dirty = true; }
 }
 
@@ -2175,6 +2658,19 @@ function gasesAmong(kinds, liquids) {
 }
 /** The particles' temperatures as the engine last told them (half degrees Celsius), or null. */
 let warmShown = null;
+/** The tone to show behind a bag's liquid, where it has drawn apart (record 61): half as bright as the bag's particles on the whole. */
+function bagTone({ bag, dye }) {
+	const sum = [0.035, 0.047, 0.063].map((value) => value * 1e-3);
+	let count = 1e-3;
+	for (let p = 0; p < bag.holds && shown; p += 1) {
+		const channel = shown.channels[p];
+		if (channel > 2) continue;
+		const own = LIQUIDS[channel].color, strength = dye ? dye[4 * p + 3] / 255 : 0;
+		for (let a = 0; a < 3; a += 1) sum[a] += 0.5 * (own[a] + (strength > 0 ? strength * (dye[4 * p + a] / 255 - own[a]) : 0));
+		count += 1;
+	}
+	return sum.map((value) => value / count);
+}
 function handle(message, link) {
 	// (An engine that no longer has the page's scene may still have had a word on its way.)
 	if (link !== engines[active]) return;
@@ -2201,13 +2697,17 @@ function handle(message, link) {
 			renderer?.setScene(shown.channels, shown.box);
 		}
 		warmShown = message.warmth ?? null;
-		renderer?.setWarmth(warmShown);
+		renderer?.setWarmth(warmShown, message.room);
 		renderer?.setMist(message.mist ?? null);
+		renderer?.setLight(message.light ?? null);
+		renderer?.setDyes(message.dye ?? null);
+		renderer?.setWalls(message.wheel || message.bag ? { wheel: message.wheel ?? null, bag: message.bag ?? null, inside: message.bag ? bagTone(message) : null } : null);
 		waiting = message.positions;
 		pull = message.gravity;
 		flowShown = message.flow ?? null;
 		wheelShown = message.wheel ?? null;
 		bagShown = message.bag ?? null;
+		weedsShown = message.weeds ?? null;
 		showCount();
 		dirty = true;
 	} else if (message.type === 'report') showReport(message);
@@ -2220,6 +2720,8 @@ function handle(message, link) {
 
 function endBench() {
 	benching = false;
+	benchThen = false;
+	benchKept = null;
 	for (const [id, label] of [['bench', '全力で計測する'], ['bench-paced', '時計に合わせて計測する']]) {
 		element(id).disabled = false;
 		element(id).textContent = label;
@@ -2235,11 +2737,21 @@ function tuningNote() {
 }
 
 /** A measurement: progress while it runs, then one row per scene (and, by the clock, per way of waiting). */
+// (Record 63: what `main` measured, while the thread of the bag in the liquid measures the rest.)
+let benchKept = null, benchThen = false;
 function showBench(message) {
 	if (!message.done) {
 		if (BENCH_LABELS[message.id]) element(message.paced ? 'bench-paced' : 'bench').textContent = `計測中… ${BENCH_SHORT[message.id]}${message.paced ? `・${WAIT_LABELS[message.wait]}` : ''}`;
 		return;
 	}
+	if (benchThen) {
+		benchThen = false;
+		benchKept = message.results;
+		take('apart');
+		post({ type: 'bench', paced: message.paced, sunk: 'only' });
+		return;
+	}
+	if (benchKept) { message = { ...message, results: [...benchKept, ...message.results] }; benchKept = null; }
 	const cell = (text) => Object.assign(document.createElement('td'), { textContent: text });
 	const figures = (result) => [cell(`${(1 / result.secondsPerSecond).toFixed(2)} 倍`), cell(`${result.median.toFixed(1)} / ${result.p95.toFixed(1)}`), cell(`${result.steps.toFixed(2)}`)];
 	const rows = (make) => message.results.map((result) => { const row = document.createElement('tr'); row.append(...make(result)); return row; });
@@ -2280,6 +2792,7 @@ function draw(now) {
 	showClimate(now);
 	showWheel(now);
 	showBag(now);
+	showWeeds();
 	if (!renderer || !shown) return;
 	if (waiting) renderer.setPositions(waiting);
 	renderer.draw(view.mode, pull, view.heat);
@@ -2400,14 +2913,14 @@ function take(name) {
 	sendPace();
 	sendPipes();
 	sendHeat();
-	if (name === 'main') sendWheel();
+	if (name === 'main') { sendWheel(); sendWeeds(); }
 	showPlace();
 	showThreads();
 }
 
 const sendMotion = () => post({
 	type: 'motion',
-	motion: { tilt: moving.drag ?? (moving.hold ? moving.held : [0, 1]), shakeG: moving.shaking ? moving.shakeG : 0, shakeHz: moving.shakeHz, tumbling: moving.tumbling }
+	motion: { tilt: moving.drag ?? moving.felt ?? (moving.hold ? moving.held : [0, 1]), shakeG: moving.shaking ? moving.shakeG : 0, shakeHz: moving.shakeHz, tumbling: moving.tumbling }
 });
 const sendPace = () => {
 	paceSamples = [];
@@ -2447,20 +2960,27 @@ const HEAT_ASIDE = 17;
 const heatAside = (role) => {
 	const point = heating[role], other = heating[role === 'heater' ? 'cooler' : 'heater'];
 	if (!heatTied(point)) return 0;
-	const shared = tied(piping.inlet) || tied(piping.outlet) || (heatOn(other) && heatTied(other));
+	const shared = anyTied() || (heatOn(other) && heatTied(other));
 	return shared ? (role === 'heater' ? -HEAT_ASIDE : HEAT_ASIDE) : 0;
 };
 const sendHeat = () => {
 	post({ type: 'heat', heat: Object.values(heating).filter(heatOn).map((point) => ({ x: point.x / 1000, y: point.y / 1000, radius: point.radius / 1000, power: point.sign * heatPower(point.level), ...(heatTied(point) ? { bag: true } : {}) })) });
 	dirty = true;
 };
+const placed = (port) => ({ x: port.x / 1000, y: port.y / 1000, radius: port.radius / 1000 });
 const sendPipes = () => {
-	post({ type: 'pipes', pipes: [{
-		flow: piping.on ? piping.flow * 1e-4 : 0, capacity: piping.capacity * 1e-4,
+	const flow = piping.flow * 1e-4, nothing = { flow: 0, capacity: 0, inlets: [], outlets: [] };
+	// (Always in the same places, so that a pipe keeps what it holds while the others come and go: three pumps,
+	// the faucet and the drain.)
+	const list = allPumps().map((pump, k) => (k >= piping.count ? nothing : {
+		flow: piping.on ? flow : 0, capacity: piping.capacity * 1e-4,
 		// (`bag`: the port sits in the bag. The engine then puts it at the bag's middle and holds the pump to what a bag takes.)
-		inlets: [{ x: piping.inlet.x / 1000, y: piping.inlet.y / 1000, radius: piping.inlet.radius / 1000, ...(tied(piping.inlet) ? { bag: true } : {}) }],
-		outlets: [{ x: piping.outlet.x / 1000, y: piping.outlet.y / 1000, radius: piping.outlet.radius / 1000, spread: SHOWERS[piping.outlet.shower].spread, open: SHOWERS[piping.outlet.shower].open, ...(tied(piping.outlet) ? { bag: true } : {}) }]
-	}] });
+		inlets: [{ ...placed(pump.inlet), ...(tied(pump.inlet) ? { bag: true } : {}) }],
+		outlets: [{ ...placed(pump.outlet), spread: SHOWERS[pump.outlet.shower].spread, open: SHOWERS[pump.outlet.shower].open, ...(SHOWERS[pump.outlet.shower].up ? { up: true } : {}), ...(tied(pump.outlet) ? { bag: true } : {}) }]
+	}));
+	list.push(faucet.liquid === 'none' ? nothing : { flow, capacity: 0, source: faucet.liquid, paint: faucet.paint === 'none' ? {} : { [faucet.paint]: 1 }, inlets: [], outlets: [placed(faucet)] });
+	list.push(drain.on ? { flow, capacity: 0, sink: true, inlets: [placed(drain)], outlets: [] } : nothing);
+	post({ type: 'pipes', pipes: list });
 	dirty = true;
 };
 const sendWheel = () => {
@@ -2479,14 +2999,20 @@ const svg = (name, attributes = {}) => {
 	for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
 	return node;
 };
-const pins = ['inlet', 'outlet'].map((role, index) => {
+// The mouths of the pipes: the pumps' (three pairs; record 62), the faucet and the drain.
+const pins = [...[0, 1, 2].flatMap((pump) => [{ role: 'inlet', pump }, { role: 'outlet', pump }]), { role: 'faucet', pump: 0 }, { role: 'drain', pump: 0 }].map(({ role, pump }) => {
 	const group = svg('g', { class: `pin ${role}`, tabindex: '0', role: 'button', 'aria-roledescription': 'つまみ' });
 	// (`note`: a word beside the port for what a bag does to it, see `showPorts`.)
 	const parts = { hit: svg('circle', { class: 'hit' }), fill: svg('g', { class: 'fill' }), dark: svg('circle', { class: 'rim dark' }), light: svg('circle', { class: 'rim light' }), sign: svg('path', { class: 'sign' }), note: svg('text', { class: 'note' }) };
 	group.append(...Object.values(parts));
-	return { role, index, group, ...parts, drawn: '' };
+	return { role, pump, group, ...parts, drawn: '' };
 });
-const portLink = svg('line', { class: 'link' }), portTip = svg('text', { class: 'tip' });
+/** The mouth a pin stands for, whether it is in the box, and its place among the ports the engine tells of (the tank's come before these). */
+const portOf = (pin) => (pin.role === 'faucet' ? faucet : pin.role === 'drain' ? drain : allPumps()[pin.pump][pin.role]);
+const inBox = (pin) => (pin.role === 'faucet' ? faucet.liquid !== 'none' : pin.role === 'drain' ? drain.on : pin.pump < piping.count);
+const portPlace = (pin) => (pin.role === 'faucet' ? 2 * piping.count : pin.role === 'drain' ? 2 * piping.count + (faucet.liquid === 'none' ? 0 : 1) : 2 * pin.pump + (pin.role === 'outlet' ? 1 : 0));
+const ofPump = (pin) => pin.role === 'inlet' || pin.role === 'outlet';
+const portLinks = [0, 1, 2].map(() => svg('line', { class: 'link' })), portTip = svg('text', { class: 'tip' });
 // The wheel lies under the ports, so that a port on it can still be taken hold of.
 const wheelPin = { group: svg('g', { class: 'wheel', tabindex: '0', role: 'button', 'aria-roledescription': 'つまみ', hidden: '' }), hit: svg('circle', { class: 'hit' }), body: svg('g'), shape: '', placed: '', turnedTo: '', told: 0, smooth: 0 };
 wheelPin.group.append(wheelPin.hit, wheelPin.body);
@@ -2504,7 +3030,17 @@ const heatPins = Object.keys(heating).map((role) => {
 	return { role, group, ...parts, drawn: '' };
 });
 let heatGrabbed = null;
-portsLayer.append(portLink, bagMark.group, wheelPin.group, ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
+// Strands of seaweed (record 67): each a line through its nodes as the engine tells them, and a dot at its root to take hold of.
+const weedPins = Array.from({ length: 5 }, (_, k) => {
+	const stem = svg('g', { class: 'stem', hidden: '' }), dark = svg('path', { class: 'dark' }), light = svg('path', { class: 'light' });
+	stem.append(dark, light);
+	const group = svg('g', { class: 'root', tabindex: '0', role: 'button', 'aria-roledescription': 'つまみ', 'aria-label': `海藻 ${k + 1} の根`, hidden: '' });
+	const hit = svg('circle', { class: 'hit', r: '9' }), dot = svg('circle', { class: 'dot', r: '3.5' });
+	group.append(hit, dot);
+	return { stem, dark, light, group, hit, dot };
+});
+let weedGrabbed = null;
+portsLayer.append(...weedPins.map((pin) => pin.stem), ...portLinks, bagMark.group, wheelPin.group, ...weedPins.map((pin) => pin.group), ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
 let grabbed = null;
 
 /** Keeps a port within the wall of the scene, three millimetres from it at the least. */
@@ -2606,61 +3142,84 @@ function showPorts() {
 	if (hidden) return;
 	// While a bag lies in the air the pipes rest, and the ports are not shown. Beside a bag in the scene's liquid they work (record 34).
 	const waiting = bagging.on && !besideBag();
-	for (const pin of pins) pin.group.toggleAttribute('hidden', waiting);
-	portLink.toggleAttribute('hidden', waiting);
-	bagMark.group.classList.toggle('aim', Boolean(grabbed && grabbed.role !== 'wheel' && withinBag(piping[grabbed.role].x, piping[grabbed.role].y)));
+	for (const pin of pins) pin.group.toggleAttribute('hidden', waiting || !inBox(pin));
+	portLinks.forEach((line, k) => line.toggleAttribute('hidden', waiting || k >= piping.count));
+	const held0 = grabbed && grabbed.role !== 'wheel' && ofPump(grabbed.pin) ? portOf(grabbed.pin) : null;
+	bagMark.group.classList.toggle('aim', Boolean(held0 && withinBag(held0.x, held0.y)));
 	// (With a port in the bag, the line between the two ports stays on the picture: it shows which way the pipe runs.)
-	portsLayer.classList.toggle('tying', tied(piping.inlet) || tied(piping.outlet));
+	portsLayer.classList.toggle('tying', anyTied());
 	if (waiting) return;
 	const hit = (22 * 200) / Math.max(1, canvas.clientWidth);
-	const turn = (Math.atan2(-pull[0], -pull[1]) * 180) / Math.PI;
-	// (With a port in the bag the pump runs no faster than a bag takes.)
-	const setting = Math.min(piping.flow, tied(piping.inlet) || tied(piping.outlet) ? BAG_FLOW_MOST : Infinity) * 1e-4;
-	// The page's pipe and its ports among those the engine tells of: a tank's come first.
+	if (Math.hypot(pull[0], pull[1]) > 0.5) turned = (Math.atan2(-pull[0], -pull[1]) * 180) / Math.PI;
+	const turn = turned;
+	// (With a port in the bag the pump runs no faster than a bag takes. The faucet and the drain run at the slider's rate.)
+	const setting = Math.min(piping.flow, anyTied() ? BAG_FLOW_MOST : Infinity) * 1e-4, free = piping.flow * 1e-4;
+	// The page's pipes and their ports among those the engine tells of: a tank's come first.
 	const first = flowShown?.pumpAt ?? 0;
 	const middle = besideBag() && bagShown?.port ? bagShown.port : null;
+	const ratesOf = (pin) => flowShown?.rates?.[first + portPlace(pin)] ?? null;
+	const totalOf = (rates) => (rates ? rates.reduce((sum, rate) => sum + Math.max(0, rate), 0) : 0);
 	for (const pin of pins) {
-		const port = piping[pin.role], rates = flowShown?.rates?.[first + pin.index] ?? null;
+		if (!inBox(pin)) { pin.drawn = ''; continue; }
+		const port = portOf(pin), rates = ratesOf(pin), pumped = ofPump(pin);
 		// A port in the bag is drawn at the bag's middle, as wide as the hose's end there; taken out, it starts from that place.
-		const inBag = tied(port), radius = inBag ? BAG_PORT_RADIUS : port.radius;
+		const inBag = pumped && tied(port), radius = inBag ? BAG_PORT_RADIUS : port.radius;
 		if (inBag && middle) { port.x = middle.x * 1000; port.y = middle.y * 1000; }
-		const total = rates ? rates.reduce((sum, rate) => sum + Math.max(0, rate), 0) : 0;
-		const running = piping.on && total > 0.02 * setting;
+		const total = totalOf(rates), on = pumped ? piping.on : true;
+		const running = on && total > 0.02 * (pumped ? setting : free);
 		const shares = running
 			? shown.liquids.map(({ name, density }, kind) => ({ density, share: Math.max(0, rates[kind]) / total, color: `rgb(${named(name).color.map((part) => Math.round(part * 255)).join(' ')})` })).sort((a, b) => b.density - a.density)
 			: [];
+		// (A faucet that is said to pour a colour shows that colour.)
+		const paint = pin.role === 'faucet' ? FAUCET_PAINTS.find(({ value }) => value === faucet.paint)?.color : null;
+		if (paint && faucet.liquid !== 'oil') for (const share of shares) share.color = paint;
 		// Only what has changed is drawn again: the shares to the nearest fiftieth.
 		// What a bag does to the port is said beside it, where it happens (record 34): a bag that gives or takes no more, a bag that lies over the port.
-		const gives = inBag ? middle : null;
-		const note = !piping.on ? '' : gives ? (pin.role === 'inlet' ? (gives.down < 0.02 ? 'もう抜けません' : '') : gives.full < 0.02 || gives.up < 0.02 ? 'もう入りません' : '') : besideBag() && flowShown?.resting?.[first + pin.index] ? '袋の下で休み' : '';
-		const drawn = [port.x.toFixed(1), port.y.toFixed(1), radius, inBag, note, hit.toFixed(1), piping.on, running, pin.role === 'outlet' ? `${turn.toFixed(0)} ${port.shower}` : '', shares.map(({ share }) => Math.round(share * 50)).join('.')].join('|');
+		const gives = inBag ? middle : null, resting = besideBag() && flowShown?.resting?.[first + portPlace(pin)];
+		const holds = besideBag() && !inBag ? flowShown?.holds?.[first + portPlace(pin)] : 0;
+		const trouble = !on ? '' : gives ? (pin.role === 'inlet' ? (gives.down < 0.02 ? 'もう抜けません' : '') : gives.full < 0.02 || gives.up < 0.02 ? 'もう入りません' : '') : holds ? (holds === 1 ? '袋を吸い付け' : '袋を押しのけ') : resting ? '袋の下で休み' : '';
+		const name = pin.role === 'faucet' ? '蛇口' : pin.role === 'drain' ? '排水' : piping.count > 1 ? String(pin.pump + 1) : '';
+		const note = trouble ? `${pumped && piping.count > 1 ? `${name} ` : ''}${trouble}` : name;
+		const up = pin.role === 'outlet' && SHOWERS[port.shower].up;
+		const drawn = [port.x.toFixed(1), port.y.toFixed(1), radius, inBag, note, hit.toFixed(1), on, running, pin.role === 'outlet' || pin.role === 'faucet' ? `${turn.toFixed(0)} ${port.shower ?? ''}` : '', shares.map(({ share, color }) => `${Math.round(share * 50)}${color}`).join('.')].join('|');
 		if (drawn === pin.drawn) continue;
 		pin.drawn = drawn;
 		pin.group.setAttribute('transform', `translate(${port.x.toFixed(2)} ${(200 - port.y).toFixed(2)})`);
-		pin.group.setAttribute('aria-label', `${pin.role === 'inlet' ? '入口（吸い込み口）' : `出口（吐き出し口。出し方は「${SHOWERS[port.shower].label}」）`}。${inBag ? '袋に差してあります。矢印キーで、その向きへ抜けます。' : `左から ${port.x.toFixed(0)} mm、下から ${port.y.toFixed(0)} mm。矢印キーで動かせます。${besideBag() ? '袋の上に置くと、袋に差さります。' : ''}`}`);
-		pin.group.classList.toggle('off', !piping.on);
-		pin.group.classList.toggle('dry', piping.on && !running);
+		const what = pin.role === 'faucet' ? `蛇口（${FAUCETS.find(({ value }) => value === faucet.liquid).label}を注ぐ）`
+			: pin.role === 'drain' ? '排水口'
+				: `${piping.count > 1 ? `ポンプ${pin.pump + 1}の` : ''}${pin.role === 'inlet' ? '入口（吸い込み口）' : `出口（吐き出し口。出し方は「${SHOWERS[port.shower].label}」）`}`;
+		pin.group.setAttribute('aria-label', `${what}。${inBag ? '袋に差してあります。矢印キーで、その向きへ抜けます。' : `左から ${port.x.toFixed(0)} mm、下から ${port.y.toFixed(0)} mm。矢印キーで動かせます。${pumped && besideBag() ? '袋の上に置くと、袋に差さります。' : ''}`}`);
+		pin.group.classList.toggle('off', !on);
+		pin.group.classList.toggle('dry', on && !running);
 		pin.group.classList.toggle('tied', inBag);
 		pin.hit.setAttribute('r', Math.max(radius, hit).toFixed(2));
 		pin.dark.setAttribute('r', radius);
 		pin.light.setAttribute('r', radius);
 		pin.fill.replaceChildren(...pie(shares, radius));
-		pin.sign.setAttribute('d', pin.role === 'inlet' ? inletSign(radius) : outletSign(radius, SHOWERS[port.shower].rays));
+		const takes = pin.role === 'inlet' || pin.role === 'drain';
+		pin.sign.setAttribute('d', takes ? inletSign(radius) : outletSign(radius, pin.role === 'outlet' ? SHOWERS[port.shower].rays : 0));
 		// (Under the port, or over it where the floor is near; kept clear of the picture's sides.)
 		pin.note.textContent = note;
 		pin.note.setAttribute('x', (Math.min(170, Math.max(30, port.x)) - port.x).toFixed(1));
 		pin.note.setAttribute('y', (200 - port.y + radius + 9 > 196 ? -radius - 3 : radius + 8).toFixed(1));
-		if (pin.role === 'outlet') pin.sign.setAttribute('transform', `rotate(${turn.toFixed(1)})`);
+		if (!takes) pin.sign.setAttribute('transform', `rotate(${(turn + (up ? 180 : 0)).toFixed(1)})`);
 	}
-	for (const [name, value] of [['x1', piping.inlet.x], ['y1', 200 - piping.inlet.y], ['x2', piping.outlet.x], ['y2', 200 - piping.outlet.y]]) portLink.setAttribute(name, value.toFixed(1));
+	portLinks.forEach((line, k) => {
+		const pump = allPumps()[k];
+		for (const [name, value] of [['x1', pump.inlet.x], ['y1', 200 - pump.inlet.y], ['x2', pump.outlet.x], ['y2', 200 - pump.outlet.y]]) line.setAttribute(name, value.toFixed(1));
+	});
 	if (grabbed) {
-		const port = grabbed.role === 'wheel' ? wheeling : piping[grabbed.role];
+		const port = grabbed.role === 'wheel' ? wheeling : portOf(grabbed.pin);
 		portTip.setAttribute('x', Math.min(178, Math.max(22, port.x)).toFixed(1));
 		portTip.setAttribute('y', (200 - port.y - port.radius - 6 < 8 ? 200 - port.y + port.radius + 11 : 200 - port.y - port.radius - 6).toFixed(1));
 		portTip.textContent = `左から ${port.x.toFixed(0)}・下から ${port.y.toFixed(0)} mm`;
 	}
-	// The panel: what passes each port against the pump's setting, and what the pipe holds.
+	// The panel: what passes each port against the pumps' setting, and what the first pipe holds. With more
+	// than one pump the first pump's mouths are told.
 	const cm2 = (area) => (area * 1e4).toFixed(1);
+	const held = flowShown?.held?.[first], content = flowShown?.content?.[first] ?? [];
+	// (The solver slows the pump as the pipe holds more than its own volume, and stops it at this much more: see `askPorts`.)
+	const pipeFull = held !== undefined && held - piping.capacity * 1e-4 >= 0.5 * ((6 * setting) / 120 + 16 * shown.box.spacing * shown.box.spacing);
 	const passing = (index) => {
 		if (!piping.on) return '止めています';
 		// What a bag does to a port (record 34): in it, the bag gives and takes no more than its membrane allows; under it, the port rests.
@@ -2668,18 +3227,26 @@ function showPorts() {
 		if (gives && index === 0 && gives.down < 0.02) return 'これ以上は抜けません（膜がたるむ手前です）';
 		if (gives && index === 1 && gives.full < 0.02) return 'これ以上は入りません（袋が大きすぎます）';
 		if (gives && index === 1 && gives.up < 0.02) return 'これ以上は入りません（ポンプの押す力に届きました）';
+		const holds = besideBag() && !tied(port) ? flowShown?.holds?.[first + index] : 0;
+		if (holds) return holds === 1 ? '袋を吸い付けています' : '袋を押しのけています';
 		if (besideBag() && !tied(port) && flowShown?.resting?.[first + index]) return '袋に隠れて休んでいます';
 		const rates = flowShown?.rates?.[first + index];
 		if (!rates) return '–';
-		const total = rates.reduce((sum, rate) => sum + Math.max(0, rate), 0);
+		const total = totalOf(rates);
 		// (An inlet that passes nothing: it finds no liquid, or the pipe is full because the outlet lets none out.)
 		return `${cm2(total)} / ${(setting * 1e4).toFixed(0)} cm²/s${total < 0.02 * setting ? (index === 0 ? (pipeFull ? '・出口待ち' : '・空運転') : '・待ち') : ''}`;
 	};
-	const held = flowShown?.held?.[first], content = flowShown?.content?.[first] ?? [];
-	// (The solver slows the pump as the pipe holds more than its own volume, and stops it at this much more: see `askPorts`.)
-	const pipeFull = held !== undefined && held - piping.capacity * 1e-4 >= 0.5 * ((6 * setting) / 120 + 16 * shown.box.spacing * shown.box.spacing);
+	const alone = (pin, none) => {
+		if (!inBox(pin)) return 'なし';
+		const rates = ratesOf(pin);
+		if (!rates) return '–';
+		const total = totalOf(rates);
+		return `${cm2(total)} / ${piping.flow} cm²/s${total < 0.02 * free ? none : ''}`;
+	};
 	element('inlet-now').textContent = passing(0);
 	element('outlet-now').textContent = passing(1);
+	element('faucet-now').textContent = alone(pins[pins.length - 2], '・止まっています');
+	element('drain-now').textContent = alone(pins[pins.length - 1], '・吸うものがありません');
 	element('pipe-now').textContent = held === undefined ? '–' : `${cm2(held)} cm²`;
 	const strip = element('pipe-strip');
 	if (strip.childElementCount !== 16) strip.replaceChildren(...Array.from({ length: 16 }, () => document.createElement('i')));
@@ -2800,12 +3367,69 @@ function showBag(time) {
 }
 
 /** Where on the picture a pointer is, in the solver's millimetres. */
+/** The strands of seaweed: how many, their length in mm, and their roots (mm, y up), laid on the floor to begin with. */
+const weeding = { count: 0, length: 80, roots: [] };
+const WEED_PLACES = { 0: [], 1: [100], 3: [60, 100, 140], 5: [40, 70, 100, 130, 160] };
+const weedFloor = (x) => (scene.shape === 'circle' ? 100 - Math.sqrt(96 * 96 - (x - 100) ** 2) : 4);
+const layWeeds = () => { weeding.roots = WEED_PLACES[weeding.count].map((x) => ({ x, y: weedFloor(x) })); };
+const sendWeeds = () => { post({ type: 'weeds', weeds: weeding.roots.map((root) => ({ x: root.x / 1000, y: root.y / 1000, length: weeding.length / 1000 })) }); dirty = true; };
+let weedsShown = null;
+function showWeeds() {
+	weedPins.forEach((pin, k) => {
+		const root = benching || bagging.on ? null : weeding.roots[k], strand = weedsShown?.[k] ?? null;
+		pin.group.toggleAttribute('hidden', !root);
+		pin.stem.toggleAttribute('hidden', !strand);
+		if (root) for (const circle of [pin.hit, pin.dot]) { circle.setAttribute('cx', root.x.toFixed(2)); circle.setAttribute('cy', (200 - root.y).toFixed(2)); }
+		if (!strand) return;
+		let line = '';
+		for (let i = 0; i < strand.x.length; i += 1) line += `${i === 0 ? 'M' : 'L'}${(strand.x[i] * 1000).toFixed(2)} ${(200 - strand.y[i] * 1000).toFixed(2)}`;
+		pin.dark.setAttribute('d', line);
+		pin.light.setAttribute('d', line);
+	});
+}
+function moveWeed(k, x, y) {
+	const root = weeding.roots[k];
+	if (!root) return;
+	root.x = x; root.y = y;
+	intoWall(root);
+	sendWeeds();
+}
+weedPins.forEach((pin, k) => {
+	pin.group.addEventListener('pointerdown', (event) => {
+		const root = weeding.roots[k];
+		if (!root) return;
+		event.preventDefault();
+		pin.group.setPointerCapture?.(event.pointerId);
+		pin.group.focus({ preventScroll: true });
+		const at = millimetres(event);
+		weedGrabbed = { k, dx: root.x - at.x, dy: root.y - at.y };
+		portsLayer.classList.add('busy');
+		dirty = true;
+	});
+	pin.group.addEventListener('pointermove', (event) => {
+		if (weedGrabbed?.k !== k) return;
+		const at = millimetres(event);
+		moveWeed(k, at.x + weedGrabbed.dx, at.y + weedGrabbed.dy);
+	});
+	for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+		pin.group.addEventListener(type, () => { if (weedGrabbed?.k === k) { weedGrabbed = null; portsLayer.classList.remove('busy'); dirty = true; } });
+	}
+	pin.group.addEventListener('keydown', (event) => {
+		const step = event.shiftKey ? 10 : 2.5;
+		const by = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[event.key];
+		const root = weeding.roots[k];
+		if (!by || !root) return;
+		event.preventDefault();
+		moveWeed(k, root.x + by[0], root.y + by[1]);
+	});
+});
+
 function millimetres(event) {
 	const bounds = canvas.getBoundingClientRect();
 	return { x: ((event.clientX - bounds.left) / bounds.width) * 200, y: (1 - (event.clientY - bounds.top) / bounds.height) * 200 };
 }
 function movePort(pin, x, y) {
-	const port = piping[pin.role];
+	const port = portOf(pin);
 	port.x = x; port.y = y;
 	intoWall(port);
 	sendPipes();
@@ -2822,10 +3446,10 @@ function withinBag(x, y) {
 	}
 	return inside;
 }
-/** A port that has been let go of: within the membrane of a bag in the scene's liquid, it is put in the bag (record 34). */
+/** A port that has been let go of: within the membrane of a bag in the scene's liquid, a pump's mouth is put in the bag (record 34). */
 function settlePort(pin) {
-	const port = piping[pin.role];
-	if (port.inBag || !withinBag(port.x, port.y)) return;
+	const port = portOf(pin);
+	if (!ofPump(pin) || port.inBag || !withinBag(port.x, port.y)) return;
 	port.inBag = true;
 	sendPipes();
 }
@@ -2834,28 +3458,28 @@ for (const pin of pins) {
 		event.preventDefault();
 		pin.group.setPointerCapture?.(event.pointerId);
 		pin.group.focus({ preventScroll: true });
-		const at = millimetres(event), port = piping[pin.role];
+		const at = millimetres(event), port = portOf(pin);
 		// A port taken hold of in the bag comes out of it: where it is let go of decides anew.
 		if (tied(port)) { port.inBag = false; sendPipes(); }
 		// The port keeps its offset from the finger, so it does not jump under it.
-		grabbed = { role: pin.role, dx: port.x - at.x, dy: port.y - at.y };
+		grabbed = { role: pin.role, pin, dx: port.x - at.x, dy: port.y - at.y };
 		portsLayer.classList.add('busy');
 		dirty = true;
 	});
 	pin.group.addEventListener('pointermove', (event) => {
-		if (!grabbed || grabbed.role !== pin.role) return;
+		if (!grabbed || grabbed.pin !== pin) return;
 		const at = millimetres(event);
 		movePort(pin, at.x + grabbed.dx, at.y + grabbed.dy);
 	});
 	for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-		pin.group.addEventListener(type, () => { if (grabbed?.role === pin.role) { grabbed = null; settlePort(pin); portsLayer.classList.remove('busy'); dirty = true; } });
+		pin.group.addEventListener(type, () => { if (grabbed?.pin === pin) { grabbed = null; settlePort(pin); portsLayer.classList.remove('busy'); dirty = true; } });
 	}
 	pin.group.addEventListener('keydown', (event) => {
 		const step = event.shiftKey ? 10 : 2.5;
 		const by = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[event.key];
 		if (!by) return;
 		event.preventDefault();
-		const port = piping[pin.role];
+		const port = portOf(pin);
 		if (tied(port)) {
 			// Out of the bag the way the key points: to the first place past the membrane, and the port's own width beyond.
 			// (Not by a key that is held down: the one that brought the port into the bag leaves it there.)
@@ -2977,19 +3601,30 @@ showArrangement();
 const shapeChoice = choices('shape', [{ value: 'box', label: '四角' }, { value: 'circle', label: '円' }], scene.shape, (value) => {
 	scene.shape = value;
 	// The ports and the wheel go to their places for the new wall; the pipe and the wheel keep their settings.
-	Object.assign(piping.inlet, PIPE_START[value].inlet);
-	Object.assign(piping.outlet, PIPE_START[value].outlet);
+	allPumps().forEach((pump, k) => { Object.assign(pump.inlet, PIPE_START[value].pumps[k].inlet); Object.assign(pump.outlet, PIPE_START[value].pumps[k].outlet); });
+	Object.assign(faucet, PIPE_START[value].faucet);
+	Object.assign(drain, PIPE_START[value].drain);
 	Object.assign(wheeling, WHEEL_START[value]);
 	wheelIntoWall();
+	layWeeds();
+	sendWeeds();
 	sendPipes();
 	sendHeat();
 	sendWheel();
 	restart();
 });
 const fillChoice = choices('fill', [0.25, 0.5, 0.7, 0.85].map((value) => ({ value, label: `${Math.round(value * 100)}%` })), scene.fill, (value) => { scene.fill = value; restart(); });
-choices('inlet-size', [5, 10, 15, 20].map((value) => ({ value, label: String(value) })), piping.inlet.radius, (value) => { piping.inlet.radius = value; sendPipes(); });
-choices('outlet-size', [5, 10, 15].map((value) => ({ value, label: String(value) })), piping.outlet.radius, (value) => { piping.outlet.radius = value; sendPipes(); });
-choices('outlet-shower', Object.entries(SHOWERS).map(([value, { label }]) => ({ value, label })), piping.outlet.shower, (value) => { piping.outlet.shower = value; sendPipes(); });
+// (The sizes and the way out are every pump's.)
+choices('inlet-size', [5, 10, 15, 20].map((value) => ({ value, label: String(value) })), piping.inlet.radius, (value) => { for (const pump of allPumps()) pump.inlet.radius = value; sendPipes(); });
+choices('outlet-size', [5, 10, 15].map((value) => ({ value, label: String(value) })), piping.outlet.radius, (value) => { for (const pump of allPumps()) pump.outlet.radius = value; sendPipes(); });
+choices('outlet-shower', Object.entries(SHOWERS).map(([value, { label }]) => ({ value, label })), piping.outlet.shower, (value) => { for (const pump of allPumps()) pump.outlet.shower = value; sendPipes(); });
+choices('pump-count', [1, 2, 3].map((value) => ({ value, label: String(value) })), piping.count, (value) => { piping.count = value; sendPipes(); });
+const faucetChoice = choices('faucet', FAUCETS, faucet.liquid, (value) => { faucet.liquid = value; showFaucetPaint(); sendPipes(); });
+const faucetPaintChoice = choices('faucet-paint', FAUCET_PAINTS, faucet.paint, (value) => { faucet.paint = value; sendPipes(); });
+const drainChoice = choices('drain', [{ value: false, label: 'なし' }, { value: true, label: 'あり' }], drain.on, (value) => { drain.on = value; sendPipes(); });
+/** A colour is poured only by a faucet that pours a liquid it dissolves in: water or syrup. */
+function showFaucetPaint() { faucetPaintChoice.enable(() => faucet.liquid === 'water' || faucet.liquid === 'syrup'); }
+showFaucetPaint();
 choices('pipe-size', [0, 5, 20].map((value) => ({ value, label: String(value) })), piping.capacity, (value) => { piping.capacity = value; sendPipes(); });
 element('pump').addEventListener('click', () => {
 	piping.on = !piping.on;
@@ -2997,9 +3632,10 @@ element('pump').addEventListener('click', () => {
 	element('pump').textContent = piping.on ? 'ポンプを止める' : 'ポンプを回す';
 	sendPipes();
 });
+element('mouths').addEventListener('change', (event) => { tuning.mouths = event.target.checked; sendTuning(); });
 element('swap-ports').addEventListener('click', () => {
 	// (A port in the bag changes places with the other as any does: what filled the bag then empties it.)
-	[piping.inlet.x, piping.inlet.y, piping.inlet.inBag, piping.outlet.x, piping.outlet.y, piping.outlet.inBag] = [piping.outlet.x, piping.outlet.y, piping.outlet.inBag, piping.inlet.x, piping.inlet.y, piping.inlet.inBag];
+	for (const { inlet, outlet } of allPumps()) [inlet.x, inlet.y, inlet.inBag, outlet.x, outlet.y, outlet.inBag] = [outlet.x, outlet.y, outlet.inBag, inlet.x, inlet.y, inlet.inBag];
 	sendPipes();
 });
 element('pump-flow').addEventListener('input', (event) => {
@@ -3017,6 +3653,8 @@ const showWheelControls = () => {
 	element('wheel-speed-value').textContent = wheeling.turns === 0 ? '止める' : `毎秒 ${Math.abs(wheeling.turns).toFixed(1)} 回転・${wheeling.turns > 0 ? '反時計回り' : '時計回り'}`;
 };
 element('wheel').addEventListener('click', () => { wheeling.on = !wheeling.on; showWheelControls(); sendWheel(); });
+choices('weed-count', [{ value: 0, label: 'なし' }, { value: 1, label: '1 本' }, { value: 3, label: '3 本' }, { value: 5, label: '5 本' }], weeding.count, (value) => { weeding.count = value; layWeeds(); sendWeeds(); });
+choices('weed-length', [40, 80, 120].map((value) => ({ value, label: String(value) })), weeding.length, (value) => { weeding.length = value; sendWeeds(); });
 choices('wheel-drive', [{ value: 'free', label: '液体で回る' }, { value: 'motor', label: 'モーターで回す' }], wheeling.drive, (value) => { wheeling.drive = value; showWheelControls(); sendWheel(); });
 element('wheel-speed').addEventListener('input', (event) => { wheeling.turns = Number(event.target.value); showWheelControls(); sendWheel(); });
 choices('wheel-size', [20, 30, 40].map((value) => ({ value, label: String(value) })), wheeling.radius, (value) => { wheeling.radius = value; wheelIntoWall(); sendWheel(); });
@@ -3030,7 +3668,9 @@ const showBagControls = () => {
 	// (Beside a bag in the scene's liquid the pipes work: record 34. The wheel waits for any bag. A port stays in the bag only while such a bag lies there.)
 	for (const id of ['pump', 'swap-ports']) element(id).disabled = bagging.on && !besideBag();
 	element('wheel').disabled = bagging.on;
-	if (!besideBag()) { piping.inlet.inBag = false; piping.outlet.inBag = false; heating.heater.inBag = false; heating.cooler.inBag = false; }
+	if (!besideBag()) { for (const { inlet, outlet } of allPumps()) { inlet.inBag = false; outlet.inBag = false; } heating.heater.inBag = false; heating.cooler.inBag = false; }
+	// (With a bag in the air the faucet and the drain wait, as the pumps do.)
+	for (const choice of [faucetChoice, drainChoice]) choice.enable(() => !bagging.on || besideBag());
 	shapeChoice.enable(() => !bagging.on);
 	// (A bag in the scene's liquid leaves the liquid its amount and its first arrangement.)
 	fillChoice.enable(() => !bagging.on || bagging.around === 'liquid');
@@ -3068,6 +3708,12 @@ const walling = { speed: 'off' };
 const showWalls = () => { element('walls-hint').textContent = WALLS[walling.speed].hint; };
 choices('walls', Object.entries(WALLS).map(([value, { label }]) => ({ value, label })), walling.speed, (value) => { walling.speed = value; tuning.walls = WALLS[value].speed; sendTuning(); showWalls(); });
 showWalls();
+// The small things of the heat (record 66). The room's temperature is what a box with a temperature goes towards; with a gas's pressure at work the box starts over.
+choices('room', [5, 20, 35].map((value) => ({ value, label: `${value} ℃` })), tuning.ambient, (value) => { tuning.ambient = value; sendTuning(); if (gasWorks()) restart(); });
+choices('vent', [{ value: false, label: '戻る' }, { value: true, label: '外へ逃げる' }], tuning.steamEscapes, (value) => { tuning.steamEscapes = value; sendTuning(); });
+choices('membrane-heat', [{ value: 0, label: '通さない' }, { value: WALLS.slow.speed, label: 'ゆっくり' }, { value: WALLS.fast.speed, label: '速い' }], tuning.membraneHeat, (value) => { tuning.membraneHeat = value; sendTuning(); });
+choices('low-boil', [{ value: false, label: '100 ℃のまま' }, { value: true, label: '気圧に合わせる' }], tuning.lowBoil, (value) => { tuning.lowBoil = value; sendTuning(); });
+choices('gas-heat', [{ value: false, label: 'なし' }, { value: true, label: 'あり' }], tuning.gasHeat, (value) => { tuning.gasHeat = value; sendTuning(); });
 choices('gas', [{ value: false, label: '切' }, { value: true, label: '入' }], gassing.on, (value) => { gassing.on = value; tuning.atmosphere = value ? gassing.pressure : 0; sendTuning(); restart(); });
 choices('atmosphere', [{ value: ATMOSPHERE, label: '1 気圧' }, { value: ATMOSPHERE / 20, label: '1/20 気圧' }], gassing.pressure, (value) => { gassing.pressure = value; if (gassing.on) { tuning.atmosphere = value; sendTuning(); restart(); } });
 choices('lid', [{ value: false, label: '開ける' }, { value: true, label: '閉める' }], tuning.sealed, (value) => { tuning.sealed = value; sendTuning(); showLid(); });
@@ -3106,7 +3752,9 @@ for (const [id, paced] of [['bench', false], ['bench-paced', true]]) {
 		element(id).textContent = '計測中…';
 		// The measurement is `main`'s: a bag in the liquid gives way to it, and comes back when it is over (`restart`).
 		take('main');
-		post({ type: 'bench', paced });
+		// (The bag in the liquid is measured last, on a thread of its own where the page would give it one: record 63.)
+		benchThen = keepsApart && Boolean(engines.main?.own) && !apartFailed;
+		post({ type: 'bench', paced, sunk: benchThen ? 'none' : 'with' });
 	});
 }
 for (const [id, key] of [['shake', 'shaking'], ['tumble', 'tumbling']]) {
@@ -3130,6 +3778,109 @@ element('shake-rate').addEventListener('input', (event) => {
 element('hold-tilt').addEventListener('change', (event) => { moving.hold = event.target.checked; sendMotion(); });
 element('level').addEventListener('click', () => { moving.held = [0, 1]; sendMotion(); });
 
+// The phone's own sense of down (record 63). What its accelerometer feels, seen from the screen, is what pulls on
+// the box: tilted, the liquid tilts; shaken, it is shaken. Lying flat there is nothing left to pull it down, as with
+// a flat box. At most DEVICE_PULL of it (g).
+const DEVICE_PULL = 2.5;
+const device = { on: false, heard: false, timer: 0 };
+const deviceHint = element('device-tilt-hint'), DEVICE_SAYS = deviceHint.textContent;
+function feelDevice(event) {
+	const felt = event.accelerationIncludingGravity;
+	if (!felt || !Number.isFinite(felt.x) || !Number.isFinite(felt.y)) return;
+	device.heard = true;
+	// (iOS tells the opposite of the rest. It is known by a style only its browsers have: others have come to
+	// ask for leave as it does, so that the asking tells nothing.)
+	const sign = globalThis.CSS?.supports?.('-webkit-touch-callout', 'none') ? 1 : -1;
+	// (The device's own x to its right and y to its top; then turned as the screen is.)
+	const dx = (sign * felt.x) / 9.81, dy = (sign * felt.y) / 9.81, angle = ((screen.orientation?.angle ?? window.orientation ?? 0) + 360) % 360;
+	// (`tilt`: down the screen is y's positive side.)
+	let tilt = angle === 90 ? [-dy, -dx] : angle === 180 ? [-dx, dy] : angle === 270 ? [dy, dx] : [dx, -dy];
+	const long = Math.hypot(...tilt);
+	if (long > DEVICE_PULL) tilt = tilt.map((part) => (part * DEVICE_PULL) / long);
+	// (A sensor's own trembling is not told.)
+	if (moving.felt && Math.hypot(tilt[0] - moving.felt[0], tilt[1] - moving.felt[1]) < 0.01) return;
+	moving.felt = tilt;
+	if (!moving.drag) sendMotion();
+}
+function followDevice(on, says = DEVICE_SAYS) {
+	device.on = on;
+	clearTimeout(device.timer);
+	window[on ? 'addEventListener' : 'removeEventListener']('devicemotion', feelDevice);
+	element('device-tilt').setAttribute('aria-pressed', String(on));
+	element('device-tilt').textContent = on ? '端末の傾きを使うのをやめる' : '端末の傾きを使う';
+	deviceHint.textContent = says;
+	if (!on) { moving.felt = null; sendMotion(); return; }
+	device.heard = false;
+	// (Where the sensor is not let through to the page, nothing ever comes.)
+	device.timer = setTimeout(() => { if (!device.heard) followDevice(false, 'この表示には、端末の傾きが届きません。'); }, 1500);
+}
+element('device-tilt').addEventListener('click', async () => {
+	if (device.on) { followDevice(false); return; }
+	if (typeof DeviceMotionEvent === 'undefined') { deviceHint.textContent = 'この端末では、傾きが分かりません。'; return; }
+	if (typeof DeviceMotionEvent.requestPermission === 'function') {
+		let leave = 'denied';
+		try { leave = await DeviceMotionEvent.requestPermission(); } catch { /* refused */ }
+		if (leave !== 'granted') { deviceHint.textContent = '傾きを使う許可がありません。'; return; }
+	}
+	followDevice(true);
+});
+
+// What is dissolved in the liquids (records 59 and 60): what a finger adds, the ready-made ways, and the indicator.
+const dyeing = { touch: 'tilt', solute: 'yellow', dark: false, dropping: false, last: null };
+const INDICATOR_HINTS = {
+	none: '指示薬が無いと、酸とアルカリは見えません。',
+	btb: 'BTB: 酸性は黄、中性は緑、アルカリ性は青。',
+	cabbage: '紫キャベツ: 酸性は赤、中性は紫、アルカリ性は青緑から黄。'
+};
+const showIndicator = () => { element('indicator-hint').textContent = INDICATOR_HINTS[tuning.indicator]; };
+const indicatorChoice = choices('indicator', [{ value: 'none', label: 'なし' }, { value: 'btb', label: 'BTB' }, { value: 'cabbage', label: '紫キャベツ' }], tuning.indicator, (value) => { tuning.indicator = value; showIndicator(); sendTuning(); });
+showIndicator();
+/** Acid and base show only by an indicator: the first one put in brings BTB with it. */
+function needIndicator() {
+	if (tuning.indicator !== 'none') return;
+	tuning.indicator = 'btb';
+	indicatorChoice.choose('btb');
+	showIndicator();
+	sendTuning();
+}
+const setTouch = (value) => { dyeing.touch = value; touchChoice.choose(value); canvas.classList.toggle('adding', value === 'add'); };
+const touchChoice = choices('touch', [{ value: 'tilt', label: '傾ける' }, { value: 'add', label: '足す' }], dyeing.touch, setTouch);
+choices('solute', [
+	{ value: 'yellow', label: '黄' }, { value: 'cyan', label: '青緑' }, { value: 'magenta', label: '赤紫' }, { value: 'sugar', label: '砂糖' },
+	{ value: 'acid', label: '酸' }, { value: 'base', label: 'アルカリ' }, { value: 'glowA', label: '光る液 A' }, { value: 'glowB', label: '光る液 B' }, { value: 'none', label: 'ぬく（触れた所）' }
+], dyeing.solute, (value) => { dyeing.solute = value; setTouch('add'); if (value === 'acid' || value === 'base') needIndicator(); if (value === 'glowA' || value === 'glowB') setDark(true); });
+/** A dark box: what shines is seen well, and a point that warms glows. */
+function setDark(value) {
+	if (dyeing.dark === value) return;
+	dyeing.dark = tuning.dark = value;
+	darkChoice.choose(value);
+	renderer?.setDark(value);
+	sendTuning();
+	dirty = true;
+}
+const darkChoice = choices('dark', [{ value: false, label: '明るい' }, { value: true, label: '暗い' }], dyeing.dark, setDark);
+const sendSolute = (what) => post({ type: 'solute', ...what });
+/** The indicator is in the water like the rest: what empties the box takes it out too, and so do the ways that are about dyes. */
+function dropIndicator() {
+	if (tuning.indicator === 'none') return;
+	tuning.indicator = 'none';
+	indicatorChoice.choose('none');
+	showIndicator();
+	sendTuning();
+}
+element('dye-halves').addEventListener('click', () => { dropIndicator(); sendSolute({ preset: 'halves' }); });
+element('dye-acidbase').addEventListener('click', () => { needIndicator(); sendSolute({ preset: 'acidbase' }); });
+element('dye-sugar').addEventListener('click', () => { dropIndicator(); sendSolute({ preset: 'sugar' }); });
+element('dye-glow').addEventListener('click', () => { dropIndicator(); setDark(true); sendSolute({ preset: 'glow' }); });
+element('dye-clear').addEventListener('click', () => { dropIndicator(); setDark(false); sendSolute({ clear: true }); });
+/** A drop of the chosen thing where the finger is: one every 5 mm of its way. */
+function pourAt(event) {
+	const at = millimetres(event);
+	if (dyeing.last && Math.hypot(at.x - dyeing.last.x, at.y - dyeing.last.y) < 5) return;
+	dyeing.last = at;
+	sendSolute({ name: dyeing.solute, at: { x: at.x / 1000, y: at.y / 1000, radius: 0.012 } });
+}
+
 // As in the lab, the vector from the box's centre to the pointer is the direction that becomes "down".
 function tiltFromPointer(event) {
 	const bounds = canvas.getBoundingClientRect();
@@ -3140,16 +3891,19 @@ function tiltFromPointer(event) {
 }
 canvas.addEventListener('pointerdown', (event) => {
 	canvas.setPointerCapture?.(event.pointerId);
+	if (dyeing.touch === 'add') { dyeing.dropping = true; dyeing.last = null; pourAt(event); return; }
 	moving.drag = tiltFromPointer(event);
 	sendMotion();
 });
 canvas.addEventListener('pointermove', (event) => {
+	if (dyeing.dropping) { pourAt(event); return; }
 	if (!moving.drag) return;
 	moving.drag = tiltFromPointer(event);
 	sendMotion();
 });
 for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 	canvas.addEventListener(type, () => {
+		dyeing.dropping = false;
 		if (!moving.drag) return;
 		if (moving.hold) moving.held = moving.drag;
 		moving.drag = null;
@@ -3193,6 +3947,7 @@ if (!globalThis.implicitPressure) {
 	sendPipes();
 	sendHeat();
 	sendWheel();
+	sendWeeds();
 	restart();
 }
 </script>

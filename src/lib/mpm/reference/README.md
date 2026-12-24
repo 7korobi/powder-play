@@ -185,3 +185,15 @@ The deterministic tests use absolute tolerances of `1e-12` for mass and
 double-precision test tolerances, not global error bounds. Momentum is expected
 to be conserved only when gravity is zero and no wall acts on a particle's
 stencil or motion; wall collisions intentionally remove normal momentum.
+
+## Implicit-pressure reference (T15)
+
+`implicit-pressure.ts` is a second reference, apart from the explicit step above: incompressible APIC on a
+staggered grid with several liquids, the pressure solved each step. The solver itself stays in
+`scripts/implicit-pressure/mac-apic.mjs`, which the prototype's page and checks read as one text; this entry
+re-exports it with the types in `mac-apic.d.mts`.
+
+`implicit-pressure.spec.ts` holds it to the acceptance of M6 (`docs/ROADMAP-MLS-MPM-MATERIALS.md`) in five
+scenes: every pressure solve ends within a relative residual of `1e-4`, the area under the liquid's surface
+stays within 2%, and a solve that stops short of the tolerance is counted in `stats.unconverged`. M6's separate
+measure of normalized divergence is not taken, and a step whose solve did not converge is not rolled back.

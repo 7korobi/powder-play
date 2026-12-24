@@ -18,7 +18,6 @@
 	} from '#lib/mpm/load-counter.js';
 	import type { MpmVector2 } from '#lib/mpm/reference/solver.js';
 	import {
-		SI_FLUID_COURANT_LIMIT,
 		SI_FLUID_EFFECTIVE_SOUND_SPEED_M_PER_S,
 		SI_FLUID_FIXED_STEP_SECONDS,
 		SI_FLUID_GRID,
@@ -57,6 +56,8 @@
 		isSiLiquidsProbeTrialComplete,
 		recommendSiLiquidsPacing,
 		siLiquidsMacrostepsPerUpdate,
+		siLiquidsStartPacing,
+		SI_LIQUIDS_COURANT_LIMIT,
 		SI_LIQUIDS_DEFAULT_PACING,
 		SI_LIQUIDS_RENDER_SCALES,
 		SI_LIQUIDS_TIME_SCALES,
@@ -128,6 +129,8 @@
 	let updateRate = $state<SiLiquidsUpdateRate>(SI_LIQUIDS_DEFAULT_PACING.updateRate);
 	let renderScale = $state<SiLiquidsRenderScale>(SI_LIQUIDS_DEFAULT_PACING.renderScale);
 	let timeScale = $state<SiLiquidsTimeScale>(SI_LIQUIDS_DEFAULT_PACING.timeScale);
+	/** What this device starts with (plan D3); an address leaves out what matches it. */
+	let startPacing = $state<SiLiquidsPacing>(SI_LIQUIDS_DEFAULT_PACING);
 	let canvasPixels = $state.raw({ width: 0, height: 0 });
 	let refreshRateHz = $state(0);
 	// Replaced wholesale on every sample.
@@ -215,9 +218,9 @@
 		// The pacing follows the device rather than the scene, so every scene link carries it.
 		return (
 			`?start=${start}&fill=${fill}&liquids=${liquids.join(',')}&particles=${refinement}&viscosity=${viscosity ? 1 : 0}` +
-			(updateRate === SI_LIQUIDS_DEFAULT_PACING.updateRate ? '' : `&rate=${updateRate}`) +
-			(renderScale === SI_LIQUIDS_DEFAULT_PACING.renderScale ? '' : `&scale=${renderScale}`) +
-			(timeScale === SI_LIQUIDS_DEFAULT_PACING.timeScale ? '' : `&speed=${timeScale}`)
+			(updateRate === startPacing.updateRate ? '' : `&rate=${updateRate}`) +
+			(renderScale === startPacing.renderScale ? '' : `&scale=${renderScale}`) +
+			(timeScale === startPacing.timeScale ? '' : `&speed=${timeScale}`)
 		);
 	}
 
@@ -542,6 +545,10 @@
 
 		const start = async (): Promise<void> => {
 			statusMessage = 'WebGPU パイプラインを作成しています。';
+			startPacing = siLiquidsStartPacing((query) => window.matchMedia(query).matches);
+			updateRate = startPacing.updateRate;
+			renderScale = startPacing.renderScale;
+			timeScale = startPacing.timeScale;
 			readSceneParameters(new URL(window.location.href).searchParams);
 			const scene = createSiLiquidsScene({
 				liquids: liquidIds,
@@ -563,7 +570,7 @@
 				canvas,
 				scene.particles,
 				scene.config,
-				{ ...cflBounds, courantLimit: SI_FLUID_COURANT_LIMIT },
+				{ ...cflBounds, courantLimit: SI_LIQUIDS_COURANT_LIMIT },
 				scene.solverOptions
 			);
 			if (disposed) {
@@ -728,7 +735,7 @@
 					cellSize: SI_FLUID_GRID.cellSize,
 					waveSpeedBound: bounds.waveSpeedBound,
 					currentVelocityBound: Math.max(bounds.velocityBound, latestVelocityBound),
-					courantLimit: bounds.courantLimit ?? SI_FLUID_COURANT_LIMIT,
+					courantLimit: bounds.courantLimit ?? SI_LIQUIDS_COURANT_LIMIT,
 					maxMicrosteps: SI_FLUID_MAX_MICROSTEPS_PER_BATCH,
 					allowPartialBatch: true,
 					gravityMagnitude,
@@ -1632,7 +1639,7 @@
 					</div>
 					<div>
 						<dt>CFL 上限</dt>
-						<dd>{SI_FLUID_COURANT_LIMIT}</dd>
+						<dd>{SI_LIQUIDS_COURANT_LIMIT}</dd>
 					</div>
 					<div>
 						<dt>壁の接線摩擦</dt>

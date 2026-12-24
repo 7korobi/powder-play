@@ -1,0 +1,5 @@
+# Cross-origin isolation for the implicit-pressure page alone: its threads share memory (SharedArrayBuffer).
+# The page takes nothing from other origins except its web fonts, which it asks for with CORS.
+/labs/implicit
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp

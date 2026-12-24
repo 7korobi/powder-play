@@ -253,18 +253,26 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const done = during.find((message) => message.type === 'bench' && message.done);
 	const parts = during.filter((message) => message.type === 'bench' && !message.done).map((message) => message.id);
 	const scenes = during.filter((message) => message.type === 'scene');
-	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag bubbles boil gas steam' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012 4480 4480 4480 4480', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
-	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box box box box box');
-	check('measurement reports twelve scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag bubbles boil gas steam');
+	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag bubbles boil gas steam weed' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012 4480 4480 4480 4480 4480', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
+	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box box box box box box');
+	check('measurement reports thirteen scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag bubbles boil gas steam weed');
 	if (done) {
-		const [rest, shake, rotating, hard, round, pump, wheel, bag, bubbles, boil, gas, steam] = done.results;
-		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360 && bubbles.updates === 360 && boil.updates === 480 && gas.updates === 360 && steam.updates === 480);
+		const [rest, shake, rotating, hard, round, pump, wheel, bag, bubbles, boil, gas, steam, weed] = done.results;
+		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360 && bubbles.updates === 360 && boil.updates === 480 && gas.updates === 360 && steam.updates === 480 && weed.updates === 480);
 		{
 			// Record 51: the last two scenes have an atmosphere, in a sealed box. Only the frames of the last tell of vapour, as mist by cell.
 			const gasAt = during.findIndex((message) => message.type === 'bench' && message.id === 'gas'), steamAt = during.findIndex((message) => message.type === 'bench' && message.id === 'steam');
-			const mists = during.slice(steamAt).filter((message) => message.type === 'frame' && message.mist);
+			const weedAt = during.findIndex((message) => message.type === 'bench' && message.id === 'weed');
+			const mists = during.slice(steamAt, weedAt).filter((message) => message.type === 'frame' && message.mist);
 			check('the scenes with an atmosphere run with one: the last one\'s frames carry its vapour as mist', gasAt > 0 && steamAt > gasAt && mists.length >= 3 && mists.every((message) => message.mist instanceof Uint8Array && message.mist.length === 1600) && !during.slice(0, steamAt).some((message) => message.type === 'frame' && message.mist) && gas.steps < 2 && steam.steps < 3,
 				`${mists.length} frames with mist; ${gas.steps.toFixed(2)} and ${steam.steps.toFixed(2)} steps an update`);
+		}
+		{
+			// Record 67: the last scene shakes three strands of seaweed. Only its frames carry strands, and it takes about the steps of the shake without them.
+			const reeds = during.filter((message) => message.type === 'frame' && message.weeds);
+			const firstReed = during.findIndex((message) => message.type === 'frame' && message.weeds), weedAnnounced = during.findIndex((message) => message.type === 'bench' && message.id === 'weed');
+			check('the last scene shakes three strands of seaweed', reeds.length >= 5 && firstReed > weedAnnounced && reeds.every((message) => message.weeds.length === 3 && message.weeds.every((strand) => strand.x.length === strand.y.length && strand.x.length > 8)) && Math.abs(weed.steps - shake.steps) < 0.2,
+				`${reeds.length} frames with strands of ${reeds[0]?.weeds[0].x.length} nodes; ${weed.steps.toFixed(2)} steps an update beside ${shake.steps.toFixed(2)}`);
 		}
 		// Record 29: the last scene is a bag of 45 mm on the floor, shaken as the box of `shake` is. Only its
 		// frames tell of a bag; it keeps its area, and takes little more than a step an update (the box of
@@ -308,6 +316,21 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	h.pass(300);
 	check('and runs it', h.simulation.state.n === 1600 && h.simulation.time > 0.2);
 }
+// (Record 63: the bag in the liquid is measured apart from the others, on the thread the page gives such a bag.)
+{
+	const h = harness({ stepCostMs: 2 });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.25 });
+	h.pass(100);
+	const before = h.sent.length;
+	h.receive({ type: 'bench', sunk: 'only' });
+	h.pass(30000);
+	const during = h.sent.slice(before), done = during.find((message) => message.type === 'bench' && message.done);
+	const parts = during.filter((message) => message.type === 'bench' && !message.done).map((message) => message.id);
+	const bags = during.filter((message) => message.type === 'frame' && message.bag).at(-1)?.bag;
+	check('asked for the bag in the liquid alone, the measurement warms up with it and reports it', parts.join(' ') === 'warm sunk' && Boolean(done) && done.results.map((result) => result.id).join(' ') === 'sunk' && done.results[0].updates === 360 && Boolean(bags?.around),
+		done ? `${done.results[0].steps.toFixed(2)} steps a pretend update, ${bags?.around?.particles} particles around the bag` : 'not done');
+}
+
 // 11. A new scene cancels the measurement.
 {
 	const h = harness({ stepCostMs: 2 });
@@ -353,7 +376,7 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	};
 	const { h, marks, done } = run(2);
 	const parts = marks.filter(({ message }) => !message.done).map(({ message }) => `${message.id}/${message.wait}`);
-	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'boil', 'gas', 'steam'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
+	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'boil', 'gas', 'steam', 'weed'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
 	check('and reports all three', Boolean(done) && done.paced === true && done.results.map((result) => `${result.id}/${result.wait}`).join(' ') === parts.slice(1).join(' '));
 	if (done) {
 		// At 2 ms a step the falling stream of the pump (up to five steps an update) is more than this device has time for.
@@ -445,8 +468,10 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	heavy.pass(3000);
 	check('automatic: it sleeps again once the work is light, and stays asleep', heavy.waits.polled - calm.polled === 0 && heavy.waits.slept - calm.slept > 500 && latest(heavy).waiting.polling === false, `${heavy.waits.polled - calm.polled} polls in the last 3 s, ${latest(heavy).steps.mean.toFixed(2)} steps`);
 
-	// Poked again and again soon after it fell asleep (a jolt one second into each sleep), the engine
-	// lets the calm last twice as long each time before it sleeps: two seconds, then four, eight, sixteen.
+	// Poked again and again soon after it fell asleep (one second into each sleep the cap cuts an update short),
+	// the engine lets the calm last twice as long each time before it sleeps: two seconds, then four, eight, sixteen.
+	/** As if the cap had cut the next update short (record 64: that, not reaching the cap, wakes the engine). */
+	const cutOnce = (h) => { const { update, stats } = h.simulation; h.simulation.update = (gravityAt) => { const steps = update(gravityAt); stats.clipped += 1; h.simulation.update = update; return steps; }; };
 	const poked = harness({ stepCostMs: 0.72, sleepFactor: 6 });
 	poked.receive({ type: 'tune', values: { capAutomatic: true } });
 	poked.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
@@ -454,7 +479,7 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	poked.pass(1000);
 	const awakeFor = [];
 	for (let round = 0; round < 4; round += 1) {
-		poked.receive({ type: 'kick' });
+		cutOnce(poked);
 		const from = poked.clock;
 		let polledOnce = false, asleepAt = null;
 		for (let passed = 0; passed < 60000 && asleepAt === null; passed += 8) {
@@ -466,9 +491,23 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 		awakeFor.push(asleepAt === null ? Infinity : (asleepAt - from) / 1000);
 		poked.pass(1000);
 	}
-	// The jolt itself is over in a third of a second; the rest is the calm the engine waits for.
+	// The cut itself is one update; the rest is the calm the engine waits for.
 	check('automatic: sleep that does not last is tried less and less often', awakeFor[0] > 2 && awakeFor[0] < 3 && [4, 8, 16].every((calm, index) => near(awakeFor[index + 1] - awakeFor[0], calm - 2, 0.2)),
-		`polled for ${awakeFor.map((seconds) => seconds.toFixed(2)).join(', ')} s after each jolt`);
+		`polled for ${awakeFor.map((seconds) => seconds.toFixed(2)).join(', ')} s after each cut`);
+
+	// Reaching the cap is not enough to poll for (record 64): a jolt that needs just the two steps it allows is slept through.
+	const jolted = harness({ stepCostMs: 0.72, sleepFactor: 6 });
+	jolted.receive({ type: 'tune', values: { capAutomatic: true } });
+	jolted.receive({ type: 'pace', running: true, speed: 1, awake: 'auto' });
+	jolted.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	jolted.pass(1000);
+	const cutBefore = jolted.simulation.stats.clipped, { update } = jolted.simulation;
+	let reached = 0, most = 0;
+	jolted.simulation.update = (gravityAt) => { const steps = update(gravityAt); if (steps >= 2) reached += 1; most = Math.max(most, steps); return steps; };
+	jolted.receive({ type: 'kick' });
+	jolted.pass(1200);
+	check('automatic: the cap reached but not cutting a step is slept through', jolted.waits.polled === 0 && reached > 3 && most === 2 && latest(jolted).cap === 2 && jolted.simulation.stats.clipped === cutBefore,
+		`${jolted.waits.polled} polls, ${reached} updates of two steps (most ${most}), cap ${latest(jolted).cap}, ${jolted.simulation.stats.clipped - cutBefore} updates cut`);
 
 	// A device that loses nothing by sleeping (1.4 ms a step either way, as a slow desktop): after a shake
 	// it goes back to sleep, although a still update takes more of its time than a phone could sleep through.
@@ -609,7 +648,7 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	h.pass(2000);
 	const showered = h.simulation.pipes.read(), shower = h.sent.findLast((message) => message.type === 'frame').flow;
 	check('an outlet switched to a shower reaches the solver, and the pump\'s rate still passes', showered.ports[1].spread === 0.47 && showered.ports[1].open === 0.2 && h.simulation.state.n + showered.pipes[0].held === 3200 && Math.abs(sum(shower.rates[1]) / 0.003 - 1) < 0.1, `${(sum(shower.rates[1]) * 1e4).toFixed(1)} out of 30 cm2/s`);
-	h.receive({ type: 'pipes', pipes: [{ flow: 0.003, capacity: 0, inlets: Array.from({ length: 9 }, () => ({ x: 0.1, y: 0.1, radius: 0.01 })), outlets: [] }] });
+	h.receive({ type: 'pipes', pipes: [{ flow: 0.003, capacity: 0, inlets: Array.from({ length: 11 }, () => ({ x: 0.1, y: 0.1, radius: 0.01 })), outlets: [] }] });
 	h.pass(50);
 	check('a pipe the solver refuses is reported, not thrown', h.sent.some((message) => message.type === 'failed' && /ports/.test(message.message)));
 }
@@ -983,6 +1022,14 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	h.receive({ type: 'pipes', pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: middle.x, y: middle.y, radius: 0.01 }], outlets: [{ x: 0.17, y: 0.17, radius: 0.01, spread: 0, open: 1 }] }] });
 	h.pass(300);
 	check('a port the bag lies over is told to rest', last().flow.resting[1] === true && last().flow.resting[2] === false && !failed());
+	// (Record 63: and it is told that it holds the bag; the page's checkbox turns that off.)
+	const holding = last().flow.holds.join();
+	h.receive({ type: 'tune', values: { mouths: false } });
+	h.pass(300);
+	const let_go = last().flow.holds.join();
+	h.receive({ type: 'tune', values: { mouths: true } });
+	h.pass(300);
+	check('a mouth that lies under the bag is told to hold it, and does not where the page says so', holding === '0,1,0' && let_go === '0,0,0' && last().flow.holds[1] === 1 && !failed(), `${holding} / ${let_go}`);
 	// The tank's pump told anew: the page's pipe stays beside it.
 	h.receive({ type: 'tank', way: 'in', flow: 0.001 });
 	h.pass(300);
@@ -1083,7 +1130,10 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.01, radius: 0.015, power: 400 }] });
 	h.pass(12000);
 	const hot = told(), misty = last();
-	check('boiled in the sealed box, the gas presses and is warm, water boils hotter, and the frames carry the vapour as mist by cell', hot.gas.gauge > 5000 && hot.gas.vapour > 0.5 && hot.gas.lift > 1 && hot.gas.celsius > 40 && misty.mist instanceof Uint8Array && misty.mist.length === 1600 && Math.max(...misty.mist) > 20 && misty.mist.subarray(0, 40).every((value) => value === 0 || value > 200) && !failed(),
+	// (The frames' mist holds what has just been too, record 61: at least the solver's own, cell by cell.)
+	const vapour = new Uint8Array(1600);
+	h.simulation.bodies.mist(vapour);
+	check('boiled in the sealed box, the gas presses and is warm, water boils hotter, and the frames carry the vapour as mist by cell', hot.gas.gauge > 5000 && hot.gas.vapour > 0.5 && hot.gas.lift > 1 && hot.gas.celsius > 40 && misty.mist instanceof Uint8Array && misty.mist.length === 1600 && Math.max(...misty.mist) > 20 && vapour.every((value, c) => misty.mist[c] >= value) && vapour.subarray(0, 40).every((value) => value === 0 || value > 200) && !failed(),
 		`${(hot.gas.gauge / 1000).toFixed(1)} kPa over the atmosphere at ${hot.gas.celsius.toFixed(0)} C; ${hot.gas.vapour.toFixed(1)} particles' worth of vapour; water boils at ${(100 + hot.gas.lift).toFixed(1)} C; the mist's most is ${Math.max(...misty.mist)} of 255`);
 	// The lid, opened while the box runs, with the point taken away. (With the point still at work the water, hotter than it can be in the
 	// open, boils over at once: the liquid it throws up lies against the upper wall and the gas under it stays shut in for some seconds.)
@@ -1127,6 +1177,193 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	h.receive({ ...water, bag: { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, immersed: true, liquid: 'oil' } });
 	h.pass(1100);
 	check('with a bag in the box the reports tell of no gas', h.simulation.options.atmosphere === 101325 && told().gas === null && last().mist === undefined && !failed());
+}
+
+// 30. What is dissolved (records 59 and 60): the page's drops and ready-made ways reach the solver, and the frames
+// carry a colour by particle only while something shows.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const frames = () => h.sent.filter((message) => message.type === 'frame');
+	/** The mean colour and strength of the particles `pick` chooses. */
+	const mean = (pick) => {
+		const { dye } = last(), { n, x, y, kind } = h.simulation.state, sum = [0, 0, 0, 0];
+		let count = 0;
+		for (let p = 0; p < n; p += 1) if (pick(x[p], y[p], h.simulation.kinds[kind[p]].name)) { for (let a = 0; a < 4; a += 1) sum[a] += dye[4 * p + a] / 255; count += 1; }
+		return count ? sum.map((value) => value / count) : null;
+	};
+	h.receive({ type: 'tune', values: {} });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(300);
+	check('a box with nothing dissolved sends no colours', frames().every((message) => message.dye === undefined) && !h.simulation.solutes.on);
+	h.receive({ type: 'solute', preset: 'halves' });
+	const yellow = mean((x, y, name) => name === 'water' && x < 0.1), cyan = mean((x, y, name) => name === 'water' && x >= 0.1), oil = mean((x, y, name) => name === 'oil'), syrup = mean((x, y, name) => name === 'syrup' && x < 0.1);
+	check('yellow on the left and cyan on the right of the water, shown at once; oil takes none, syrup keeps some of its own', last().dye.length === 4 * h.simulation.state.n && yellow[0] > 0.9 && yellow[2] < 0.1 && cyan[0] < 0.1 && cyan[2] > 0.8 && oil.every((value) => value === 0) && syrup[3] < yellow[3] - 0.1,
+		`water left ${yellow.map((value) => value.toFixed(2)).join(' ')}, right ${cyan.map((value) => value.toFixed(2)).join(' ')}`);
+	h.receive({ type: 'solute', name: 'magenta', at: { x: 0.03, y: 0.07, radius: 0.012 } });
+	const red = mean((x, y, name) => name === 'water' && Math.hypot(x - 0.03, y - 0.07) <= 0.012);
+	check('magenta dropped on yellow makes red, as paint does', red !== null && red[0] > 0.8 && red[1] < 0.15 && red[2] < 0.1, red ? red.map((value) => value.toFixed(2)).join(' ') : 'no particle there');
+	h.receive({ type: 'solute', name: 'none', at: { x: 0.03, y: 0.07, radius: 0.012 } });
+	const gone = mean((x, y, name) => name === 'water' && Math.hypot(x - 0.03, y - 0.07) <= 0.012);
+	check('taking out at a place leaves the liquid its own colour there', gone !== null && gone[3] === 0);
+	h.receive({ type: 'solute', clear: true });
+	check('taking everything out ends the colours and the solver\'s work on them', last().dye === undefined && !h.simulation.solutes.on);
+	h.receive({ type: 'tune', values: { indicator: 'btb' } });
+	const neutral = mean((x, y, name) => name === 'water');
+	check('an indicator colours the water at once, green while neither acid nor base', neutral[1] > 0.55 && neutral[0] < 0.3 && neutral[2] < 0.45);
+	h.receive({ type: 'solute', preset: 'acidbase' });
+	const acid = mean((x, y, name) => name === 'water' && x < 0.1), base = mean((x, y, name) => name === 'water' && x >= 0.1);
+	check('BTB: acid shows yellow, base blue', acid[0] > 0.85 && acid[2] < 0.2 && base[2] > 0.55 && base[0] < 0.2);
+	h.receive({ type: 'tune', values: { indicator: 'cabbage' } });
+	const sour = mean((x, y, name) => name === 'water' && x < 0.1);
+	check('red cabbage: acid shows red', sour[0] > 0.75 && sour[1] < 0.3);
+	h.receive({ type: 'tune', values: { indicator: 'none' } });
+	const bare = mean((x, y, name) => name === 'water' && x < 0.1);
+	check('without an indicator acid and base do not show', bare[3] === 0);
+	h.receive({ type: 'solute', preset: 'sugar' });
+	const above = () => { const { n, y } = h.simulation.state, v = h.simulation.solutes.values('sugar'); let s = 0, ns = 0, w = 0, nw = 0; for (let p = 0; p < n; p += 1) { if (h.simulation.kinds[h.simulation.state.kind[p]].name !== 'water') continue; if (v[p] > 0.5) { s += y[p]; ns += 1; } else { w += y[p]; nw += 1; } } return [s / ns, w / nw, ns / (ns + nw)]; };
+	const [top, under, share] = above();
+	h.pass(8000);
+	const [sunk, risen] = above();
+	check('the sugar way sweetens the upper half of the water, which then goes down through the rest of it', Math.abs(share - 0.5) < 0.1 && top > under && sunk < risen, `the sweet half from ${(1000 * top).toFixed(0)} to ${(1000 * sunk).toFixed(0)} mm, the rest from ${(1000 * under).toFixed(0)} to ${(1000 * risen).toFixed(0)} mm`);
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(100);
+	check('a new scene starts with nothing dissolved', !h.simulation.solutes.on && last().dye === undefined);
+}
+
+// 33. The box's light (record 65): by cell, what shines where two liquids that shine on meeting are together, and where
+// a point warms; then the same spread around. Nothing is sent while nothing shines.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+	h.pass(100);
+	check('a box where nothing shines sends no light', h.sent.filter((message) => message.type === 'frame').every((message) => message.light === undefined));
+	h.receive({ type: 'solute', name: 'glowA', at: { x: 0.05, y: 0.07, radius: 0.012 } });
+	h.pass(100);
+	check('one of the two alone does not shine, and tints what holds it', last().light === undefined && last().dye.some((value, index) => index % 4 === 3 && value > 40));
+	h.receive({ type: 'solute', preset: 'glow' });
+	h.pass(2000);
+	const light = last().light, cell = (x, y) => { const c = 40 * Math.floor(y / 0.005) + Math.floor(x / 0.005); return light ? Array.from(light.slice(4 * c, 4 * c + 4)) : [0, 0, 0, 0]; };
+	const met = Math.max(...[0.0975, 0.1025].flatMap((x) => [0.03, 0.05, 0.07].map((y) => cell(x, y)[0]))), apart = Math.max(cell(0.02, 0.05)[0], cell(0.18, 0.05)[0]);
+	check('left and right of the box hold one each: where they have met it shines, and light is spread around', Boolean(light) && light.length === 6400 && met > 40 && apart === 0 && cell(0.085, 0.05)[2] > 0 && light.every((value, index) => index % 2 === 0 || value === 0),
+		light ? `at the middle ${met}, far from it ${apart}, around 15 mm off ${cell(0.085, 0.05)[2]}` : 'no light');
+	h.receive({ type: 'solute', clear: true });
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.02, radius: 0.012, power: 400 }] });
+	h.pass(100);
+	check('a point that warms does not glow in a bright box', last().light === undefined);
+	h.receive({ type: 'tune', values: { dark: true } });
+	h.pass(100);
+	const warm = last().light;
+	const at = (x, y, k) => warm[4 * (40 * Math.floor(y / 0.005) + Math.floor(x / 0.005)) + k];
+	check('a point that warms glows where it stands, in the warm part alone', Boolean(warm) && at(0.1, 0.02, 1) > 230 && at(0.1, 0.02, 3) > 100 && at(0.1, 0.1, 1) === 0 && warm.every((value, index) => index % 2 === 1 || value === 0),
+		warm ? `at the point ${at(0.1, 0.02, 1)} (around ${at(0.1, 0.02, 3)}), 80 mm above ${at(0.1, 0.1, 1)}` : 'no light');
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.02, radius: 0.012, power: -400 }] });
+	h.pass(100);
+	check('a point that cools does not', last().light === undefined);
+}
+
+// 31. The mist on the picture (record 61): the vapour there is, and what has just been, fading.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	h.receive({ type: 'tune', values: { atmosphere: 101325, sealed: true } });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.02, radius: 0.02, power: 300 }] });
+	h.pass(6000);
+	const own = new Uint8Array(1600);
+	h.simulation.bodies.mist(own);
+	const shown = last().mist;
+	check('the frames carry as mist the vapour there is, and what has just been', Boolean(shown) && own.every((value, c) => shown[c] >= value) && shown.some((value, c) => value > own[c] + 2),
+		shown ? `${shown.filter((value) => value > 1).length} cells shown, ${own.filter((value) => value > 1).length} with vapour now` : 'no mist');
+	h.receive({ type: 'heat', heat: [] });
+	h.pass(8000);
+	// (Water left hotter than it can boil at goes on giving a little vapour: what has faded is the rest.)
+	const left = new Uint8Array(1600), later = last().mist;
+	h.simulation.bodies.mist(left);
+	check('and what has been fades: seconds after the point is gone the picture holds only the vapour there is', !later || left.every((value, c) => later[c] >= value && later[c] - value <= 3), later ? `the most shown ${Math.max(...later)}, the most there is ${Math.max(...left)}` : 'no mist');
+}
+
+// 32. The faucet and the drain (record 62), as the page sends them: in their own places after the three pumps'.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const nothing = { flow: 0, capacity: 0, inlets: [], outlets: [] };
+	const pump = { flow: 0, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01, spread: 0.15, open: 0.15, up: true }] };
+	const tap = { flow: 0.003, capacity: 0, source: 'water', paint: { yellow: 1 }, inlets: [], outlets: [{ x: 0.1, y: 0.188, radius: 0.008 }] };
+	const sink = { flow: 0.002, capacity: 0, sink: true, inlets: [{ x: 0.17, y: 0.012, radius: 0.01 }], outlets: [] };
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.5 });
+	h.receive({ type: 'pipes', pipes: [pump, nothing, nothing, tap, sink] });
+	h.pass(3000);
+	const told = h.simulation.pipes.read(), frame = last(), sum = (rates) => rates.reduce((total, rate) => total + rate, 0);
+	check('the pipes the page sends with a faucet and a drain are taken: ports after the pump\'s, empty places without any', told.ports.length === 4 && !told.ports[2].inlet && told.ports[3].inlet && told.ports[1].up && frame.flow.rates.length === 4 && !h.sent.some((message) => message.type === 'failed'));
+	check('the frames tell the page what the faucet and the drain pass, and the poured colour', Math.abs(sum(frame.flow.rates[2]) - 0.003) < 0.0002 && Math.abs(sum(frame.flow.rates[3]) - 0.002) < 0.0002 && Boolean(frame.dye) && frame.dye.length === 4 * h.simulation.state.n && told.made > 1000,
+		`${(sum(frame.flow.rates[2]) * 1e4).toFixed(1)} poured, ${(sum(frame.flow.rates[3]) * 1e4).toFixed(1)} taken, ${told.made} made`);
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.5 });
+	h.pass(1000);
+	check('a new scene starts with the faucet and the drain at work again', h.simulation.pipes.read().made > 200 && h.simulation.pipes.read().drained > 100 && !h.sent.some((message) => message.type === 'failed'));
+}
+
+// 34. The small things of the heat (record 66): the page's settings reach the solver, the frames tell the room's
+// temperature beside the particles', and the measurement keeps every one of them off.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const asked = { ambient: 35, membraneHeat: 0.002, steamEscapes: true, lowBoil: true, gasHeat: true, walls: 0.002 };
+	const holds = (options, wanted) => Object.entries(wanted).every(([name, value]) => options[name] === value);
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	h.pass(100);
+	const plain = { ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false };
+	check('as the page starts, nothing of record 66 is on', holds(h.simulation.options, plain));
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.02, radius: 0.02, power: 100 }] });
+	h.pass(500);
+	h.receive({ type: 'heat', heat: [] });
+	h.pass(100);
+	const before = h.simulation.heat.read().mean;
+	h.receive({ type: 'tune', values: asked });
+	h.pass(100);
+	check('the page\'s room, membrane, vapour, boiling point and gas settings reach the solver while it runs', holds(h.simulation.options, asked));
+	check('the frames tell the room\'s temperature with the particles\'', last().room === 35 && last().warmth instanceof Uint8Array && Math.abs(h.simulation.heat.read().mean - before) < 1,
+		`room ${last().room}, mean ${before.toFixed(1)} -> ${h.simulation.heat.read().mean.toFixed(1)} C`);
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5 });
+	h.pass(100);
+	check('a new scene starts with them', holds(h.simulation.options, asked));
+	h.receive({ type: 'bench' });
+	h.pass(20);
+	check('the measurement keeps them all off', holds(h.simulation.options, { ...plain, walls: 0 }));
+}
+
+// 35. Strands of seaweed (record 67): the roots the page asks for reach the solver, the frames carry the strands, and a bag rests them.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const water = { type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.7 };
+	const roots = [0.06, 0.1, 0.14].map((x) => ({ x, y: 0.004, length: 0.08 }));
+	h.receive(water);
+	h.pass(200);
+	check('without strands the frames tell of none', !last().weeds && h.simulation.weeds.read().length === 0);
+	h.receive({ type: 'weeds', weeds: roots });
+	h.pass(1500);
+	const strands = last().weeds ?? [];
+	check('the strands the page asks for stand on their roots, and the frames carry their nodes', strands.length === 3 && strands.every((strand, k) => strand.x instanceof Float32Array && strand.x.length === strand.y.length && strand.x.length > 8 && Math.abs(strand.x[0] - roots[k].x) < 1e-6 && Math.abs(strand.y[0] - 0.004) < 1e-6 && strand.y.at(-1) > 0.05),
+		`${strands.length} strands, tips ${strands.map((strand) => (strand.y.at(-1) * 1000).toFixed(0)).join(' / ')} mm high`);
+	h.receive({ type: 'weeds', weeds: [roots[0], { x: 0.17, y: 0.1, length: 0.04 }, roots[2]] });
+	h.pass(100);
+	const moved = last().weeds?.[1];
+	check('a root the page moves takes its strand with it, at the new length', Boolean(moved) && Math.abs(moved.x[0] - 0.17) < 1e-6 && Math.abs(moved.y[0] - 0.1) < 1e-6 && moved.x.length === 6, moved ? `${moved.x.length} nodes from ${(moved.x[0] * 1000).toFixed(0)}, ${(moved.y[0] * 1000).toFixed(0)}` : 'no strand');
+	h.receive(water);
+	h.pass(200);
+	check('a new scene starts with them', last().weeds?.length === 3);
+	h.receive({ ...water, bag: { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, immersed: true, liquid: 'oil' } });
+	h.receive({ type: 'weeds', weeds: roots });
+	h.pass(200);
+	check('with a bag none are laid or shown', !last().weeds && h.simulation.weeds.read().length === 0 && !h.sent.some((message) => message.type === 'failed'));
+	h.receive(water);
+	h.pass(200);
+	check('and without it they are back', last().weeds?.length === 3);
+	h.receive({ type: 'weeds', weeds: [] });
+	h.pass(100);
+	check('asked for none, they are gone', !last().weeds && h.simulation.weeds.read().length === 0);
 }
 
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);

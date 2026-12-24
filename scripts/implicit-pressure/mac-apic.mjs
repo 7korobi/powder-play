@@ -46,8 +46,8 @@ const CAPACITY = FINE * FINE;
 /** The area one particle stands for. */
 const AREA = SPACING * SPACING;
 /** Pipes and their ports (see `pipes` in `build`): how many the box holds, and how many cells one port may cover. */
-const MOST_PIPES = 4;
-const MOST_PORTS = 8;
+const MOST_PIPES = 6;
+const MOST_PORTS = 10;
 const PORT_CELLS = 192;
 const MOST_KINDS = 6;
 const INVERTED_TILT = 0.005;
@@ -61,8 +61,8 @@ const LIQUIDS = {
 	// (`latent`: the heat a particle at its boiling point takes to become vapour, as the kelvin it would warm the
 	// liquid by. Water's own: 2,260 kJ/kg over 4.19 kJ/kg K. Record 40.)
 	// (`wisp`: with an atmosphere, the small particle its vapour goes on as where there is too little for a body of gas. Record 45.)
-	water: { density: 998.2, viscosity: 0, expansion: 0.0003, boil: 100, vapour: 'steam', latent: 540, wisp: 'steamWisp' },
-	syrup: { density: 1400, viscosity: 15, expansion: 0.0004, boil: 105, vapour: 'syrupSteam', latent: 540, wisp: 'syrupSteamWisp' },
+	water: { density: 998.2, viscosity: 0, expansion: 0.0003, boil: 100, vapour: 'steam', latent: 540, wisp: 'steamWisp', dissolves: true },
+	syrup: { density: 1400, viscosity: 15, expansion: 0.0004, boil: 105, vapour: 'syrupSteam', latent: 540, wisp: 'syrupSteamWisp', dissolves: true },
 	// Gases (record 37): particles like a liquid's, a tenth as dense as water. Lighter still costs steps and buys nothing to see.
 	air: { density: 100, viscosity: 0, gas: true },
 	// (`liquid`: what the gas turns back into when it cools. Each liquid that boils has a vapour of its own, so that
@@ -77,6 +77,19 @@ const LIQUIDS = {
 	steamWisp: { density: 100, viscosity: 0, gas: true, of: 'water' },
 	syrupSteamWisp: { density: 100, viscosity: 0, gas: true, of: 'syrup' }
 };
+/**
+ * What a particle can carry besides its warmth (record 59): an amount from 0 to 1 that moves with the particle and
+ * evens out with the particles around it, in the liquids that dissolve it (`dissolves`). A box carries none until one
+ * is put in (`solutes.set`, or a pipe's `paint`); until then none of it runs and the box computes what it did, bit for bit.
+ *   cyan, magenta, yellow: dyes, as paints that take light away. acid, base: they cancel where they meet, and give heat.
+ *   sugar: makes the liquid heavier and thicker. glowA, glowB: two liquids that shine where they meet.
+ */
+const SOLUTES = ['cyan', 'magenta', 'yellow', 'acid', 'base', 'sugar', 'glowA', 'glowB'];
+const MOST_SOLUTES = SOLUTES.length;
+const SOLUTE_FIELDS = SOLUTES.map((_, q) => `solute${q}`);
+/** What a whole measure of sugar does: by how much heavier, and (at its fourth power) by how many Pa s thicker. */
+const SUGAR_DENSE = 0.4;
+const SUGAR_THICK = 15;
 /** Heat (record 38): how many points warm or cool the box, how cold and how hot a liquid can get (degrees Celsius), and the heat of a gas particle next to a liquid's. */
 const MOST_HEATERS = 4;
 const COLDEST = 0;
@@ -202,6 +215,19 @@ function defaults() {
 		conduction: 1e-5,
 		cooling: 0,
 		walls: 0,
+		/** Heat through a bag's membrane (record 66; see `passMembrane`): the speed in m/s at which it crosses. 0: the membrane passes none, as before. */
+		membraneHeat: 0,
+		/**
+		 * Record 66, each off as before. `steamEscapes`: in a box that is not sealed, vapour that has reached the open air
+		 * (without an atmosphere: the wall above) leaves and does not come back, so the box loses the liquid it was.
+		 * `lowBoil`: with an atmosphere, the boiling point follows the pressure itself, so that under a thinner air water
+		 * boils cooler; otherwise it is 100 degrees at whatever atmosphere is chosen. `gasHeat`: what a sealed body of gas
+		 * takes from the liquid to warm the liquid loses (and the other way round), and the gas of a sealed box warms as
+		 * the liquid squeezes it.
+		 */
+		steamEscapes: false,
+		lowBoil: false,
+		gasHeat: false,
 		/** Boiling (record 39): a liquid that reaches its boiling point turns into its vapour, particle by particle. */
 		boiling: true,
 		/** How much of a liquid's own latent heat a particle takes to boil (record 40): 1 is the liquid's own; less boils sooner and harder. */
@@ -232,6 +258,16 @@ function defaults() {
 		airBubble: 64,
 		/** Round places in the liquid that start empty (record 42, for trials): [{ x, y, radius }] in metres. In the box only. */
 		pockets: [],
+		/**
+		 * What is dissolved in the liquids (record 59; see `SOLUTES`). `partSpread`: how fast it passes between cells
+		 * (m^2/s); `partEven`: how fast the particles of a cell drift to its mean (1/s); `neutralHeat`: the kelvins a
+		 * particle warms by as a whole measure of acid and of base cancel in it; `glowRate`: how fast two liquids that
+		 * shine where they meet use each other up (1/s).
+		 */
+		partSpread: 1e-6,
+		partEven: 4,
+		neutralHeat: 13.6,
+		glowRate: 0.1,
 		/** Closest two particles may sit, as a fraction of the spacing (the lab's liquidSeparationDistance); 0 turns it off. */
 		separation: 0.9,
 		/** Fraction of a pair's overlap removed per 1/120 s update (the lab's liquidSeparationStrength). */
@@ -247,10 +283,17 @@ function defaults() {
 		 * Fewer than 3 leaves the cells still pulling after the last solve for the next step to let go.
 		 */
 		releaseRounds: 3,
+		/**
+		 * With a bag in the liquid: a port of the liquid around that the membrane lies across acts on the membrane, an
+		 * inlet holding it to the mouth and an outlet pushing the bag off it (record 63). false leaves the port to rest.
+		 */
+		mouths: true,
 		/** 'mic' (modified incomplete Cholesky) or 'jacobi' (diagonal scaling, about six times the iterations). */
 		preconditioner: 'mic',
 		/** Residual of the pressure solve relative to its right-hand side. */
 		tolerance: 1e-4,
+		/** The most iterations a pressure solve takes. One that ends there above `tolerance` is counted in `stats.unconverged`. */
+		maxIterations: 600,
 		/**
 		 * Residual at which the solves stop that only find out which cells pull (see `releaseRounds`); the
 		 * solve after them runs to `tolerance`. At or below `tolerance`, every solve is accurate, as in records 14 to 16.
@@ -306,10 +349,12 @@ function build(memory = null) {
 
 	/** The particles: `n` of them are in use. A handle shows them as arrays of that length (see `start`). */
 	const particle = () => take(Float64Array, CAPACITY);
+	// (What is dissolved, record 59: an array a part. Only the thread that simulates reads them.)
+	const soluteArrays = () => Object.fromEntries(SOLUTE_FIELDS.map((field) => [field, new Float64Array(CAPACITY)]));
 	const particles = {
 		n: 0, x: particle(), y: particle(), vx: particle(), vy: particle(),
 		cux: particle(), cuy: particle(), cvx: particle(), cvy: particle(),
-		kind: take(Uint8Array, CAPACITY), density: particle(), viscosity: particle(), warmth: particle()
+		kind: take(Uint8Array, CAPACITY), density: particle(), viscosity: particle(), warmth: particle(), ...soluteArrays()
 	};
 
 	/**
@@ -416,8 +461,17 @@ function build(memory = null) {
 	const system = { slot: place(), list: place(), west: place(), east: place(), south: place(), north: place(), kw: entry(), ke: entry(), ks: entry(), kn: entry(), dg: entry(), b: entry(), x: entry(), r: entry(), z: entry(), d: entry(), q: entry(), factor: entry(), lw: entry(), ls: entry() };
 	const corners = { shear: take(Float64Array, (N + 1) * (N + 1)), filling: take(Float64Array, (N + 1) * (N + 1)), txy: take(Float64Array, (N + 1) * (N + 1)) };
 	const fine = { fill: take(Float64Array, FINE * FINE), mass: take(Float64Array, FINE * FINE) };
-	const stats = { steps: 0, iterations: 0, solves: 0, released: 0, maxIterations: 0, unconverged: 0, worstResidual: 0, viscousStages: 0 };
-	const spent = { transfer: 0, viscosity: 0, pressure: 0, advect: 0, separate: 0, heat: 0 };
+	// (`clipped`: updates whose last step `stepsAtMost` made longer than the liquid's speed allows: record 64.)
+	const stats = { steps: 0, clipped: 0, iterations: 0, solves: 0, released: 0, maxIterations: 0, unconverged: 0, worstResidual: 0, viscousStages: 0 };
+	const spent = { transfer: 0, viscosity: 0, pressure: 0, advect: 0, separate: 0, heat: 0, solutes: 0 };
+	/**
+	 * What is dissolved (record 59; see `exchangeSolutes`). `live`: the places in `SOLUTES` of those the box carries. `held`:
+	 * by cell, what particles that have boiled away left there, for the liquid that comes (one set for each liquid).
+	 */
+	const solutes = {
+		live: [], at: new Int16Array(CAPACITY), sum: new Float64Array(N * N * MOST_SOLUTES), room: new Float64Array(N * N), gain: new Float64Array(N * N * MOST_SOLUTES),
+		held: [new Float64Array(N * N * MOST_SOLUTES), new Float64Array(N * N * MOST_SOLUTES)]
+	};
 
 	/**
 	 * The outer wall as the loops read it, filled in by `shapeWall` when a simulation starts. `uOpen` and
@@ -457,7 +511,7 @@ function build(memory = null) {
 		U: faces(N + 1, N), V: faces(N, N + 1),
 		cells: { fill: cell(), mass: cell(), viscosity: cell(), count: cell(), density: cell(), distance: cell(), fluid: take(Uint8Array, N * N), held: take(Uint8Array, N * N), loose: take(Uint8Array, N * N), kinds: take(Uint8Array, N * N), kindsAcross: take(Uint8Array, N * N), mixed: take(Uint8Array, N * N), port: take(Uint8Array, N * N), rhs: cell(), p: cell(), diagonal: cell(), normal: cell(), txx: cell(), tyy: cell() },
 		fine: { fill: take(Float64Array, FINE * FINE), mass: take(Float64Array, FINE * FINE) },
-		particles: { n: 0, x: particle(), y: particle(), vx: particle(), vy: particle(), cux: particle(), cuy: particle(), cvx: particle(), cvy: particle(), kind: take(Uint8Array, CAPACITY), density: particle(), viscosity: particle(), warmth: particle() },
+		particles: { n: 0, x: particle(), y: particle(), vx: particle(), vy: particle(), cux: particle(), cuy: particle(), cvx: particle(), cvy: particle(), kind: take(Uint8Array, CAPACITY), density: particle(), viscosity: particle(), warmth: particle(), ...soluteArrays() },
 		/** The shares of the faces and cells that lie outside the membrane (see `shapeAround`). */
 		uOpen: new Float64Array(uFaces), vOpen: new Float64Array(vFaces), uPerOpen: new Float64Array(uFaces), vPerOpen: new Float64Array(vFaces), inside: new Uint8Array(N * N), room: new Float64Array(N * N),
 		/** For the filling of the cells that look across the membrane (`fillAround`). */
@@ -1446,6 +1500,13 @@ function build(memory = null) {
 	 */
 	const BAG_CREEP = 0.0005;
 	/**
+	 * Record 63. The pressure an inlet holds the membrane with and the one an outlet pushes it with (Pa): each on the
+	 * length of membrane that lies across the mouth, so that a mouth of 8 mm holds up to 48 N per metre of depth
+	 * and pushes with up to 24. A node is pushed no faster than BAG_PUSHED, and the inlet's damper reaches its most
+	 * at BAG_GRIP (m/s).
+	 */
+	const BAG_SUCK = 3000, BAG_BLOW = 1500, BAG_PUSHED = 0.3, BAG_GRIP = 0.1;
+	/**
 	 * The drag that stands for the friction is reckoned with how fast a node slid before. Where a node then
 	 * slides more than this many times faster, the friction came out that many times stronger than its most:
 	 * the step is solved over with the drag reckoned anew (`bagSlips`).
@@ -2061,6 +2122,82 @@ function build(memory = null) {
 	}
 
 	/**
+	 * Record 63. What the ports of the liquid around do to a membrane that lies across their mouths, as part of the
+	 * membrane's own step (within half a cell of the mouth). An inlet holds those nodes to its middle along the
+	 * membrane's normal, as a spring with its damper, so that the membrane may still slide or roll along the mouth;
+	 * an outlet pushes them towards the side the bag lies on. Both act only while the pipe's pump runs.
+	 *   A mouth that lies wholly within the membrane has no node near it: then the same force, as on a length of
+	 * membrane as long as the mouth is wide, acts on the bag as a whole, shared among its nodes.
+	 */
+	function gripMouths(dt) {
+		const { n, at, band, ahead, x, y, fromX, fromY, rest } = bag, mass = bag.mass;
+		for (let m = 0; m < ports.count; m += 1) {
+			ports.gripped[m] = 0;
+			if (!options.mouths || ports.bag[m] || !(pipes.flow[ports.pipe[m]] > 0)) continue;
+			const cx = ports.x[m], cy = ports.y[m], reach = ports.radius[m] + 0.5 * H, inlet = ports.inlet[m] === 1;
+			// (Towards the side the bag's middle lies on; a bag right over the mouth is pushed straight out from it.)
+			let ux = bag.middleX - cx, uy = bag.middleY - cy;
+			const away = Math.hypot(ux, uy), outward = !(away > 0.5 * reach);
+			if (!outward) { ux /= away; uy /= away; }
+			let touching = 0;
+			for (let k = 0; k < n; k += 1) {
+				const dx = x[k] - cx, dy = y[k] - cy, far = Math.hypot(dx, dy);
+				if (far > reach) continue;
+				const q = at[k];
+				ports.gripped[m] = inlet ? 1 : 2;
+				touching += 1;
+				if (inlet) {
+					const next = k + 1 < n ? k + 1 : 0, last = k > 0 ? k - 1 : n - 1;
+					let nx = y[next] - y[last], ny = x[last] - x[next];
+					const long = Math.hypot(nx, ny) || 1;
+					nx /= long; ny /= long;
+					const most = BAG_SUCK * rest, spring = most / reach, off = dx * nx + dy * ny;
+					const speed = Math.abs(fromX[k] * nx + fromY[k] * ny), drag = most / Math.max(BAG_GRIP, speed);
+					const hold = dt * drag + dt * dt * spring;
+					band[q * BAND] += hold * nx * nx; band[(q + 1) * BAND + 1] += hold * nx * ny; band[(q + 1) * BAND] += hold * ny * ny;
+					ahead[q] -= dt * spring * off * nx; ahead[q + 1] -= dt * spring * off * ny;
+				} else {
+					const px = outward ? dx / (far || 1) : ux, py = outward ? dy / (far || 1) : uy;
+					if (!(fromX[k] * px + fromY[k] * py < BAG_PUSHED)) continue;
+					const most = BAG_BLOW * rest, drag = (dt * most) / BAG_PUSHED;
+					band[q * BAND] += drag * px * px; band[(q + 1) * BAND + 1] += drag * px * py; band[(q + 1) * BAND] += drag * py * py;
+					ahead[q] += dt * most * px; ahead[q + 1] += dt * most * py;
+				}
+			}
+			if (touching > 0 || !within(cx, cy)) continue;
+			ports.gripped[m] = inlet ? 1 : 2;
+			const most = ((inlet ? BAG_SUCK : BAG_BLOW) * 2 * ports.radius[m]) / n;
+			if (inlet) {
+				// The bag's middle is held to the mouth's by a spring that pulls no harder than `most`.
+				const offX = cx - bag.middleX, offY = cy - bag.middleY, far = Math.hypot(offX, offY), pull = most / Math.max(reach, far), fx = pull * offX, fy = pull * offY;
+				for (let k = 0; k < n; k += 1) {
+					const q = at[k], drag = (dt * most) / Math.max(BAG_GRIP, Math.hypot(fromX[k], fromY[k]));
+					band[q * BAND] += drag; band[(q + 1) * BAND] += drag;
+					ahead[q] += dt * fx; ahead[q + 1] += dt * fy;
+				}
+			} else {
+				// Out of the mouth's way: towards the side its middle lies on, or up if it lies right over the mouth.
+				let px = ux, py = uy;
+				if (outward) { const down = Math.hypot(job[J_GX], job[J_GY]) || 1; px = -job[J_GX] / down; py = -job[J_GY] / down; }
+				for (let k = 0; k < n; k += 1) {
+					if (!(fromX[k] * px + fromY[k] * py < BAG_PUSHED)) continue;
+					const q = at[k], drag = (dt * most) / BAG_PUSHED;
+					band[q * BAND] += drag * px * px; band[(q + 1) * BAND + 1] += drag * px * py; band[(q + 1) * BAND] += drag * py * py;
+					ahead[q] += dt * most * px; ahead[q + 1] += dt * most * py;
+				}
+			}
+		}
+	}
+
+	/** Whether a place lies within the membrane (even-odd rule). */
+	function within(px, py) {
+		const { n, x, y } = bag;
+		let inside = false;
+		for (let k = 0; k < n; k += 1) { const next = k + 1 < n ? k + 1 : 0; if ((y[k] > py) !== (y[next] > py) && px < x[k] + ((py - y[k]) / (y[next] - y[k])) * (x[next] - x[k])) inside = !inside; }
+		return inside;
+	}
+
+	/**
 	 * Before the pressure is solved: the membrane's own step. Builds and factorises `M + dt^2 K`, finds the
 	 * velocities `w*` the nodes would take from the membrane's pull and gravity alone, and takes what the
 	 * membrane would then sweep out of each cell from the right-hand side. `again` says that the step in
@@ -2122,6 +2259,7 @@ function build(memory = null) {
 		}
 		// (In liquid the membrane weighs less by the liquid its own thickness pushes aside: record 32.)
 		if (around) { const wet = bag.wet; for (let k = 0; k < n; k += 1) { const q = at[k], less = (mass * dt * wet[k]) / BAG_RUBBER; ahead[q] -= less * gx; ahead[q + 1] -= less * gy; } }
+		if (around && ports.count > 0) gripMouths(dt);
 		for (let k = 0; k < n; k += 1) {
 			const pull = tension[k];
 			if (!(pull > 0)) continue;
@@ -2664,6 +2802,7 @@ function build(memory = null) {
 			s.x[p] = px[index]; s.y[p] = py[index]; s.vx[p] = 0; s.vy[p] = 0; s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
 			s.kind[p] = stable[Math.min(stable.length - 1, Math.floor((rank[index] * stable.length) / count))];
 			s.density[p] = kinds[s.kind[p]].density; s.viscosity[p] = kinds[s.kind[p]].viscosity;
+			bare(s, p);
 		}
 		s.n = count; exchanges += 1;
 		// The membrane: a ring of nodes that encloses as much area as the particles stand for.
@@ -2779,6 +2918,10 @@ function build(memory = null) {
 		spread: new Float64Array(MOST_PORTS), open: new Float64Array(MOST_PORTS), turn: new Int32Array(MOST_PORTS),
 		/** Whether the port lies in the bag, at the middle of the membrane (see above). */
 		bag: new Uint8Array(MOST_PORTS),
+		/** Record 63: whether the port, one of the liquid around a bag, acted on the membrane in the last step: 1 an inlet holding it, 2 an outlet pushing it off. */
+		gripped: new Uint8Array(MOST_PORTS),
+		/** Whether an outlet lets the liquid out against gravity (record 62). */
+		up: new Uint8Array(MOST_PORTS),
 		/** With an atmosphere (record 49): the air an outlet has let out of its pipe and not yet given to a body of gas (Pa m^2), and that air's warmth (Pa m^2 K). See `giveAir`. */
 		gathers: new Float64Array(MOST_PORTS), gatherWarm: new Float64Array(MOST_PORTS),
 		/** For how long an outlet that has gathered air has been let no more of it (s). */
@@ -2786,6 +2929,8 @@ function build(memory = null) {
 	};
 	/** A shower lets the liquid out no faster than this (m/s), however small the share of its mouth that is open: faster drops cost steps. */
 	const SHOWER_FASTEST = 1.5;
+	/** The share of the box that its particles and a faucet's pipe may cover before the faucet stops (record 62). */
+	const FULL_SHARE = 0.9;
 	/** The share of a cell that has to lie outside a bag's membrane for a port of the liquid around to take it (record 34). */
 	const PORT_ROOM = 0.5;
 	const coprime = (a, b) => { while (b > 0) { const rest = a % b; a = b; b = rest; } return a === 1; };
@@ -2795,9 +2940,13 @@ function build(memory = null) {
 		/** The pressure up to which the pump fills a bag (Pa); 0 for any. */
 		push: new Float64Array(MOST_PIPES),
 		/** What each pipe holds: the liquids of its particles in the order they came, as a ring. */
-		queue: new Uint8Array(MOST_PIPES * CAPACITY), warmth: new Float32Array(MOST_PIPES * CAPACITY), head: new Int32Array(MOST_PIPES), length: new Int32Array(MOST_PIPES),
+		queue: new Uint8Array(MOST_PIPES * CAPACITY), warmth: new Float32Array(MOST_PIPES * CAPACITY), solutes: new Float64Array(MOST_PIPES * CAPACITY * MOST_SOLUTES), head: new Int32Array(MOST_PIPES), length: new Int32Array(MOST_PIPES),
 		/** Particles that were in a pipe when it was taken away. */
-		lost: 0
+		lost: 0,
+		/** Record 62. By pipe: the liquid a faucet's pipe makes (its index plus one; 0 for none) and what is dissolved in it; whether the pipe throws away what it takes. */
+		source: new Uint8Array(MOST_PIPES), paint: new Float64Array(MOST_PIPES * MOST_SOLUTES), sink: new Uint8Array(MOST_PIPES),
+		/** How many pipes are faucets; the particles they have made so far, and those the drains have thrown away. */
+		sources: 0, made: 0, drained: 0
 	};
 	// Places a particle may be let out at, as steps of half a spacing from an outlet's centre, nearest first.
 	// (Steps of a whole spacing until record 23: in liquid too few of those were free, and a mouth 10 mm
@@ -2827,12 +2976,16 @@ function build(memory = null) {
 				if (port.bag && !bag.on) throw new Error('a port in the bag needs a bag in the box');
 				if (!port.bag && bag.on && !bag.immersed) throw new Error('with a bag in the air, a pipe ends in the bag ({ bag: true }): there is no liquid outside it');
 			}
+			const source = entry.source ?? null;
+			if (source !== null && !(LIQUIDS[source] && !LIQUIDS[source].gas)) throw new Error("a pipe's source is one of the simulation's liquids");
+			if (source !== null && (entry.inlets ?? []).length > 0) throw new Error('a pipe with a source has outlets only');
+			if (entry.sink && (entry.outlets ?? []).length > 0) throw new Error('a pipe that throws away what it takes has inlets only');
 			if (entry.content === undefined || entry.content === null) return null;
 			const load = Array.from(entry.content, (liquid) => (typeof liquid === 'number' ? liquid : LIQUIDS[liquid] ? kindOf(liquid) : -1));
 			if (load.length > CAPACITY || load.some((kind) => !(Number.isInteger(kind) && kind >= 0 && kind < kinds.length))) throw new Error(`a pipe's content is a list of at most ${CAPACITY} of the simulation's liquids`);
 			return load;
 		});
-		for (let pipe = list.length; pipe < pipes.count; pipe += 1) { pipes.lost += pipes.length[pipe]; pipes.length[pipe] = 0; pipes.head[pipe] = 0; }
+		for (let pipe = list.length; pipe < pipes.count; pipe += 1) { pipes.lost += pipes.length[pipe]; pipes.length[pipe] = 0; pipes.head[pipe] = 0; pipes.source[pipe] = 0; pipes.sink[pipe] = 0; }
 		// (Record 49: the air the outlets had gathered for a bubble goes on with the bodies' crumbs: into the next air a body sheds, or the largest body.)
 		for (let m = 0; m < MOST_PORTS; m += 1) if (ports.gathers[m] > 0) { bodies.crumbs += ports.gathers[m]; ports.gathers[m] = 0; ports.gatherWarm[m] = 0; ports.gatherIdle[m] = 0; }
 		const before = { owed: Array.from(ports.owed), inlet: Array.from(ports.inlet), pipe: Array.from(ports.pipe), count: ports.count };
@@ -2843,11 +2996,27 @@ function build(memory = null) {
 			pipes.capacity[pipe] = Math.max(0, Number(entry.capacity) || 0);
 			pipes.push[pipe] = Math.max(0, Number(entry.push) || 0);
 			pipes.inlets[pipe] = inlets.length; pipes.outlets[pipe] = outlets.length;
+			const source = entry.source ?? null;
+			pipes.source[pipe] = source === null ? 0 : kindOf(source) + 1;
+			pipes.sink[pipe] = entry.sink ? 1 : 0;
+			pipes.paint.fill(0, pipe * MOST_SOLUTES, (pipe + 1) * MOST_SOLUTES);
+			if (source !== null) {
+				for (const [name, value] of Object.entries(entry.paint ?? {})) {
+					const q = bringIn(name, value);
+					if (LIQUIDS[source].dissolves) pipes.paint[pipe * MOST_SOLUTES + q] = Number(value);
+				}
+			}
 			// What the pipe is said to hold replaces what it held; a pipe that is not told keeps it.
 			if (loads[pipe]) {
 				pipes.lost += pipe < pipes.count ? pipes.length[pipe] : 0;
 				pipes.head[pipe] = 0; pipes.length[pipe] = loads[pipe].length;
 				pipes.queue.set(loads[pipe], pipe * CAPACITY); pipes.warmth.fill(0, pipe * CAPACITY, pipe * CAPACITY + loads[pipe].length);
+				pipes.solutes.fill(0, pipe * CAPACITY * MOST_SOLUTES, (pipe * CAPACITY + loads[pipe].length) * MOST_SOLUTES);
+				// (`paint`: what is dissolved in all of it, as `{ magenta: 1, sugar: 0.5 }`.)
+				for (const [name, value] of Object.entries(entry.paint ?? {})) {
+					const q = bringIn(name, value);
+					for (let e = 0; e < loads[pipe].length; e += 1) if (LIQUIDS[kinds[loads[pipe][e]].name].dissolves) pipes.solutes[(pipe * CAPACITY + e) * MOST_SOLUTES + q] = Number(value);
+				}
 			}
 			for (const [inlet, group] of [[1, inlets], [0, outlets]]) {
 				for (const port of group) {
@@ -2859,6 +3028,7 @@ function build(memory = null) {
 					if (!Number.isFinite(ports.x[count] + ports.y[count] + ports.radius[count])) throw new Error(port.bag ? 'a port in the bag needs a radius in metres' : 'a port needs x, y and radius in metres');
 					ports.inlet[count] = inlet; ports.pipe[count] = pipe;
 					ports.spread[count] = inlet ? 0 : Math.min(4, Math.max(0, Number(port.spread) || 0));
+					ports.up[count] = !inlet && port.up ? 1 : 0;
 					ports.open[count] = inlet ? 1 : Math.min(1, Math.max(0.05, Number(port.open ?? 1) || 1));
 					// A port that stays what and where in the list it was keeps what it had yet to pass.
 					ports.owed[count] = count < before.count && before.inlet[count] === inlet && before.pipe[count] === pipe ? before.owed[count] : 0;
@@ -2868,8 +3038,32 @@ function build(memory = null) {
 		});
 		for (let m = count; m < MOST_PORTS; m += 1) { ports.owed[m] = 0; ports.asked[m] = 0; ports.bag[m] = 0; }
 		ports.count = count; pipes.count = list.length;
+		pipes.sources = 0;
+		for (let pipe = 0; pipe < pipes.count; pipe += 1) if (pipes.source[pipe] > 0) pipes.sources += 1;
 		bag.flow = 0;
 		layPorts();
+	}
+
+	/**
+	 * A pipe with a `source` (record 62) makes its liquid as its outlets draw on it: before an update it is filled up to
+	 * what two updates can pass and a little more, at the box's own temperature and with what it is `paint`ed with. It
+	 * stops while what is in the box and in the pipe covers FULL_SHARE of the box.
+	 */
+	function feedSources() {
+		const full = Math.floor((FULL_SHARE * (wall.round ? Math.PI * RADIUS * RADIUS : SIZE * SIZE)) / AREA), inBox = particles.n + (bag.immersed ? outer.particles.n : 0);
+		for (let pipe = 0; pipe < pipes.count; pipe += 1) {
+			const kind = pipes.source[pipe] - 1;
+			if (kind < 0 || !(pipes.flow[pipe] > 0)) continue;
+			const most = Math.min(CAPACITY, Math.ceil((pipes.capacity[pipe] + 2 * pipes.flow[pipe] * MACRO) / AREA) + 8);
+			// (Also after `solutes.clear()`: the faucet goes on pouring what it is said to.)
+			for (let q = 0; q < MOST_SOLUTES; q += 1) if (pipes.paint[pipe * MOST_SOLUTES + q] > 0 && !solutes.live.includes(q)) solutes.live.push(q);
+			while (pipes.length[pipe] < most && inBox + pipes.length[pipe] < full) {
+				const slot = pipe * CAPACITY + ((pipes.head[pipe] + pipes.length[pipe]) % CAPACITY);
+				pipes.queue[slot] = kind; pipes.warmth[slot] = 0;
+				pipes.solutes.set(pipes.paint.subarray(pipe * MOST_SOLUTES, (pipe + 1) * MOST_SOLUTES), slot * MOST_SOLUTES);
+				pipes.length[pipe] += 1; pipes.made += 1;
+			}
+		}
 	}
 
 	/** The cells each port's disc covers (the cell of its centre at the least), and where suction is allowed. */
@@ -2972,9 +3166,10 @@ function build(memory = null) {
 
 	/** Takes out of the box the particles an inlet has drawn in: those nearest its centre, into its pipe. */
 	function takeIn(m, dt) {
-		const pipe = ports.pipe[m];
+		// (Record 62: a drain's pipe keeps nothing of what it takes.)
+		const pipe = ports.pipe[m], sunk = pipes.sink[pipe] === 1;
 		ports.owed[m] = Math.min(ports.owed[m] - ports.asked[m] * dt, 8 * AREA);
-		if (ports.air[m] >= AREA) drawAir(m);
+		if (ports.air[m] >= AREA) { if (sunk) ports.air[m] = 0; else drawAir(m); }
 		let wanted = Math.floor(ports.owed[m] / AREA);
 		if (wanted <= 0) return;
 		const s = particles, px = ports.x[m], py = ports.y[m], radius2 = ports.radius[m] * ports.radius[m];
@@ -3000,15 +3195,20 @@ function build(memory = null) {
 		const chosen = Array.from(pick.index.subarray(0, wanted)).sort((a, b) => b - a);
 		for (const p of chosen) {
 			const kind = s.kind[p];
-			const slot = pipe * CAPACITY + (pipes.head[pipe] + pipes.length[pipe]) % CAPACITY;
-			pipes.queue[slot] = kind; pipes.warmth[slot] = s.warmth[p];
-			pipes.length[pipe] += 1;
+			if (sunk) pipes.drained += 1;
+			else {
+				const slot = pipe * CAPACITY + (pipes.head[pipe] + pipes.length[pipe]) % CAPACITY;
+				pipes.queue[slot] = kind; pipes.warmth[slot] = s.warmth[p];
+				if (solutes.live.length > 0) toPipe(s, p, slot);
+				pipes.length[pipe] += 1;
+			}
 			ports.passed[m * MOST_KINDS + kind] += 1;
 			const last = s.n - 1;
 			if (p !== last) {
 				s.x[p] = s.x[last]; s.y[p] = s.y[last]; s.vx[p] = s.vx[last]; s.vy[p] = s.vy[last];
 				s.cux[p] = s.cux[last]; s.cuy[p] = s.cuy[last]; s.cvx[p] = s.cvx[last]; s.cvy[p] = s.cvy[last];
 				s.kind[p] = s.kind[last]; s.density[p] = s.density[last]; s.viscosity[p] = s.viscosity[last]; s.warmth[p] = s.warmth[last];
+				for (const q of solutes.live) s[SOLUTE_FIELDS[q]][p] = s[SOLUTE_FIELDS[q]][last];
 			}
 			s.n = last;
 		}
@@ -3063,11 +3263,12 @@ function build(memory = null) {
 		const within = Math.max(0, radius - 0.4 * SPACING) * PER_SPACING, rim2 = (RADIUS - 0.5 * SPACING) ** 2;
 		// The velocity the particles leave with: what carries this outlet's share of the flow through a mouth as wide as the disc.
 		const pull = Math.hypot(gx, gy), speed = pipes.flow[pipe] / pipes.outlets[pipe] / (2 * radius);
-		const leaveX = pull > 1e-9 ? (speed * gx) / pull : 0, leaveY = pull > 1e-9 ? (speed * gy) / pull : 0;
+		const away = ports.up[m] ? -1 : 1;
+		const leaveX = pull > 1e-9 ? (away * speed * gx) / pull : 0, leaveY = pull > 1e-9 ? (away * speed * gy) / pull : 0;
 		// A shower: the unit vectors along gravity and across it, half the length of the row of nozzles,
 		// and the speed through the open share of the mouth. Without gravity there is no row, and nothing scatters.
 		const spread = ports.spread[m], open = ports.open[m], shower = (spread > 0 || open < 1) && pull > 1e-9 && ports.bag[m] === 0;
-		const downX = shower ? gx / pull : 0, downY = shower ? gy / pull : 0, acrossX = -downY, acrossY = downX;
+		const downX = shower ? (away * gx) / pull : 0, downY = shower ? (away * gy) / pull : 0, acrossX = -downY, acrossY = downX;
 		const half = Math.max(0, radius - 0.4 * SPACING), fast = Math.max(speed, Math.min(speed / open, SHOWER_FASTEST));
 		let placed = 0;
 		pick.used.fill(0);
@@ -3094,7 +3295,7 @@ function build(memory = null) {
 			// (Record 49: air that comes next goes to the outlet's bubble first, and the place stays free for the liquid behind it.)
 			if (airKind >= 0) { if (!gather()) wanted = placed; if (placed >= wanted || pipes.length[pipe] === 0) { wanted = placed; return; } }
 			pick.newX[placed] = sx; pick.newY[placed] = sy;
-			const p = s.n, kind = pipes.queue[pipe * CAPACITY + pipes.head[pipe]], warm = pipes.warmth[pipe * CAPACITY + pipes.head[pipe]];
+			const p = s.n, from = pipe * CAPACITY + pipes.head[pipe], kind = pipes.queue[from], warm = pipes.warmth[from];
 			pipes.head[pipe] = (pipes.head[pipe] + 1) % CAPACITY; pipes.length[pipe] -= 1;
 			ports.passed[m * MOST_KINDS + kind] += 1;
 			s.x[p] = sx; s.y[p] = sy;
@@ -3110,6 +3311,7 @@ function build(memory = null) {
 			} else { s.vx[p] = leaveX; s.vy[p] = leaveY; }
 			s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
 			s.kind[p] = kind; s.density[p] = kinds[kind].density; s.viscosity[p] = kinds[kind].viscosity; s.warmth[p] = warm;
+			if (solutes.live.length > 0) fromPipe(s, p, from);
 			s.n = p + 1;
 			placed += 1;
 		};
@@ -3426,7 +3628,7 @@ function build(memory = null) {
 			norm = 0;
 			for (let m = 0; m < count; m += 1) norm += r[m] * r[m];
 		}
-		const target = tolerance ** 2 * norm0;
+		const target = tolerance ** 2 * norm0, most = options.maxIterations;
 		let iterations = 0;
 		if (norm > target && norm0 > 0) {
 			// z = M^-1 r in two sweeps (forward, then backward together with r.z), and d = z.
@@ -3438,7 +3640,7 @@ function build(memory = null) {
 				for (let m = 0; m < count; m += 1) { const zm = r[m] / dg[m]; z[m] = zm; rz += r[m] * zm; }
 			}
 			for (let m = 0; m < count; m += 1) d[m] = z[m];
-			while (iterations < 600) {
+			while (iterations < most) {
 				let dq = 0;
 				for (let m = 0; m < count; m += 1) {
 					const dm = d[m], qm = dg[m] * dm - kw[m] * d[west[m]] - ke[m] * d[east[m]] - ks[m] * d[south[m]] - kn[m] * d[north[m]];
@@ -3651,9 +3853,13 @@ function build(memory = null) {
 	 * for the box it boils without this as well; it is kept against a particle that is one rounding short at every update.)
 	 */
 	const STEAM_SHORT = 0.5;
+	const VENT_SECONDS = 0.5;
 	const STEAM_SINKS = 10, STEAM_LID = 0.3, STEAM_AT_MOST = 0.5, STEAM_THIN = 0.5, STEAM_SPEED = 0.5, SEED_APART = 2, SEED_FULL = 1.25, WAITS_MOST = 32;
 	/** Clausius and Clapeyron for water: its latent heat times its molar mass over the gas constant (K), and its boiling point at the atmosphere's pressure (K). */
 	const STEAM_CURVE = 4893, STEAM_BOILS = 373.15;
+	/** The pressure at which the liquids boil where the table says (Pa): the chosen atmosphere's, or with `lowBoil` the real one's. */
+	const REAL_AIR = 101325;
+	const boilsAt = () => (options.lowBoil ? REAL_AIR : options.atmosphere);
 	const steam = {
 		any: false, seeds: 0, lids: 0, waiting: 0, formed: 0, dripped: 0, folded: 0, sunk: 0, lidded: 0, fogged: 0, risen: 0, shed: 0, taken: 0, upI: 0, upJ: 1,
 		/** By body and kind (the liquid's): the vapour among what the body holds (Pa m^2). And of the step before. */
@@ -3698,7 +3904,9 @@ function build(memory = null) {
 			if (state[b] === 0) { holds += amount[b] + warmth[b] * perK; space += geometric[b]; }
 		}
 		const ratio = open || !(space > 0) ? 1 : holds / (atmosphere * space);
-		const x = (STEAM_BOILS / STEAM_CURVE) * Math.log(ratio > 0.05 ? ratio : 0.05);
+		// (Record 66, `lowBoil`: by the pressure itself, not by its share of the atmosphere chosen.)
+		const over = options.lowBoil ? (atmosphere * ratio) / REAL_AIR : ratio, least = options.lowBoil ? 0.01 : 0.05;
+		const x = (STEAM_BOILS / STEAM_CURVE) * Math.log(over > least ? over : least);
 		heat.lift.fill((STEAM_BOILS * x) / (1 - x));
 		heat.gauge = (ratio - 1) * atmosphere;
 	}
@@ -3805,6 +4013,7 @@ function build(memory = null) {
 						sample(V.value, N, N + 1, 0.5, 0, sx, sy); s.vy[p] = out[0];
 						s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
 						s.kind[p] = wisp; s.density[p] = kinds[wisp].density; s.viscosity[p] = kinds[wisp].viscosity; s.warmth[p] = warm;
+						bare(s, p);
 						s.n = p + 1; placed += 1;
 					}
 				}
@@ -3848,6 +4057,7 @@ function build(memory = null) {
 		s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
 		s.kind[p] = k; s.viscosity[p] = kinds[k].viscosity; s.warmth[p] = byKind.boilAt[k] + heat.lift[c];
 		s.density[p] = byKind.density[k] * (1 - byKind.expansion[k] * s.warmth[p]);
+		bare(s, p);
 		s.n = p + 1; exchanges += 1;
 		return true;
 	}
@@ -3930,7 +4140,11 @@ function build(memory = null) {
 			if (amount[b] < 0) amount[b] = 0;
 			if (warmth[b] !== 0 && had > 0) warmth[b] *= amount[b] / had;
 		}
-		if (outCeiling > 0 && outArea > 0) {
+		if (options.steamEscapes && !options.sealed) {
+			// (Record 66: the vapour in the air outside goes away with it, within VENT_SECONDS, and is liquid no more.)
+			const part = 1 - Math.exp(-dt / VENT_SECONDS);
+			for (let k = 0; k < many; k += 1) { const q = outside[k]; if (q > 0) { const gone = q * part; outside[k] = q - gone; heat.vented += gone / whole; heat.lost += gone * steamHeat(k); } }
+		} else if (outCeiling > 0 && outArea > 0) {
 			const share = Math.min(1, (STEAM_LID * dt * outCeiling * H) / outArea);
 			for (let k = 0; k < many; k += 1) { const q = outside[k]; if (q > 0) { const take = q * share; outside[k] = q - take; drops[k] += take; heat.lost += take * steamHeat(k); steam.lidded += take; } }
 		}
@@ -3960,7 +4174,7 @@ function build(memory = null) {
 				for (let k = 0; k < many; k += 1) vapour += of[b * MOST_KINDS + k];
 				if (!(vapour > 0)) continue;
 				const full = Math.max(0.05 * atmosphere, atmosphere + pressure[b]), partial = (full * vapour) / amount[b];
-				const most = atmosphere * Math.exp(STEAM_CURVE * (1 / STEAM_BOILS - 1 / (kelvin + warmth[b] / amount[b])));
+				const most = boilsAt() * Math.exp(STEAM_CURVE * (1 / STEAM_BOILS - 1 / (kelvin + warmth[b] / amount[b])));
 				if (!(partial > most)) continue;
 				// (No more than leaves the body STEAM_THIN of what fills it, as above.)
 				const has = area[b] + slack[b], least = STEAM_THIN * (has > 0 ? has : 0) * full, pushes = amount[b] + warmth[b] * perK, free = pushes > least ? (pushes - least) * (amount[b] / pushes) : 0;
@@ -3985,7 +4199,7 @@ function build(memory = null) {
 			if (options.walls > 0 && outArea > 0 && outCeiling > 0) {
 				let vapour = 0;
 				for (let k = 0; k < many; k += 1) vapour += outside[k];
-				const partial = vapour / outArea, most = atmosphere * Math.exp(STEAM_CURVE * (1 / STEAM_BOILS - 1 / kelvin));
+				const partial = vapour / outArea, most = boilsAt() * Math.exp(STEAM_CURVE * (1 / STEAM_BOILS - 1 / kelvin));
 				if (vapour > 0 && partial > most) {
 					const part = (1 - most / partial) * here;
 					for (let k = 0; k < many; k += 1) { const q = outside[k]; if (q > 0) { const gone = q * part; outside[k] = q - gone; drops[k] += gone; heat.lost += gone * steamHeat(k); steam.fogged += gone; } }
@@ -4181,6 +4395,7 @@ function build(memory = null) {
 					sample(V.value, N, N + 1, 0.5, 0, sx, sy); s.vy[p] = out[0];
 					s.cux[p] = 0; s.cuy[p] = 0; s.cvx[p] = 0; s.cvy[p] = 0;
 					s.kind[p] = air; s.density[p] = kinds[air].density; s.viscosity[p] = kinds[air].viscosity; s.warmth[p] = warm;
+					bare(s, p);
 					s.n = p + 1; placed += 1;
 				}
 			}
@@ -5614,7 +5829,7 @@ function build(memory = null) {
 	const gas = { any: false, steam: false, known: -1, released: 0, drawn: 0, upI: 0, upJ: 0, alone: false, lone: false, bits: 0, airKind: -1 };
 	const gasKind = new Uint8Array(MOST_KINDS);
 	/** By kind: its density, its expansion per kelvin, the warmth at which it boils (Infinity: never), the warmth under which a gas turns back into its liquid (-Infinity: never), and the most warmth a point of heat gives it. */
-	const byKind = { density: new Float64Array(MOST_KINDS), expansion: new Float64Array(MOST_KINDS), boilAt: new Float64Array(MOST_KINDS), condenseUnder: new Float64Array(MOST_KINDS), cap: new Float64Array(MOST_KINDS), size: new Float64Array(MOST_KINDS).fill(1), heat: new Float64Array(MOST_KINDS).fill(1), fullAt: new Float64Array(MOST_KINDS).fill(Infinity), top: new Float64Array(MOST_KINDS).fill(Infinity), wispOf: new Int8Array(MOST_KINDS) };
+	const byKind = { density: new Float64Array(MOST_KINDS), expansion: new Float64Array(MOST_KINDS), boilAt: new Float64Array(MOST_KINDS), condenseUnder: new Float64Array(MOST_KINDS), cap: new Float64Array(MOST_KINDS), size: new Float64Array(MOST_KINDS).fill(1), heat: new Float64Array(MOST_KINDS).fill(1), fullAt: new Float64Array(MOST_KINDS).fill(Infinity), top: new Float64Array(MOST_KINDS).fill(Infinity), wispOf: new Int8Array(MOST_KINDS), dissolves: new Uint8Array(MOST_KINDS) };
 	const GAS_BELOW = 500;
 	/** The place of a liquid or gas among the box's kinds: it joins them when it is first asked for. */
 	function kindOf(name) {
@@ -5636,6 +5851,7 @@ function build(memory = null) {
 			if (entry.name === 'air') gas.airKind = index;
 			if (of.gas) { gasKind[index] = 1; gas.any = true; if (of.liquid) gas.steam = true; }
 			byKind.density[index] = entry.density;
+			byKind.dissolves[index] = of.dissolves ? 1 : 0;
 			// (How many particles' room it takes, and how much of a liquid particle's heat it holds: a vapour is the liquid it was. Record 40.)
 			byKind.size[index] = of.size ?? 1;
 			// (Record 46: with an atmosphere a gas weighs nothing in a cell's heat. See `warmGas`.)
@@ -5682,12 +5898,173 @@ function build(memory = null) {
 		if (p !== last) for (const name of particleArrays) s[name][p] = s[name][last];
 		s.n = last;
 	}
+	/**
+	 * What is dissolved (record 59; see `SOLUTES`). A particle of a liquid that dissolves it carries an amount of each part
+	 * the box has (`solutes.live`) as it carries its warmth: it goes where the particle goes, through pipes too, and the
+	 * particles of a cell and of neighbouring cells even it out (`exchangeSolutes`), in the three steps of the heat. Nothing
+	 * of it is made or lost: what boils away leaves it in the cell for the liquid that comes, and a new particle (a drop
+	 * of vapour turned back, a puff of air) carries none.
+	 */
+	/** Puts nothing in particle `p` of the set `s`: a particle that is new. */
+	function bare(s, p) { for (const q of solutes.live) s[SOLUTE_FIELDS[q]][p] = 0; }
+	/** What particle `p` carries, into the place `slot` of the pipes' queue; and back out of it. */
+	function toPipe(s, p, slot) { for (const q of solutes.live) pipes.solutes[slot * MOST_SOLUTES + q] = s[SOLUTE_FIELDS[q]][p]; }
+	function fromPipe(s, p, slot) { for (const q of solutes.live) s[SOLUTE_FIELDS[q]][p] = pipes.solutes[slot * MOST_SOLUTES + q]; }
+	/** What a particle carries stays with the liquid when it boils away: it waits in its cell for one to take it. */
+	function bequeath(s, p, c) {
+		const held = solutes.held[inHand];
+		for (const q of solutes.live) { held[c * MOST_SOLUTES + q] += s[SOLUTE_FIELDS[q]][p]; s[SOLUTE_FIELDS[q]][p] = 0; }
+	}
+	/** The place of a part among `SOLUTES`; the box carries it from now on. `value`, what is to be put in: 0 to 1. */
+	function bringIn(name, value) {
+		const q = SOLUTES.indexOf(name);
+		if (q < 0) throw new Error(`unknown part "${name}"`);
+		if (!(Number(value) >= 0 && Number(value) <= 1)) throw new Error('a part is put in as an amount from 0 to 1');
+		if (!solutes.live.includes(q)) solutes.live.push(q);
+		return q;
+	}
+	/** Puts `value` of a part into the liquids within `where`: a disc `{ x, y, radius }` or a rectangle `{ x0, x1, y0, y1 }`, of the named `kinds` or of all that dissolve. */
+	function setSolute(name, value, where = {}) {
+		const field = SOLUTE_FIELDS[bringIn(name, value)], amount = Number(value);
+		if (gas.known !== kinds.length) markGases();
+		const { x: cx, y: cy, radius, x0 = -Infinity, x1 = Infinity, y0 = -Infinity, y1 = Infinity, kinds: only } = where;
+		let count = 0;
+		for (const set of [particles, outer.particles]) {
+			for (let p = 0; p < set.n; p += 1) {
+				const k = set.kind[p];
+				if (!byKind.dissolves[k] || (only && !only.includes(kinds[k].name))) continue;
+				const px = set.x[p], py = set.y[p];
+				if (radius !== undefined ? Math.hypot(px - cx, py - cy) > radius : px < x0 || px >= x1 || py < y0 || py >= y1) continue;
+				set[field][p] = amount;
+				count += 1;
+			}
+		}
+		moves += 1;
+		return count;
+	}
+	/** Takes everything dissolved out: of the particles, the pipes and the cells. What sugar had made heavier and thicker is as it was, and the box costs no more for it. */
+	function clearSolutes() {
+		if (gas.known !== kinds.length) markGases();
+		const sugared = solutes.live.includes(SOLUTES.indexOf('sugar'));
+		for (const set of [particles, outer.particles]) {
+			for (let q = 0; q < MOST_SOLUTES; q += 1) set[SOLUTE_FIELDS[q]].fill(0);
+			if (!sugared) continue;
+			for (let p = 0; p < set.n; p += 1) {
+				const k = set.kind[p];
+				if (!byKind.dissolves[k]) continue;
+				set.density[p] = byKind.density[k] * (1 - byKind.expansion[k] * set.warmth[p]);
+				set.viscosity[p] = kinds[k].viscosity;
+			}
+		}
+		pipes.solutes.fill(0); solutes.held[0].fill(0); solutes.held[1].fill(0);
+		solutes.live.length = 0;
+		moves += 1;
+	}
+	/** What the box holds of each part it has: in all, in the liquids, in the pipes and left in cells; and the least and most in a particle. */
+	function readSolutes() {
+		if (gas.known !== kinds.length) markGases();
+		const result = {};
+		for (const q of solutes.live) {
+			const field = SOLUTE_FIELDS[q];
+			let liquid = 0, piped = 0, left = 0, count = 0, least = Infinity, most = -Infinity;
+			for (const set of [particles, outer.particles]) {
+				for (let p = 0; p < set.n; p += 1) {
+					if (!byKind.dissolves[set.kind[p]]) continue;
+					const value = set[field][p];
+					liquid += value; count += 1;
+					if (value < least) least = value;
+					if (value > most) most = value;
+				}
+			}
+			for (let pipe = 0; pipe < pipes.count; pipe += 1) for (let e = 0, held = pipes.length[pipe], first = pipes.head[pipe]; e < held; e += 1) piped += pipes.solutes[(pipe * CAPACITY + ((first + e) % CAPACITY)) * MOST_SOLUTES + q];
+			for (let c = 0; c < N * N; c += 1) left += solutes.held[0][c * MOST_SOLUTES + q] + solutes.held[1][c * MOST_SOLUTES + q];
+			result[SOLUTES[q]] = { total: liquid + piped + left, liquid, piped, left, least: count ? least : 0, most: count ? most : 0 };
+		}
+		return result;
+	}
+	/**
+	 * What is dissolved, once an update and for the set in hand: the particles of each cell that dissolve it are summed
+	 * up, neighbouring cells pass some on through the faces the walls leave open (`partSpread`), and each particle takes
+	 * its share of that and drifts towards its cell's mean (`partEven`). So the amounts stay, to the rounding, and no
+	 * particle leaves the range of those around it. Then what acts on what: acid and base cancel where one particle
+	 * holds both, and it warms; two liquids that shine use each other up; sugar makes a particle heavier and thicker.
+	 */
+	function exchangeSolutes() {
+		if (gas.known !== kinds.length) markGases();
+		const s = particles, n = s.n, { x, y, kind, warmth, density, viscosity } = s, { at, sum, room, gain } = solutes, { uOpen, vOpen } = wall;
+		const live = solutes.live, K = live.length, held = solutes.held[inHand], fields = live.map((q) => s[SOLUTE_FIELDS[q]]), dissolves = byKind.dissolves;
+		sum.fill(0); room.fill(0); gain.fill(0);
+		for (let p = 0; p < n; p += 1) {
+			if (!dissolves[kind[p]]) { at[p] = -1; continue; }
+			const i = Math.floor(x[p] * PER_H), j = Math.floor(y[p] * PER_H), c = (j < 0 ? 0 : j > N - 1 ? N - 1 : j) * N + (i < 0 ? 0 : i > N - 1 ? N - 1 : i);
+			at[p] = c; room[c] += 1;
+			for (let a = 0; a < K; a += 1) sum[c * K + a] += fields[a][p];
+		}
+		for (let c = 0; c < N * N; c += 1) if (room[c] > 0) for (let a = 0; a < K; a += 1) sum[c * K + a] /= room[c];
+		const pass = Math.min(0.2, (options.partSpread * MACRO) / (H * H)), blend = Math.min(1, Math.max(options.partEven * MACRO, 4 * pass));
+		const share = (c, d) => {
+			const most = pass * (room[c] < room[d] ? room[c] : room[d]);
+			for (let a = 0; a < K; a += 1) { const flow = most * (sum[d * K + a] - sum[c * K + a]); gain[c * K + a] += flow; gain[d * K + a] -= flow; }
+		};
+		for (let j = 0; j < N; j += 1) {
+			for (let i = 0; i < N; i += 1) {
+				const c = j * N + i;
+				if (!(room[c] > 0)) continue;
+				if (i < N - 1 && room[c + 1] > 0 && uOpen[j * (N + 1) + i + 1] > 0) share(c, c + 1);
+				if (j < N - 1 && room[c + N] > 0 && vOpen[(j + 1) * N + i] > 0) share(c, c + N);
+			}
+		}
+		// (What particles that boiled away left in a cell goes to those that are there now.)
+		for (let c = 0; c < N * N; c += 1) {
+			if (!(room[c] > 0)) continue;
+			for (let a = 0; a < K; a += 1) { const slot = c * MOST_SOLUTES + live[a]; if (held[slot] !== 0) { gain[c * K + a] += held[slot]; held[slot] = 0; } }
+		}
+		for (let p = 0; p < n; p += 1) {
+			const c = at[p];
+			if (c < 0) continue;
+			for (let a = 0; a < K; a += 1) { const field = fields[a]; field[p] += gain[c * K + a] / room[c] + blend * (sum[c * K + a] - field[p]); }
+		}
+		const of = (name) => { const a = live.indexOf(SOLUTES.indexOf(name)); return a < 0 ? null : fields[a]; };
+		const acid = of('acid'), base = of('base');
+		if (acid && base) {
+			const heats = options.neutralHeat;
+			let made = false;
+			for (let p = 0; p < n; p += 1) {
+				if (at[p] < 0) continue;
+				const r = acid[p] < base[p] ? acid[p] : base[p];
+				if (!(r > 0)) continue;
+				acid[p] -= r; base[p] -= r;
+				if (heats > 0) { warmth[p] += heats * r; made = true; }
+			}
+			if (made) heat.on = true;
+		}
+		const glowA = of('glowA'), glowB = of('glowB');
+		if (glowA && glowB) {
+			const rate = options.glowRate * MACRO;
+			for (let p = 0; p < n; p += 1) {
+				if (at[p] < 0 || !(glowA[p] > 0 && glowB[p] > 0)) continue;
+				const r = Math.min(glowA[p], glowB[p], rate * glowA[p] * glowB[p]);
+				glowA[p] -= r; glowB[p] -= r;
+			}
+		}
+		const sugar = of('sugar');
+		if (sugar) {
+			const tops = byKind.top, lift = heat.lift;
+			for (let p = 0; p < n; p += 1) {
+				const c = at[p];
+				if (c < 0) continue;
+				const k = kind[p], top = tops[k] + lift[c], warm = warmth[p] < top ? warmth[p] : top, much = sugar[p] < 0 ? 0 : sugar[p], sweet = much > 1 ? 1 : much;
+				density[p] = byKind.density[k] * (1 - byKind.expansion[k] * warm) * (1 + SUGAR_DENSE * (much > 1.5 ? 1.5 : much));
+				viscosity[p] = kinds[k].viscosity + SUGAR_THICK * options.viscosityScale * sweet * sweet * sweet * sweet;
+			}
+		}
+	}
 	/** Puts the air an inlet has drawn in open space into its pipe. No particle is taken for it. */
 	function drawAir(m) {
 		const pipe = ports.pipe[m], air = kindOf('air');
 		while (ports.air[m] >= AREA && pipes.length[pipe] < CAPACITY) {
 			const slot = pipe * CAPACITY + (pipes.head[pipe] + pipes.length[pipe]) % CAPACITY;
-			pipes.queue[slot] = air; pipes.warmth[slot] = 0;
+			pipes.queue[slot] = air; pipes.warmth[slot] = 0; pipes.solutes.fill(0, slot * MOST_SOLUTES, (slot + 1) * MOST_SOLUTES);
 			pipes.length[pipe] += 1; ports.passed[m * MOST_KINDS + air] += 1; ports.air[m] -= AREA; gas.drawn += 1;
 		}
 		if (ports.air[m] > 8 * AREA) ports.air[m] = 8 * AREA;
@@ -5719,7 +6096,9 @@ function build(memory = null) {
 	 * latent heat and found no room.
 	 */
 	const heat = {
-		on: false, count: 0, boiled: 0, condensed: 0, escaped: 0, held: 0, lost: 0, walled: 0, rested: 0, list: new Int32Array(CAPACITY),
+		on: false, count: 0, boiled: 0, condensed: 0, escaped: 0, held: 0, lost: 0, walled: 0, rested: 0, vented: 0, list: new Int32Array(CAPACITY),
+		/** The room's temperature the warmths are counted from (`roomChanged`), and the liquid's area in a sealed box as it was (`squeezeGas`). */
+		ambient: NaN, liquidWas: NaN,
 		x: new Float64Array(MOST_HEATERS), y: new Float64Array(MOST_HEATERS), radius: new Float64Array(MOST_HEATERS), power: new Float64Array(MOST_HEATERS), reached: new Int32Array(MOST_HEATERS), bag: new Uint8Array(MOST_HEATERS),
 		sum: new Float64Array(N * N), room: new Float64Array(N * N), gain: new Float64Array(N * N), at: new Int16Array(CAPACITY), tuned: NaN,
 		/** How far the boiling point lies over that at the atmosphere's pressure (K), by cell: the same in all of them, by `gauge`, the pressure of the box's gas over the atmosphere's (see `liftBoiling`). Zero without an atmosphere. Record 45. */
@@ -5775,6 +6154,28 @@ function build(memory = null) {
 	 * take minutes to go), and below HEAT_ENDS the heat stops being computed until a point is set again (`heat.rested`).
 	 */
 	const WALLS_EVEN = 0.005, STEAM_FOGS = 5, HEAT_RESTS = 1, HEAT_FADES = 1, HEAT_ENDS = 0.005;
+	/**
+	 * Record 66, `gasHeat`. A gas holds little heat: by the area it takes at the atmosphere's pressure, GAS_PER_LIQUID of
+	 * what water holds (air's 1.2 kg/m^3 x 1005 J/kg K over water's 998 x 4182). What a body takes from the liquid along it
+	 * to warm, that liquid loses, and what it gives, the liquid gains (`gasTook`, by body, in kelvin of one particle).
+	 */
+	const GAS_PER_LIQUID = 2.89e-4, gasTook = new Float64Array(BODY_ROW);
+	/** And a sealed box's gas warms as it is squeezed (cools as it is let out): the liquid that a pump or the faucet adds leaves it less room, and T V^0.4 stays, as for air that has no time to give the heat away. */
+	function squeezeGas() {
+		const { n, kind } = particles;
+		let liquid = 0;
+		for (let p = 0; p < n; p += 1) if (!gasKind[kind[p]]) liquid += AREA;
+		const was = heat.liquidWas, box = wall.round ? Math.PI * RADIUS * RADIUS : SIZE * SIZE, left = box - liquid;
+		heat.liquidWas = liquid;
+		if (!(was >= 0) || liquid === was || !(left > 0.02 * box) || !bodies.started) return;
+		const by = Math.max(-0.05, Math.min(0.05, (0.4 * (liquid - was)) / left));
+		const { state, amount, warmth } = bodies, kelvin = options.ambient + 273.15, coldest = COLDEST - options.ambient, hottest = HOTTEST - options.ambient;
+		for (let b = 1; b <= bodies.count; b += 1) {
+			if (state[b] !== 0 || !(amount[b] > 0)) continue;
+			const now = warmth[b] / amount[b];
+			warmth[b] = amount[b] * Math.max(Math.min(now, coldest), Math.min(Math.max(now, hottest), now + (kelvin + now) * by));
+		}
+	}
 	function warmGas() {
 		if (!bodies.started) return;
 		const { state, amount, warmth, cellsIn, geometric, label, edgeCell, edgeBody, liquidSum, liquidFaces, inDisc } = bodies, { sum, room } = heat, count = bodies.count;
@@ -5790,11 +6191,17 @@ function build(memory = null) {
 				const was = warmth[b] / amount[b], has = geometric[b], fromLiquid = GAS_WARMS * liquidFaces[b], fromWall = byWall * walled[b], all = fromLiquid + fromWall;
 				const towards = liquidFaces[b] > 0 ? (fromLiquid * (liquidSum[b] / liquidFaces[b])) / all : 0, share = has > 0 ? 1 - Math.exp((-all * H * MACRO) / has) : 1;
 				warmth[b] = amount[b] * (was + share * (towards - was));
+				if (options.gasHeat && liquidFaces[b] > 0) gasTook[b] = (amount[b] * share * (fromLiquid / all) * (liquidSum[b] / liquidFaces[b] - was) * GAS_PER_LIQUID) / (REAL_AIR * AREA);
 				continue;
 			}
 			if (!(liquidFaces[b] > 0)) continue;
 			const was = warmth[b] / amount[b], has = geometric[b], share = has > 0 ? 1 - Math.exp((-GAS_WARMS * liquidFaces[b] * H * MACRO) / has) : 1;
 			warmth[b] = amount[b] * (was + share * (liquidSum[b] / liquidFaces[b] - was));
+			if (options.gasHeat) gasTook[b] = (amount[b] * share * (liquidSum[b] / liquidFaces[b] - was) * GAS_PER_LIQUID) / (REAL_AIR * AREA);
+		}
+		if (options.gasHeat) {
+			for (let e = 0; e < bodies.edges; e += 1) { const c = edgeCell[e], b = edgeBody[e]; if (room[c] > 0 && state[b] === 0 && liquidFaces[b] > 0) heat.gain[c] -= gasTook[b] / liquidFaces[b]; }
+			gasTook.fill(0, 0, count + 1);
 		}
 		// The points of heat: the gas of the sealed bodies whose cells have their middles in a point's disc.
 		for (let h = 0; h < heat.count; h += 1) {
@@ -5929,6 +6336,8 @@ function build(memory = null) {
 			}
 		}
 		// (Record 46: the sealed bodies' gas goes towards the temperature of the liquid along it, and the points warm it.)
+		// (Record 66: and with `gasHeat` a sealed box's gas warms first as the liquid has squeezed it.)
+		if (vaporous && options.gasHeat && options.sealed) squeezeGas(); else heat.liquidWas = NaN;
 		if (vaporous) warmGas();
 		// Between neighbours, as much as the smaller of the two can take.
 		const pass = Math.min(0.2, (options.conduction * MACRO) / (H * H));
@@ -5972,8 +6381,10 @@ function build(memory = null) {
 			let warm = room[c] > 0 ? was + gain[c] + blend * (sum[c] - (was < top ? was : top)) : was, above = false;
 			if (open && sizes[k] > 1 && flags[c]) {
 				// A vapour in open space gives its heat away, to the lid above all: that is the heat that leaves the box.
-				const i = c % N, ui = i + sky.upI, uj = (c - i) / N + sky.upJ;
-				const loss = MACRO * (ui < 0 || ui >= N || uj < 0 || uj >= N || !inside[uj * N + ui] ? LID_COOLS : SKY_COOLS);
+				const i = c % N, ui = i + sky.upI, uj = (c - i) / N + sky.upJ, lid = ui < 0 || ui >= N || uj < 0 || uj >= N || !inside[uj * N + ui];
+				// (Record 66: or, where the box lets its vapour go, it leaves there. Not with an atmosphere: see `exchangeSteam`.)
+				if (lid && options.steamEscapes && !vaporous) { list[gone] = -p - 1 - CAPACITY; gone += 1; continue; }
+				const loss = MACRO * (lid ? LID_COOLS : SKY_COOLS);
 				warm -= loss; heat.lost += loss; above = true;
 			}
 			warmth[p] = warm;
@@ -6001,6 +6412,7 @@ function build(memory = null) {
 				if (spare >= more) {
 					spare -= more;
 					k = vapour; kind[p] = k; viscosity[p] = kinds[k].viscosity; density[p] = kinds[k].density;
+					if (solutes.live.length > 0) bequeath(s, p, c);
 					heat.boiled += 1; changed += 1;
 				} else heat.held += 1;
 			} else if (warm < byKind.condenseUnder[k]) {
@@ -6018,7 +6430,8 @@ function build(memory = null) {
 		// (From the highest index down: the particle that takes a gap's place is one that stays.)
 		for (let g = gone - 1; g >= 0; g -= 1) {
 			// (A particle that went as vapour into a body, a part at a time: the last part has gone.)
-			if (list[g] < 0) { drop(s, -list[g] - 1); heat.boiled += 1; changed += 1; continue; }
+			if (list[g] < -CAPACITY) { drop(s, -list[g] - 1 - CAPACITY); heat.vented += 1; changed += 1; continue; }
+			if (list[g] < 0) { const gone = -list[g] - 1; if (solutes.live.length > 0) bequeath(s, gone, at[gone]); drop(s, gone); heat.boiled += 1; changed += 1; continue; }
 			const p = list[g], k = kind[p], c = at[p], liquid = byKind.wispOf[k];
 			if (liquid !== 0) {
 				// A wisp turns back where the liquid of its cell can take its heat and stay under the boiling point.
@@ -6030,6 +6443,7 @@ function build(memory = null) {
 			}
 			// (The little it holds beyond its latent heat stays with the liquid there.)
 			steam.warms[c] += warmth[p] - fullAt[k] - lift[c];
+			if (solutes.live.length > 0) bequeath(s, p, c);
 			seedSteam(k, c); drop(s, p);
 			heat.boiled += 1; changed += 1;
 		}
@@ -6037,7 +6451,7 @@ function build(memory = null) {
 		// (Record 50: with a box that has a temperature, everything comes back to it. When all of it is within HEAT_RESTS of it, no
 		// point is at work and no vapour is left, the little that is left fades within HEAT_FADES seconds, and at HEAT_ENDS the
 		// heat rests: nothing of it runs until a point is set again. What fades has left the box as the rest did.)
-		if (options.walls > 0 && !bag.on) {
+		if (options.walls > 0 && !bag.on && !(vaporous && options.gasHeat && options.sealed)) {
 			let busy = steam.waiting > 0, most = 0;
 			for (let h = 0; h < heat.count && !busy; h += 1) if (heat.power[h] !== 0) busy = true;
 			if (!busy && steam.any) {
@@ -6062,6 +6476,82 @@ function build(memory = null) {
 			}
 		}
 	}
+	/**
+	 * The room's temperature has been changed while the box runs (record 66). What the liquids are stays: their warmths are
+	 * counted from the new temperature, and in a box that has one (`walls`) they go towards it from there. An insulated box
+	 * that no point has warmed or cooled is simply at the new temperature. Where gas with a pressure is at work (an
+	 * atmosphere and no bag), a gas's amount is counted at the box's temperature, so the box has to start over to keep it
+	 * (the page does): nothing is moved then.
+	 */
+	function roomChanged() {
+		const by = heat.ambient - options.ambient;
+		heat.ambient = options.ambient;
+		if (!Number.isFinite(by) || by === 0 || (options.atmosphere > 0 && !bag.on) || !(heat.on || options.walls > 0)) return;
+		for (const set of [particles, outer.particles]) for (let p = 0; p < set.n; p += 1) set.warmth[p] += by;
+		for (let pipe = 0; pipe < pipes.count; pipe += 1) for (let e = 0, held = pipes.length[pipe], first = pipes.head[pipe]; e < held; e += 1) pipes.warmth[pipe * CAPACITY + ((first + e) % CAPACITY)] += by;
+		heat.on = true;
+	}
+	/**
+	 * Heat through a bag's membrane (record 66; `options.membraneHeat`, a speed in m/s; 0: none, as before). Once an
+	 * update, after the heat of each liquid by itself: along every piece of the membrane, the liquid of the cell just within
+	 * it and that of the cell just outside move towards each other's temperature as if their heat crossed there at that
+	 * speed, and what the one gives the other takes. With the bag in the air there is no liquid outside: its liquid goes
+	 * towards the room's temperature where the box has one (`walls`), at the slower of the two speeds.
+	 */
+	const sides = [0, 1].map(() => ({ sum: new Float64Array(N * N), was: new Float64Array(N * N), room: new Float64Array(N * N) }));
+	const cellAt = (x, y) => { const i = Math.floor(x * PER_H), j = Math.floor(y * PER_H); return (j < 0 ? 0 : j > N - 1 ? N - 1 : j) * N + (i < 0 ? 0 : i > N - 1 ? N - 1 : i); };
+	function cellMeans(set, { sum, was, room }) {
+		const { x, y, kind, warmth } = set, lift = heat.lift;
+		sum.fill(0); room.fill(0);
+		for (let p = 0; p < set.n; p += 1) {
+			const c = cellAt(x[p], y[p]), k = kind[p], weight = byKind.heat[k], top = byKind.top[k] + lift[c];
+			sum[c] += weight * (warmth[p] < top ? warmth[p] : top); room[c] += weight;
+		}
+		for (let c = 0; c < N * N; c += 1) if (room[c] > 0) sum[c] /= room[c];
+		was.set(sum);
+	}
+	function cellsTake(set, { sum, was, room }) {
+		const { x, y, kind, warmth, density } = set, lift = heat.lift;
+		for (let p = 0; p < set.n; p += 1) {
+			const c = cellAt(x[p], y[p]);
+			if (!(room[c] > 0) || sum[c] === was[c]) continue;
+			warmth[p] += sum[c] - was[c];
+			const k = kind[p];
+			if (!gasKind[k]) { const top = byKind.top[k] + lift[c]; density[p] = byKind.density[k] * (1 - byKind.expansion[k] * (warmth[p] < top ? warmth[p] : top)); }
+		}
+	}
+	function passMembrane() {
+		const { n: nodes, x: bx, y: by } = bag, liquidOutside = bag.immersed;
+		if (!liquidOutside && !(options.walls > 0)) return;
+		const speed = liquidOutside ? options.membraneHeat : Math.min(options.membraneHeat, options.walls), [mine, theirs] = sides;
+		cellMeans(particles, mine);
+		if (liquidOutside) cellMeans(outer.particles, theirs);
+		// (Which way round the nodes go, so that a piece's outer side is known.)
+		let twice = 0;
+		for (let k = 0; k < nodes; k += 1) { const next = k + 1 < nodes ? k + 1 : 0; twice += (bx[k] - bx[0]) * (by[next] - by[0]) - (bx[next] - bx[0]) * (by[k] - by[0]); }
+		const turn = twice >= 0 ? 1 : -1;
+		// (The cell a little way off the piece; where that side has no particle there, the cell of the piece itself.)
+		const near = ({ room }, x, y, mx, my) => { const c = cellAt(x, y); if (room[c] > 0) return c; const m = cellAt(mx, my); return room[m] > 0 ? m : -1; };
+		for (let k = 0; k < nodes; k += 1) {
+			const next = k + 1 < nodes ? k + 1 : 0, dx = bx[next] - bx[k], dy = by[next] - by[k], long = Math.hypot(dx, dy);
+			if (!(long > 0)) continue;
+			const nx = (turn * dy) / long, ny = (-turn * dx) / long, mx = bx[k] + 0.5 * dx, my = by[k] + 0.5 * dy, off = 0.75 * H;
+			const a = near(mine, mx - off * nx, my - off * ny, mx, my);
+			if (a < 0) continue;
+			const swept = (speed * long * MACRO) / AREA, holds = mine.room[a];
+			if (!liquidOutside) {
+				const gone = holds * mine.sum[a] * (1 - Math.exp(-swept / holds));
+				mine.sum[a] -= gone / holds; heat.lost += gone; heat.walled += gone;
+				continue;
+			}
+			const b = near(theirs, mx + off * nx, my + off * ny, mx, my);
+			if (b < 0) continue;
+			const other = theirs.room[b], both = (holds * other) / (holds + other), passed = both * (mine.sum[a] - theirs.sum[b]) * (1 - Math.exp(-swept / both));
+			mine.sum[a] -= passed / holds; theirs.sum[b] += passed / other;
+		}
+		cellsTake(particles, mine);
+		if (liquidOutside) cellsTake(outer.particles, theirs);
+	}
 	/** Takes the air that has reached open space out of the set in hand (see `gas`). `gx`, `gy`: the gravity of the update's last step. */
 	function releaseGas(gx, gy) {
 		const pull = Math.hypot(gx, gy);
@@ -6084,12 +6574,123 @@ function build(memory = null) {
 		if (gone > 0) { exchanges += 1; gas.released += gone; }
 	}
 
+	/**
+	 * Strands of seaweed (record 67): chains of nodes held at their roots, lighter than water, that the liquid drags and
+	 * that drag the liquid back. The liquid passes through them. Once an update, after the steps: each node meets the
+	 * liquid of the four cells about it (their mass and momentum, from the particles), the drag between the two is passed
+	 * both ways, and the chain is moved on in WEED_SUBSTEPS parts, its segments kept at their length and its bends within bounds
+	 * (by moving the nodes themselves: Jakobsen, 2001). Nothing of it runs while there are none, nor with a bag in the box.
+	 */
+	const MOST_WEEDS = 8, WEED_NODES = 24, WEED_SPACING = 0.008, WEED_THICK = 0.003, WEED_DENSITY = 700;
+	/** The rates at which the drag evens a node's speed with the liquid's, across the strand and along it (1/s), and the strand's own wish to run on straight. */
+	const WEED_ACROSS = 30, WEED_ALONG = 6, WEED_STIFF = 1, WEED_SUBSTEPS = 4, WEED_ROUNDS = 4, WEED_MARGIN = 0.002;
+	/** A node's speed also dies away by itself at this rate (1/s): a wet strand out of the liquid hangs limp and does not swing for long. */
+	const WEED_LIMP = 3;
+	/** The nodes two apart are at least this many segments' lengths apart: a bend of WEED_BEND at the node between. */
+	const WEED_BEND = Math.PI / 6, WEED_CHORD = 2 * Math.cos(0.5 * WEED_BEND);
+	const weedX = new Float64Array(WEED_NODES), weedY = new Float64Array(WEED_NODES);
+	/** Moves two nodes of the strand at hand towards `length` apart: all the way (`part` 1), by a part of the way, or, with `part` negative, only where they are closer than that. */
+	function weedKeep(i, j, length, part) {
+		const dx = weedX[j] - weedX[i], dy = weedY[j] - weedY[i], far = Math.hypot(dx, dy);
+		if (!(far > 1e-12) || (part < 0 && far >= length)) return;
+		const move = ((far - length) / far) * (part < 0 ? 1 : part);
+		if (i === 0) { weedX[j] -= dx * move; weedY[j] -= dy * move; return; }
+		weedX[i] += 0.5 * dx * move; weedY[i] += 0.5 * dy * move; weedX[j] -= 0.5 * dx * move; weedY[j] -= 0.5 * dy * move;
+	}
+	const strand = () => new Float64Array(MOST_WEEDS * WEED_NODES);
+	const weeds = {
+		count: 0, nodes: new Int32Array(MOST_WEEDS), spacing: new Float64Array(MOST_WEEDS),
+		x: strand(), y: strand(), vx: strand(), vy: strand(), ax: strand(), ay: strand(),
+		/** By cell: the liquid's mass (kg/m) and momentum, and the change of speed the strands give it. */
+		mass: new Float64Array(N * N), mx: new Float64Array(N * N), my: new Float64Array(N * N), dvx: new Float64Array(N * N), dvy: new Float64Array(N * N)
+	};
+	const placed = [0, 0];
+	/** A place kept WEED_MARGIN within the outer wall. */
+	function weedInside(x, y) {
+		if (wall.round) {
+			const dx = x - CENTRE, dy = y - CENTRE, far = Math.hypot(dx, dy), most = RADIUS - WEED_MARGIN;
+			placed[0] = far > most ? CENTRE + (dx * most) / far : x; placed[1] = far > most ? CENTRE + (dy * most) / far : y;
+		} else {
+			placed[0] = x < WEED_MARGIN ? WEED_MARGIN : x > SIZE - WEED_MARGIN ? SIZE - WEED_MARGIN : x;
+			placed[1] = y < WEED_MARGIN ? WEED_MARGIN : y > SIZE - WEED_MARGIN ? SIZE - WEED_MARGIN : y;
+		}
+		return placed;
+	}
+	/** Strands as `[{ x, y, length }]` (metres, y up; the root and the strand's length, 0.08 unless said). One that keeps its length keeps its shape, and its root is moved; a new one stands straight up from its root. */
+	function setWeeds(list) {
+		const wanted = Array.isArray(list) ? list.slice(0, MOST_WEEDS) : [];
+		for (let s = 0; s < wanted.length; s += 1) {
+			const { x, y, length = 0.08 } = wanted[s];
+			const segments = Math.max(2, Math.min(WEED_NODES - 1, Math.round(length / WEED_SPACING))), nodes = segments + 1, base = s * WEED_NODES, spacing = length / segments;
+			const kept = s < weeds.count && weeds.nodes[s] === nodes && weeds.spacing[s] === spacing;
+			const [rx, ry] = weedInside(x, y);
+			// (With a lean of a degree: in the air one that stood dead upright would never fall.)
+			if (!kept) for (let i = 0; i < nodes; i += 1) { const [qx, qy] = weedInside(rx + 0.02 * i * spacing, ry + i * spacing); weeds.x[base + i] = qx; weeds.y[base + i] = qy; weeds.vx[base + i] = 0; weeds.vy[base + i] = 0; }
+			weeds.x[base] = rx; weeds.y[base] = ry; weeds.vx[base] = 0; weeds.vy[base] = 0;
+			weeds.nodes[s] = nodes; weeds.spacing[s] = spacing;
+		}
+		weeds.count = wanted.length;
+	}
+	function swayWeeds(gx, gy) {
+		const { n, x, y, vx, vy, density } = particles, { mass, mx, my, dvx, dvy } = weeds;
+		const cell = (p) => { const i = Math.floor(x[p] * PER_H), j = Math.floor(y[p] * PER_H); return (j < 0 ? 0 : j > N - 1 ? N - 1 : j) * N + (i < 0 ? 0 : i > N - 1 ? N - 1 : i); };
+		mass.fill(0); mx.fill(0); my.fill(0); dvx.fill(0); dvy.fill(0);
+		for (let p = 0; p < n; p += 1) { const c = cell(p), m = density[p] * AREA; mass[c] += m; mx[c] += m * vx[p]; my[c] += m * vy[p]; }
+		const h = MACRO / WEED_SUBSTEPS, across = 1 - Math.exp(-WEED_ACROSS * MACRO), along = 1 - Math.exp(-WEED_ALONG * MACRO), stiff = 1 - Math.exp(-WEED_STIFF / (WEED_SUBSTEPS * WEED_ROUNDS * 60)), limp = Math.exp(-WEED_LIMP * MACRO);
+		for (let s = 0; s < weeds.count; s += 1) {
+			const base = s * WEED_NODES, nodes = weeds.nodes[s], d = weeds.spacing[s], own = WEED_DENSITY * d * WEED_THICK;
+			for (let i = 1; i < nodes; i += 1) {
+				const k = base + i;
+				weeds.vx[k] *= limp; weeds.vy[k] *= limp;
+				const u = weeds.x[k] * PER_H - 0.5, v = weeds.y[k] * PER_H - 0.5;
+				const i0 = Math.max(0, Math.min(N - 2, Math.floor(u))), j0 = Math.max(0, Math.min(N - 2, Math.floor(v)));
+				const fx = Math.max(0, Math.min(1, u - i0)), fy = Math.max(0, Math.min(1, v - j0));
+				const c0 = j0 * N + i0, c1 = c0 + 1, c2 = c0 + N, c3 = c2 + 1, w0 = (1 - fx) * (1 - fy), w1 = fx * (1 - fy), w2 = (1 - fx) * fy, w3 = fx * fy;
+				const about = w0 * mass[c0] + w1 * mass[c1] + w2 * mass[c2] + w3 * mass[c3];
+				// Its weight, less that of the liquid in whose place it is (a full cell of water lifts it more than it weighs).
+				const lift = about / (H * H) / WEED_DENSITY;
+				weeds.ax[k] = gx * (1 - lift); weeds.ay[k] = gy * (1 - lift);
+				if (!(about > 0)) continue;
+				const tx = weeds.x[k] - weeds.x[k - 1], ty = weeds.y[k] - weeds.y[k - 1], long = Math.hypot(tx, ty) || 1, ex = tx / long, ey = ty / long;
+				const rx = weeds.vx[k] - (w0 * mx[c0] + w1 * mx[c1] + w2 * mx[c2] + w3 * mx[c3]) / about, ry = weeds.vy[k] - (w0 * my[c0] + w1 * my[c1] + w2 * my[c2] + w3 * my[c3]) / about;
+				const both = (own * about) / (own + about), ja = both * (-rx * ey + ry * ex) * across, jl = both * (rx * ex + ry * ey) * along;
+				const jx = -ja * ey + jl * ex, jy = ja * ex + jl * ey;
+				weeds.vx[k] -= jx / own; weeds.vy[k] -= jy / own;
+				// The liquid takes what the node gave up, every particle of a cell the same change of speed.
+				const gx0 = jx / about, gy0 = jy / about;
+				dvx[c0] += w0 * gx0; dvx[c1] += w1 * gx0; dvx[c2] += w2 * gx0; dvx[c3] += w3 * gx0;
+				dvy[c0] += w0 * gy0; dvy[c1] += w1 * gy0; dvy[c2] += w2 * gy0; dvy[c3] += w3 * gy0;
+			}
+			for (let part = 0; part < WEED_SUBSTEPS; part += 1) {
+				// Where each node would go by itself ...
+				for (let i = 0; i < nodes; i += 1) {
+					const k = base + i;
+					weedX[i] = i ? weeds.x[k] + h * (weeds.vx[k] + h * weeds.ax[k]) : weeds.x[k];
+					weedY[i] = i ? weeds.y[k] + h * (weeds.vy[k] + h * weeds.ay[k]) : weeds.y[k];
+				}
+				// ... and then as the strand lets it: the segments keep their length, and no node bends further than WEED_BEND (the
+				// two nodes about it stay far enough apart). The root does not move.
+				for (let round = 0; round < WEED_ROUNDS; round += 1) {
+					for (let i = 1; i < nodes; i += 1) weedKeep(i - 1, i, d, 1);
+					for (let i = 1; i + 1 < nodes; i += 1) { weedKeep(i - 1, i + 1, d * WEED_CHORD, -1); weedKeep(i - 1, i + 1, 2 * d, stiff); }
+					for (let i = 1; i < nodes; i += 1) { const [nx, ny] = weedInside(weedX[i], weedY[i]); weedX[i] = nx; weedY[i] = ny; }
+				}
+				for (let i = 1; i < nodes; i += 1) {
+					const k = base + i;
+					weeds.vx[k] = (weedX[i] - weeds.x[k]) / h; weeds.vy[k] = (weedY[i] - weeds.y[k]) / h; weeds.x[k] = weedX[i]; weeds.y[k] = weedY[i];
+				}
+			}
+		}
+		for (let p = 0; p < n; p += 1) { const c = cell(p); vx[p] += dvx[c]; vy[p] += dvy[c]; }
+	}
+
 	function update(gravityAt) {
 		const { vx, vy } = particles;
 		let remaining = MACRO;
 		let steps = 0;
 		let lastGx = 0, lastGy = 0;
 		if (gas.known !== kinds.length) markGases();
+		if (pipes.sources > 0) feedSources();
 		while (remaining > 1e-12) {
 			const [gx, gy] = gravityAt(time);
 			let fastest = 0;
@@ -6106,7 +6707,8 @@ function build(memory = null) {
 			// once for a step and its pull is carried through the step by a linear estimate; both hold only while
 			// nothing moves further in a step than `courant` allows. Made to take the rest of an update in one go,
 			// a bag shaken hard lost a twelfth of its area and, once, its numbers: record 29.)
-			if (remaining - dt < 1e-9 || (options.stepsAtMost > 0 && !bag.on && steps >= options.stepsAtMost - 1)) dt = remaining;
+			if (remaining - dt < 1e-9) dt = remaining;
+			else if (options.stepsAtMost > 0 && !bag.on && steps >= options.stepsAtMost - 1) { dt = remaining; stats.clipped += 1; }
 			// (With a bag, a last bit of the update shorter than a tenth of this step is taken along: on its own it costs a whole step.)
 			else if (bag.on && remaining - dt < 0.1 * dt) dt = remaining;
 			step(dt, gx, gy);
@@ -6118,25 +6720,38 @@ function build(memory = null) {
 		if (options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, particles.n)); wheel.wasY.set(particles.y.subarray(0, particles.n)); } separate(); if (wheel.on) keepOut(0, wheel.cos, wheel.sin, 1); if (bag.on) keepIn(true); spent.separate += performance.now() - before; }
 		if (bag.immersed && options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); use(1); separate(); keepAround(true); use(0); job[J_LAYER] = 0; spent.separate += performance.now() - before; }
 		// (Air that has come to lie under open space leaves: the box's own liquid, or the liquid around a bag. A bag keeps what it holds.)
-		// (Heat, once an update: record 38. Each liquid by itself: no heat passes a bag's membrane.)
+		// (Record 66: the room's temperature has been changed. And a sealed box's gas that warms as it is squeezed is followed from the start.)
+		if (heat.ambient !== options.ambient) roomChanged();
+		if (options.gasHeat && options.sealed && options.atmosphere > 0 && !bag.on) heat.on = true;
+		// (Heat, once an update: record 38. Each liquid by itself, and then what passes a bag's membrane: record 66.)
 		if (heat.on) {
 			const before = performance.now();
 			exchangeHeat();
 			if (bag.immersed) { use(1); exchangeHeat(); use(0); }
+			if (bag.on && options.membraneHeat > 0) passMembrane();
 			spent.heat += performance.now() - before;
+		}
+		// (What is dissolved, once an update, after the heat: record 59. Each liquid by itself: nothing passes a bag's membrane.)
+		if (solutes.live.length > 0) {
+			const before = performance.now();
+			exchangeSolutes();
+			if (bag.immersed) { use(1); exchangeSolutes(); use(0); }
+			spent.solutes += performance.now() - before;
 		}
 		// (With an atmosphere the air that reaches a body of gas is taken by it, or by the air outside: `settleGas`.)
 		if (gas.any && !(options.atmosphere > 0 && !bag.on)) {
 			if (!bag.on) releaseGas(lastGx, lastGy);
 			else if (bag.immersed) { use(1); releaseGas(lastGx, lastGy); use(0); }
 		}
+		// (The strands of seaweed, once an update: record 67. Not with a bag.)
+		if (weeds.count > 0 && !bag.on) swayWeeds(lastGx, lastGy);
 		moves += 1;
 		return steps;
 	}
 
 	/** Every array of the box, to wipe when a simulation starts. */
 	const arrays = [U, V, cells, system, corners, fine, pairs, particles, outer.U, outer.V, outer.cells, outer.fine, outer.particles, outer].flatMap((group) => Object.values(group).filter((value) => ArrayBuffer.isView(value)));
-	arrays.push(known, layer, out);
+	arrays.push(known, layer, out, solutes.held[0], solutes.held[1]);
 	let generation = 0;
 
 	/** Starts the box over with these options and returns the handle of the new simulation. */
@@ -6157,14 +6772,17 @@ function build(memory = null) {
 		for (const key of Object.keys(stats)) stats[key] = 0;
 		for (const key of Object.keys(spent)) spent[key] = 0;
 		time = 0; updates = 0;
+		solutes.live.length = 0;
 		shapeWall();
 		clearWheel();
 		clearBag();
+		weeds.count = 0;
 		for (const group of [ports, pipes]) for (const value of Object.values(group)) if (ArrayBuffer.isView(value)) value.fill(0);
-		ports.count = 0; pipes.count = 0; pipes.lost = 0; jitter = 0x13579bdf; exchanges = 0;
+		ports.count = 0; pipes.count = 0; pipes.lost = 0; pipes.sources = 0; pipes.made = 0; pipes.drained = 0; jitter = 0x13579bdf; exchanges = 0;
 		gas.released = 0; gas.drawn = 0; gas.known = -1; gas.any = false; gas.steam = false; gas.airKind = -1; gasKind.fill(0);
 		heat.lift.fill(0); heat.lifted = false; heat.gauge = 0;
 		heat.on = false; heat.count = 0; heat.boiled = 0; heat.condensed = 0; heat.escaped = 0; heat.held = 0; heat.lost = 0; heat.walled = 0; heat.rested = 0; heat.tuned = NaN;
+		heat.vented = 0; heat.ambient = options.ambient; heat.liquidWas = NaN;
 		sky.set = -1; sky.cell.fill(0); swollen[0] = 0; swollen[1] = 0;
 		bodies.started = false; bodies.count = 0; bodies.countWas = 0; bodies.edges = 0; bodies.lost = 0; bodies.moved = 0; bodies.shed = 0; bodies.taken = 0; bodies.drawn = 0; bodies.turning = false; bodies.pipeLets.fill(1); bodies.crumbs = 0; bodies.blown = 0; bodies.bubbles = 0; bodies.joined = 0; bodies.airAt.fill(0); bodies.airWarmAt.fill(0); bodies.turn = 0; bodies.air = 0; puffs.n = 0; gas.alone = false; gas.lone = false; bodies.closed = 0; bodies.steps = 0; bodies.sealedSum = 0; bodies.sealedMost = 0;
 		bodies.label.fill(0); bodies.was.fill(0);
@@ -6253,7 +6871,7 @@ function build(memory = null) {
 					for (const set of [particles, outer.particles]) for (let p = 0; p < set.n; p += 1) { const k = set.kind[p]; if (gasKind[k]) continue; const i = Math.floor(set.x[p] * PER_H), j = Math.floor(set.y[p] * PER_H), top = byKind.top[k] + (set === particles ? heat.lift[(j < 0 ? 0 : j > N - 1 ? N - 1 : j) * N + (i < 0 ? 0 : i > N - 1 ? N - 1 : i)] : 0); const warm = set.warmth[p] < top ? set.warmth[p] : top; total += warm; liquid += 1; if (warm < coolest) coolest = warm; if (warm > warmest) warmest = warm; }
 					const points = [];
 					for (let h = 0; h < heat.count; h += 1) points.push({ x: heat.x[h], y: heat.y[h], radius: heat.radius[h], power: heat.power[h], bag: heat.bag[h] === 1, reached: heat.reached[h] });
-					return { on: heat.on, points, coolest: liquid ? options.ambient + coolest : options.ambient, warmest: liquid ? options.ambient + warmest : options.ambient, mean: options.ambient + (liquid ? total / liquid : 0), boiled: heat.boiled, condensed: heat.condensed, escaped: heat.escaped, held: heat.held, lost: heat.lost, walled: heat.walled, rested: heat.rested, lift: heat.lift[0], gauge: heat.gauge };
+					return { on: heat.on, points, coolest: liquid ? options.ambient + coolest : options.ambient, warmest: liquid ? options.ambient + warmest : options.ambient, mean: options.ambient + (liquid ? total / liquid : 0), boiled: heat.boiled, condensed: heat.condensed, escaped: heat.escaped, held: heat.held, lost: heat.lost, walled: heat.walled, rested: heat.rested, vented: heat.vented, lift: heat.lift[0], gauge: heat.gauge };
 				}
 			},
 			/**
@@ -6362,6 +6980,20 @@ function build(memory = null) {
 					return { particles: counts, released: gas.released, drawn: gas.drawn };
 				}
 			},
+			/**
+			 * What is dissolved in the liquids (record 59; see `SOLUTES`). `set(name, value, where)` puts an amount (0 to 1) of
+			 * a part into the liquids within `where`; from then on the box carries that part. `read()` gives, for each part it
+			 * carries, the sum over its particles (`total`: in the liquids, `piped` in the pipes and `left` in cells whose
+			 * particles boiled away) and the least and most in one particle. `values(name)`: by particle, as `state` shows them.
+			 */
+			solutes: {
+				names: [...SOLUTES],
+				get on() { return solutes.live.length > 0; },
+				set(name, value, where) { live(); return setSolute(name, value, where); },
+				clear() { live(); clearSolutes(); },
+				read() { live(); return readSolutes(); },
+				values(name) { live(); return state[SOLUTE_FIELDS[SOLUTES.indexOf(name)]]; }
+			},
 			/** Changes one liquid's dynamic viscosity (Pa s, before `viscosityScale`) while the simulation runs. */
 			setViscosity(name, value) {
 				live();
@@ -6381,6 +7013,10 @@ function build(memory = null) {
 			 * head does (see `letOut`). A pipe that stays in the list keeps what it holds. `read()` gives what the pipes hold and what has
 			 * passed each port, `content(pipe, parts)` the liquids along a pipe from its outlet end to its inlet end,
 			 * `warmth(pipe)` the mean temperature of what it holds.
+			 *   Record 62: a pipe with `source` (a liquid's name; outlets only) is a faucet, whose liquid is made as it
+			 * is drawn on until the box is nine tenths full, `paint`ed as it says; one with `sink: true` (inlets only)
+			 * is a drain, which keeps nothing of what it takes. `read()` gives the particles made and thrown away. An
+			 * outlet may say `up: true` to let the liquid out against gravity.
 			 *   With a bag in the box (record 30) a port is `{ bag: true, radius }`: it sits at the middle of the
 			 * bag and moves with it. A pipe may say `content` (the liquids it holds to begin with, by name, in the
 			 * order they leave; this replaces what it held) and `push` (the pressure in Pa up to which its pump
@@ -6395,12 +7031,14 @@ function build(memory = null) {
 				read() {
 					live();
 					return {
-						lost: pipes.lost,
+						lost: pipes.lost, made: pipes.made, drained: pipes.drained,
 						pipes: Array.from({ length: pipes.count }, (_, pipe) => ({ flow: pipes.flow[pipe], capacity: pipes.capacity[pipe], push: pipes.push[pipe], held: pipes.length[pipe] })),
 						ports: Array.from({ length: ports.count }, (_, m) => ({
-							inlet: ports.inlet[m] === 1, pipe: ports.pipe[m], bag: ports.bag[m] === 1, x: ports.x[m], y: ports.y[m], radius: ports.radius[m], spread: ports.spread[m], open: ports.open[m],
+							inlet: ports.inlet[m] === 1, pipe: ports.pipe[m], bag: ports.bag[m] === 1, up: ports.up[m] === 1, x: ports.x[m], y: ports.y[m], radius: ports.radius[m], spread: ports.spread[m], open: ports.open[m],
 							// Whether the port has no cell to work on: a bag lies over it (record 34), or it lies outside the wall.
 							resting: ports.cellCount[m] === 0,
+							// Record 63: 1 while an inlet of the liquid around holds a bag's membrane, 2 while an outlet pushes it off.
+							holds: bag.on && bag.immersed ? ports.gripped[m] : 0,
 							// Area per second the port moved in the last step as the pressure saw it, and the particles that have passed it, per liquid.
 							asked: Math.abs(ports.asked[m]), passed: Array.from(ports.passed.subarray(m * MOST_KINDS, m * MOST_KINDS + kinds.length))
 						}))
@@ -6476,6 +7114,21 @@ function build(memory = null) {
 			bag: {
 				set(spec) { live(); setBag(spec); },
 				read() { live(); return readBag(); }
+			},
+			/**
+			 * Strands of seaweed (record 67; see `swayWeeds`). `set([{ x, y, length }])` puts strands in the box, each rooted
+			 * at a place (metres, y up) with its length; `set([])` takes them away. A strand set again with the same length keeps
+			 * its shape and follows its root. `read()` gives each strand's nodes, from the root (`x`, `y`), and the distance
+			 * between them. They rest while a bag is in the box, and pass through a wheel.
+			 */
+			weeds: {
+				set(list) { live(); setWeeds(list); },
+				read() {
+					live();
+					const strands = [];
+					for (let s = 0; s < weeds.count; s += 1) { const base = s * WEED_NODES, end = base + weeds.nodes[s]; strands.push({ x: weeds.x.slice(base, end), y: weeds.y.slice(base, end), spacing: weeds.spacing[s] }); }
+					return strands;
+				}
 			},
 			/** The lab's measures of the current state. */
 			diagnostics() { live(); return diagnostics(); }
