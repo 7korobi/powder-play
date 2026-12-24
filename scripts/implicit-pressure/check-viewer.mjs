@@ -253,12 +253,12 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const done = during.find((message) => message.type === 'bench' && message.done);
 	const parts = during.filter((message) => message.type === 'bench' && !message.done).map((message) => message.id);
 	const scenes = during.filter((message) => message.type === 'scene');
-	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
-	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box');
-	check('measurement reports eight scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag');
+	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag bubbles boil' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012 4480 4480', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
+	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box box box');
+	check('measurement reports ten scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag bubbles boil');
 	if (done) {
-		const [rest, shake, rotating, hard, round, pump, wheel, bag] = done.results;
-		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360);
+		const [rest, shake, rotating, hard, round, pump, wheel, bag, bubbles, boil] = done.results;
+		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360 && bubbles.updates === 360 && boil.updates === 480);
 		// Record 29: the last scene is a bag of 45 mm on the floor, shaken as the box of `shake` is. Only its
 		// frames tell of a bag; it keeps its area, and takes little more than a step an update (the box of
 		// liquid takes two under the same shake: the bag's liquid has nowhere to fall from).
@@ -277,9 +277,16 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 		// The pump lifts liquid to an outlet in the air, from where it falls a few centimetres: at that speed
 		// one step an update is enough (record 23; it took three while the outlet shot the liquid out at 3 m/s).
 		// The frames tell what passes the two ports. The round wall shakes like the box.
-		const flows = during.filter((message) => message.type === 'frame' && message.flow).map((message) => message.flow.rates.map((kinds) => kinds.reduce((sum, rate) => sum + rate, 0)));
+		// (Up to the scene with the bubbles, whose pump is another: records 37 to 39.)
+		const flows = during.slice(0, during.findIndex((message) => message.type === 'bench' && message.id === 'bubbles')).filter((message) => message.type === 'frame' && message.flow).map((message) => message.flow.rates.map((kinds) => kinds.reduce((sum, rate) => sum + rate, 0)));
 		const flowing = flows[flows.length - 1] ?? [0, 0];
 		check('the new scenes do their work', pump.steps < 1.2 && flowing.length === 2 && flowing.every((rate) => near(rate, 0.003, 0.0003)) && round.steps > 1.5 && round.steps < 4, `round ${round.steps.toFixed(2)} pump ${pump.steps.toFixed(2)}, ${flowing.map((rate) => (rate * 1e4).toFixed(1)).join(' / ')} cm2/s through the ports`);
+		// Records 37 to 39: the two last scenes. Air appears in the scene with the bubbles and in no scene before it, and
+		// only the frames of the last scene carry temperatures: the scenes before these run as they always have.
+		const at = (id) => during.findIndex((message) => message.type === 'bench' && message.id === id);
+		const gassy = during.map((message, index) => (message.type === 'frame' && message.liquids ? index : -1)).filter((index) => index >= 0), heated = during.map((message, index) => (message.type === 'frame' && message.warmth ? index : -1)).filter((index) => index >= 0);
+		check('air appears in the scene with the bubbles and in none before it', gassy.length >= 1 && gassy[0] > at('bubbles') && during[gassy[0]].liquids.some(({ name }) => name === 'air') && bubbles.steps < 2.5, `${gassy.length} frames name a gas, the first ${gassy[0] - at('bubbles')} messages into the scene; ${bubbles.steps.toFixed(2)} steps an update`);
+		check('only the scene that boils carries temperatures, and its water boils', heated.length >= 5 && heated[0] > at('boil') && gassy.some((index) => index > at('boil') && during[index].liquids.some(({ name }) => name === 'steam')) && boil.steps < 3, `${heated.length} frames with temperatures; ${boil.steps.toFixed(2)} steps an update`);
 		check('cost is steps times the cost of a step', done.results.every((result) => near(result.secondsPerSecond, (result.steps * stepCostMs * 120) / 1000, 1e-9) && near(result.median % stepCostMs, 0, 1e-9)), done.results.map((result) => result.secondsPerSecond.toFixed(3)).join(' '));
 		// The same scenes as `measure.mjs scenes`, so their step counts are the ledger's. The moving scenes
 		// are chaotic: nudging the start by 1e-13 m moves the shake between 2.01 and 2.08 steps and the
@@ -339,13 +346,13 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	};
 	const { h, marks, done } = run(2);
 	const parts = marks.filter(({ message }) => !message.done).map(({ message }) => `${message.id}/${message.wait}`);
-	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
+	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'boil'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
 	check('and reports all three', Boolean(done) && done.paced === true && done.results.map((result) => `${result.id}/${result.wait}`).join(' ') === parts.slice(1).join(' '));
 	if (done) {
 		// At 2 ms a step the falling stream of the pump (up to five steps an update) is more than this device has time for.
 		check('a device with time to spare keeps the pace either way', done.results.every((result) => result.pace > (result.id === 'pump' ? 0.9 : 0.99) && result.pace <= 1 + 1e-9), done.results.map((result) => result.pace.toFixed(3)).join(' '));
 		check('the cost is still steps times the cost of a step', done.results.every((result) => near(result.secondsPerSecond, (result.steps * 2 * 120) / 1000, 1e-9)));
-		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump', 'wheel', 'bag'].includes(result.id) ? 360 : 480)));
+		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump', 'wheel', 'bag', 'bubbles'].includes(result.id) ? 360 : 480)));
 		// Between the announcements of two parts the engine waited the way the part asked.
 		const waited = marks.slice(1).map(({ message, waits }, index) => ({ wait: marks[index].message.wait, slept: waits.slept - marks[index].waits.slept, polled: waits.polled - marks[index].waits.polled, id: message.id }));
 		check('resting parts sleep and polling parts poll', waited.every(({ wait, slept, polled }) => wait === 'none' || wait === 'auto' || (wait === 'rest' ? polled <= 1 && slept > 200 : slept <= 1 && polled > 200)), waited.map(({ wait, slept, polled }) => `${wait} ${slept}/${polled}`).join(' '));
@@ -983,6 +990,71 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const plain = read();
 	check('with the bag in the air the pipes wait, and without a bag a port that was in the bag is a port in the box', inAir.pipes.length === 1 && inAir.ports.length === 1 && plain.pipes.length === 1 && plain.ports.length === 2 && plain.ports.every((port) => !port.bag)
 		&& plain.pipes[0].flow === 0.003 && Math.abs(plain.ports[1].x - 0.17) < 1e-12 && !failed());
+}
+
+// 27. Air, heat and boiling (records 37 to 39). The page's pump draws air while its inlet lies over the liquid, and
+// the frames name the gas when it first appears and tell every particle's kind. A point of heat reaches the solver,
+// and the frames carry every particle's temperature. Water boils at the point, unless the page has turned boiling
+// off. A point the page has put in a bag in the liquid sits at the bag's middle, as a port does.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const count = (name) => { const told = h.sent.findLast((message) => message.type === 'frame' && message.kind), names = h.sent.findLast((message) => (message.type === 'frame' || message.type === 'scene') && message.liquids).liquids.map((liquid) => liquid.name); return told ? told.kind.reduce((sum, kind) => sum + (names[kind] === name ? 1 : 0), 0) : 0; };
+	h.receive({ type: 'tune', values: {} });
+	h.receive({ type: 'pipes', pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.1, y: 0.015, radius: 0.008, spread: 0, open: 1 }] }] });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.7, shape: 'box' });
+	h.pass(1500);
+	const named = h.sent.find((message) => message.type === 'frame' && message.liquids), gas = h.simulation.gas.read();
+	check('the page\'s pump draws air over the liquid, and the frames name the gas when it first appears', h.simulation.options.air === true && gas.drawn > 100 && Boolean(named) && named.liquids.map(({ name }) => name).join(' ') === 'water air' && named.kind.length === named.positions.length / 2 && !failed(), `${gas.drawn} of air drawn in 1.5 s; liquids ${named?.liquids.map(({ name }) => name).join(' ')}`);
+	check('the frames tell which particles are air', count('air') === gas.particles.air && gas.particles.air > 5 && last().positions.length === 2 * h.simulation.state.n, `${count('air')} told, ${gas.particles.air} in the box`);
+	check('the rates at the ports count the air, and the pipe\'s strip shows it', last().flow.rates[0].length === 2 && last().flow.rates[0][1] > 0.0005 && last().flow.rates[1][1] > 0.0005, `inlet ${(last().flow.rates[0][1] * 1e4).toFixed(1)}, outlet ${(last().flow.rates[1][1] * 1e4).toFixed(1)} cm2/s of air`);
+	h.receive({ type: 'tune', values: { air: false } });
+	h.pass(100);
+	const before = h.simulation.gas.read().drawn;
+	h.pass(500);
+	check('with air turned off on the page the pump draws none', h.simulation.options.air === false && h.simulation.gas.read().drawn === before);
+	// Heat: a point at the floor, strong.
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.01, radius: 0.015, power: 400 }] });
+	h.pass(1500);
+	const warm = last(), told = h.simulation.heat.read();
+	check('a point of heat reaches the solver, and the frames carry every particle\'s temperature', told.on && told.points.length === 1 && told.points[0].power === 400 && warm.warmth instanceof Uint8Array && warm.warmth.length === warm.positions.length / 2 && Math.max(...warm.warmth) >= 190 && Math.min(...warm.warmth) >= 39 && !failed(), `warmest ${Math.max(...(warm.warmth ?? [0])) / 2} C, coolest ${Math.min(...(warm.warmth ?? [0])) / 2} C`);
+	check('water boils at the point, and the frames name the steam and say that it takes four particles\' room', told.boiled > 5 && h.sent.some((message) => message.type === 'frame' && message.liquids?.some(({ name, size }) => name === 'steam' && size === 4) && message.liquids.every(({ name, size }) => name === 'steam' || size === 1)), `${told.boiled} boiled`);
+	{
+		// (Record 40: a particle at its boiling point holds latent heat on top. The frames give its temperature, which stops there.)
+		const { n, warmth } = h.simulation.state; let most = -Infinity; for (let p = 0; p < n; p += 1) if (warmth[p] > most) most = warmth[p];
+		check('the frames give temperatures, which stop at the boiling point whatever latent heat a particle holds', Math.max(...warm.warmth) === 200 && most > 85, `warmest in the frame ${Math.max(...warm.warmth) / 2} C; the most heat a particle holds is ${most.toFixed(0)} K over the box's 20 C`);
+	}
+	h.receive({ type: 'tune', values: { boiling: false } });
+	h.pass(2500);
+	const calm = h.simulation.heat.read().boiled;
+	h.pass(500);
+	check('with boiling turned off on the page no water boils', h.simulation.options.boiling === false && h.simulation.heat.read().boiled === calm && count('steam') === 0, `${count('steam')} of steam left`);
+	h.receive({ type: 'heat', heat: [] });
+	h.pass(100);
+	check('the page takes the points away again', h.simulation.heat.read().points.length === 0 && Boolean(last().warmth));
+	// A new scene keeps the points the page has set, and starts at the temperature the box begins at.
+	h.receive({ type: 'tune', values: { boiling: true, air: true } });
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.07, radius: 0.012, power: -150 }] });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, shape: 'box' });
+	h.pass(600);
+	const cold = h.simulation.heat.read();
+	check('a new scene has the page\'s points from its start', cold.on && cold.points.length === 1 && cold.points[0].power === -150 && cold.coolest < 5 && cold.warmest <= 20 + 1e-9 && !failed(), `coolest ${cold.coolest.toFixed(1)} C`);
+}
+{
+	const h = harness();
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	h.receive({ type: 'tune', values: {} });
+	h.receive({ type: 'heat', heat: [{ x: 0.02, y: 0.02, radius: 0.015, power: 150, bag: true }] });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.7, shape: 'box', bag: { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, immersed: true, liquid: 'oil' } });
+	h.pass(1000);
+	const point = h.simulation.heat.read().points[0], membrane = h.simulation.bag.read(), { n, around, warmth } = h.simulation.state;
+	// (The middle of the area within the membrane. No pipe is set here, so the solver does not look it up for a port.)
+	const middle = { x: 0, y: 0 };
+	{ let twice = 0, sx = 0, sy = 0; const { x, y } = membrane; for (let k = 0; k < x.length; k += 1) { const next = (k + 1) % x.length, cross = (x[k] - x[0]) * (y[next] - y[0]) - (x[next] - x[0]) * (y[k] - y[0]); twice += cross; sx += (x[k] + x[next] - 2 * x[0]) * cross; sy += (y[k] + y[next] - 2 * y[0]) * cross; } middle.x = x[0] + sx / (3 * twice); middle.y = y[0] + sy / (3 * twice); }
+	let inBag = 0, outside = 0;
+	for (let p = 0; p < n; p += 1) { if (p < n - around) inBag += warmth[p] / (n - around); else outside += warmth[p] / around; }
+	check('a point of heat the page has put in the bag goes with the bag, at its middle, and warms only what the bag holds', point.bag && point.radius <= 0.008 && membrane.y.reduce((sum, value) => sum + value, 0) / membrane.y.length > 0.1 && Math.hypot(point.x - middle.x, point.y - middle.y) < 0.002 && inBag > 5 && outside === 0 && !failed(), `${(Math.hypot(point.x - middle.x, point.y - middle.y) * 1000).toFixed(2)} mm from the middle; the bag's liquid ${inBag.toFixed(1)} K warmer, the water around ${outside.toFixed(2)} K`);
 }
 
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);

@@ -2,7 +2,9 @@
 // and the helper threads; for what record 23 put right in how an outlet lets the liquid out; for the
 // outlets of record 24 that scatter it as a shower head does; for the waterwheel of record 25; and for
 // its thin paddles, and the drops that lie on a paddle, of record 26; for the bearing's load of record 27; and
-// for the rubber bag of record 28 (stage 1: a closed bag in the air), and of records 32 and 33 (a bag in the liquid of the box).
+// for the rubber bag of record 28 (stage 1: a closed bag in the air), and of records 32 and 33 (a bag in the liquid of the box);
+// and for air, heat and boiling of records 37 to 39; for the gas that has a pressure, particles of air, vapour and a
+// temperature of records 42 to 46; for the bubbles of blown air of record 49; and for the box's own temperature of record 50.
 // Run it after changing the solver:
 //
 //   node scripts/implicit-pressure/check-solver.mjs
@@ -964,6 +966,693 @@ const deepest = (simulation) => {
 	}
 }
 // 10. Helper threads: the same bits as one thread, whoever takes which piece.
+{
+	// Air, heat and boiling (records 37 to 39).
+	const again = await load('./mac-apic.mjs', 'again');
+	const kindCount = (simulation, name) => { const kind = simulation.kinds.findIndex((entry) => entry.name === name); let count = 0; if (kind >= 0) for (let p = 0; p < simulation.state.n; p += 1) if (simulation.state.kind[p] === kind) count += 1; return count; };
+	const run = (simulation, updates, pull = down) => { for (let update = 0; update < updates; update += 1) simulation.update(pull); };
+	const airPump = (flow = 0.0005) => [{ flow, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.1, y: 0.015, radius: 0.008 }] }];
+	const boxPump = [{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] }];
+	{
+		// Air off is the default, and with it on nothing changes until air appears.
+		const plain = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 }), airy = again.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, air: true });
+		plain.pipes.set(boxPump); airy.pipes.set(boxPump);
+		const at = firstDifference(plain, airy, shake(0.5, 2), 240);
+		check('with air on, a pump whose inlet lies under liquid computes the same bits as with air off', at < 0 && airy.gas.read().drawn === 0 && airy.kinds.length === 3, at < 0 ? `air drawn ${airy.gas.read().drawn}` : `differs from update ${at}`);
+	}
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7, air: true }), first = simulation.state.n;
+		simulation.pipes.set(airPump());
+		run(simulation, 480);
+		const told = simulation.gas.read(), air = kindCount(simulation, 'air'), held = simulation.pipes.read().pipes[0].held;
+		check('an inlet in open space draws air at the pump\'s rate, without taking a particle', Math.abs(told.drawn - 320) <= 4 && simulation.state.n - air === first, `${told.drawn} drawn in 4 s (320 asked for), ${simulation.state.n - air} of ${first} particles of water`);
+		check('the outlet under water lets the air out as bubbles, and they leave the box at the surface', air >= 8 && air <= 60 && told.released + air + held === told.drawn && simulation.stats.unconverged === 0, `${air} in the box, ${told.released} gone, ${held} in the pipe`);
+		let highest = 0; const kind = simulation.kinds.findIndex((entry) => entry.name === 'air');
+		for (let p = 0; p < simulation.state.n; p += 1) if (simulation.state.kind[p] === kind && simulation.state.y[p] > highest) highest = simulation.state.y[p];
+		check('no air lies on the liquid', highest < 0.16, `highest bubble at ${(highest * 1000).toFixed(0)} mm, the surface at about 140`);
+		// Air off: the same pump runs dry, as it always did.
+		const dry = solver.createSimulation({ liquids: ['water'], fill: 0.7 });
+		dry.pipes.set(airPump());
+		run(dry, 120);
+		check('without air, an inlet in open space draws nothing', dry.gas.read().drawn === 0 && dry.state.n === first && dry.kinds.length === 1);
+	}
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7, air: true }), first = simulation.state.n;
+		simulation.pipes.set([{ flow: 0.001, capacity: 0, content: new Array(200).fill('air'), outlets: [{ x: 0.1, y: 0.015, radius: 0.008 }] }]);
+		run(simulation, 60);
+		const midway = kindCount(simulation, 'air');
+		run(simulation, 360);
+		check('a pipe can hold air, and all of it has left the box soon after it was let out', midway > 10 && kindCount(simulation, 'air') === 0 && simulation.gas.read().released === 200 && simulation.state.n === first, `${midway} bubbles after 0.5 s, ${simulation.gas.read().released} gone after 3.5 s`);
+	}
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7, air: true });
+		simulation.bag.set({ x: 0.1, y: 0.04, radius: 0.025, tension: 10, stiffness: 40, immersed: true, liquid: 'air' });
+		const before = simulation.bag.read(), held = kindCount(simulation, 'air');
+		run(simulation, 240);
+		const after = simulation.bag.read(), centre = after.y.reduce((sum, value) => sum + value, 0) / after.y.length;
+		check('a bag of air floats on the liquid and keeps its air', centre > 0.13 && Math.abs(after.area - before.area) < 0.01 * before.area && kindCount(simulation, 'air') === held && held > 250 && simulation.gas.read().released === 0, `centre at ${(centre * 1000).toFixed(0)} mm, ${held} particles of air`);
+	}
+	{
+		// Heat. A point of no power starts nothing.
+		const plain = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 }), idle = again.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+		idle.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 0 }]);
+		const at = firstDifference(plain, idle, shake(0.5, 2), 120);
+		check('until a point warms or cools, the box computes the same bits', at < 0 && idle.heat.read().on === false, at < 0 ? '' : `differs from update ${at}`);
+	}
+	{
+		const thirds = (simulation) => { const sum = [0, 0, 0], count = [0, 0, 0]; let speed = 0; for (let p = 0; p < simulation.state.n; p += 1) { const k = Math.min(2, Math.floor(simulation.state.y[p] / 0.0467)); sum[k] += simulation.state.warmth[p]; count[k] += 1; speed += Math.hypot(simulation.state.vx[p], simulation.state.vy[p]); } return { speed: speed / simulation.state.n, warm: sum.map((value, k) => 20 + value / Math.max(1, count[k])) }; };
+		const warmed = (expansion) => { const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7, boiling: false, expansion }); simulation.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 150 }]); run(simulation, 480); return { ...thirds(simulation), told: simulation.heat.read(), stats: { ...simulation.stats } }; };
+		const still = warmed(0), turning = warmed(1);
+		check('water warmed from below turns over, and carries the heat up', turning.speed > 0.01 && turning.warm[2] > turning.warm[0] + 5 && turning.stats.unconverged === 0, `mean speed ${(turning.speed * 1000).toFixed(0)} mm/s after 4 s; lowest third ${turning.warm[0].toFixed(1)}, highest third ${turning.warm[2].toFixed(1)} C`);
+		check('without expansion the warmed water stays where it is', still.speed < 0.001 && still.warm[2] < 20.5, `mean speed ${(still.speed * 1000).toFixed(2)} mm/s; highest third ${still.warm[2].toFixed(1)} C`);
+		check('with boiling off, water gets no hotter than its boiling point', Math.abs(turning.told.warmest - 100) < 0.5 && Math.abs(still.told.warmest - 100) < 1e-9, `warmest ${turning.told.warmest.toFixed(2)} C`);
+	}
+	{
+		const simulation = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, boiling: false });
+		const total = () => { let sum = 0; for (let p = 0; p < simulation.state.n; p += 1) sum += simulation.state.warmth[p]; return sum; };
+		simulation.heat.set([{ x: 0.1, y: 0.07, radius: 0.02, power: 100 }, { x: 0.03, y: 0.03, radius: 0.01, power: -300 }]);
+		run(simulation, 120);
+		const coldest = simulation.heat.read().coolest;
+		simulation.heat.set([]);
+		const kept = total();
+		run(simulation, 240, shake(0.5, 2));
+		const after = total(), told = simulation.heat.read();
+		check('a point that cools stops at 0 degrees', Math.abs(coldest) < 1e-9, `coolest ${coldest.toFixed(3)} C`);
+		check('heat passes between particles and none is lost', kept > 1000 && Math.abs(after - kept) < 1e-6 * kept && told.warmest < simulation.options.ambient + 60 && told.warmest - told.coolest > 1, `sum of warmth ${kept.toFixed(3)} before and ${after.toFixed(3)} after 2 s of shaking`);
+		let wrong = 0;
+		for (let p = 0; p < simulation.state.n; p += 1) { const kind = simulation.kinds[simulation.state.kind[p]], of = simulation.liquids[kind.name]; if (Math.abs(simulation.state.density[p] - kind.density * (1 - of.expansion * simulation.state.warmth[p])) > 1e-9) wrong += 1; }
+		check('a liquid is lighter by its expansion for every kelvin', wrong === 0, `${wrong} particles off`);
+	}
+	{
+		// Boiling.
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7 }), first = simulation.state.n;
+		simulation.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 400 }]);
+		run(simulation, 720);
+		const told = simulation.heat.read(), steam = kindCount(simulation, 'steam');
+		let highest = 0; const kind = simulation.kinds.findIndex((entry) => entry.name === 'steam');
+		for (let p = 0; p < simulation.state.n; p += 1) if (simulation.state.kind[p] === kind && simulation.state.y[p] > highest) highest = simulation.state.y[p];
+		check('water at its boiling point turns into steam, and steam turns back in cooler water or in open space', told.boiled > 30 && told.escaped > 10 && told.boiled === told.condensed + told.escaped + steam && simulation.state.n === first && simulation.stats.unconverged === 0, `${told.boiled} boiled in 6 s: ${told.condensed} turned back in the water, ${told.escaped} in open space, ${steam} are steam`);
+		check('boiling water is no hotter than its boiling point', told.mean < 75 && told.warmest <= 100 + 1e-9, `mean ${told.mean.toFixed(1)} C, warmest ${told.warmest.toFixed(1)} C`);
+		simulation.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 0 }]);
+		run(simulation, 360);
+		check('no steam is left 3 s after the point is turned off', kindCount(simulation, 'steam') === 0 && highest < 0.17, `${kindCount(simulation, 'steam')} particles of steam`);
+		const calm = solver.createSimulation({ liquids: ['water'], fill: 0.7, boiling: false });
+		calm.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 400 }]);
+		run(calm, 240);
+		check('with boiling off there is no steam', calm.heat.read().boiled === 0 && calm.kinds.length === 1);
+	}
+	{
+		// (Syrup boils too, into a vapour of its own: what has boiled comes back as syrup, so the amounts of the liquids stay. Oil does not boil.)
+		const simulation = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 });
+		const amounts = () => [kindCount(simulation, 'oil'), kindCount(simulation, 'water') + kindCount(simulation, 'steam'), kindCount(simulation, 'syrup') + kindCount(simulation, 'syrupSteam')];
+		const first = amounts();
+		simulation.heat.set([{ x: 0.1, y: 0.015, radius: 0.015, power: 400 }]);
+		run(simulation, 600);
+		const vapour = kindCount(simulation, 'syrupSteam'), told = simulation.heat.read(), now = amounts();
+		check('syrup boils into a vapour of its own, and the amounts of the three liquids stay', vapour > 10 && told.boiled > 100 && now.every((count, index) => count === first[index]) && simulation.kinds.length <= 6 && simulation.stats.unconverged === 0, `${vapour} particles of the syrup's vapour after 5 s, ${told.boiled} boiled; oil, water and syrup with their vapours ${now.join(', ')} (at first ${first.join(', ')})`);
+	}
+	{
+		// Record 40: boiling takes latent heat; a vapour takes four particles' room, rises through open space, gives its heat to the lid and falls back as drops.
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7 }), first = simulation.state.n;
+		simulation.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 400 }]);
+		let underLid = 0, drops = 0;
+		for (let update = 1; update <= 960; update += 1) {
+			simulation.update(down);
+			if (update % 30 !== 0) continue;
+			const { n, y, kind } = simulation.state, steam = simulation.kinds.findIndex((entry) => entry.name === 'steam');
+			for (let p = 0; p < n; p += 1) { if (kind[p] === steam) { if (y[p] > 0.19) underLid += 1; } else if (y[p] > 0.17) drops += 1; }
+		}
+		const told = simulation.heat.read(), steam = kindCount(simulation, 'steam'), of = simulation.kinds.find((entry) => entry.name === 'steam');
+		check('water takes its latent heat to boil: a point of 400 K/s boils tens of particles a second, not hundreds', told.boiled > 40 && told.boiled < 400 && told.warmest <= 100 + 1e-9 && simulation.state.n === first && simulation.stats.unconverged === 0, `${told.boiled} boiled in 8 s, the warmest liquid at ${told.warmest.toFixed(2)} C`);
+		check('steam is as heavy as the water it was and four times as large', Math.abs(of.density * 4 - 998.2) < 1e-9 && simulation.liquids.steam.size === 4);
+		check('steam rises through open space to the lid, gives its heat away there and falls back as drops', underLid > 0 && drops > 0 && told.escaped > 20 && told.boiled === told.condensed + told.escaped + steam && told.lost > 400 * told.escaped, `seen under the lid ${underLid} times and as drops above 170 mm ${drops} times; ${told.escaped} turned back in open space, ${told.condensed} in the water, ${steam} are steam; ${told.lost.toFixed(0)} K lost`);
+		// (The heat in the box and the heat lost under the lid: with the point off, their sum stays.)
+		const held = () => { let sum = 0; for (let p = 0; p < simulation.state.n; p += 1) sum += simulation.state.warmth[p]; return sum + simulation.heat.read().lost; };
+		simulation.heat.set([{ x: 0.1, y: 0.01, radius: 0.015, power: 0 }]);
+		const before = held();
+		run(simulation, 360);
+		const after = held();
+		check('the heat in the box and the heat lost under the lid add up to what the point gave', Math.abs(after - before) < 1e-6 * before && kindCount(simulation, 'steam') === 0 && simulation.heat.read().lost > told.lost, `${before.toFixed(3)} K before, ${after.toFixed(3)} K three seconds after the point was turned off; lost ${told.lost.toFixed(0)} K then, ${simulation.heat.read().lost.toFixed(0)} K now`);
+	}
+	{
+		// A closed box: no more boils than it has room for. And a bag swells by the room its vapour takes.
+		const simulation = again.createSimulation({ liquids: ['water'], fill: 0.86 }), first = simulation.state.n;
+		simulation.heat.set([{ x: 0.06, y: 0.02, radius: 0.03, power: 1000 }, { x: 0.14, y: 0.02, radius: 0.03, power: 1000 }]);
+		let most = 0;
+		for (let update = 1; update <= 1440; update += 1) { simulation.update(down); if (update % 20 === 0) { const taken = simulation.state.n + 3 * kindCount(simulation, 'steam'); if (taken > most) most = taken; } }
+		const told = simulation.heat.read();
+		check('no more boils than the closed box has room for', told.held > 0 && most <= 0.9 * 6400 && most > 0.88 * 6400 && simulation.state.n === first && simulation.stats.unconverged === 0, `liquid and vapour took ${most} particles' room at the most (the box has 6400), ${told.held} times a particle found no room, ${told.boiled} boiled`);
+		const bagged = solver.createSimulation({ liquids: ['water'], fill: 0 });
+		bagged.bag.set({ x: 0.1, y: 0.031, radius: 0.03, tension: 10, stiffness: 40 });
+		run(bagged, 240);
+		const was = bagged.bag.read().area;
+		bagged.heat.set([{ x: 0.1, y: 0.02, radius: 0.015, power: 400 }]);
+		run(bagged, 600);
+		const bag = bagged.bag.read(), inBag = kindCount(bagged, 'steam'), expected = (bagged.state.n + 3 * inBag) * 6.25e-6;
+		check('a bag swells by the room its vapour takes', inBag > 50 && Math.abs(bag.area - expected) < 0.02 * expected && bag.area > 1.5 * was && bagged.stats.unconverged === 0, `${inBag} of ${bagged.state.n} particles are steam; the membrane encloses ${(bag.area * 1e4).toFixed(1)} cm2 (${(was * 1e4).toFixed(1)} before, ${(expected * 1e4).toFixed(1)} by the particles)`);
+	}
+	{
+		// Record 42 (a trial): with `atmosphere` the air is bodies of gas, each with a pressure. Without it nothing has changed.
+		const ATM = 101325, water = { liquids: ['water'], arrangement: 'layered', fill: 0.7 }, pocket = { ...water, pockets: [{ x: 0.1, y: 0.04, radius: 0.02 }] };
+		const plain = solver.createSimulation(water);
+		run(plain, 30);
+		const none = plain.bodies.read();
+		check('without an atmosphere there are no bodies of gas', none.atmosphere === 0 && none.list.length === 0 && none.sealedMost === 0 && none.closed === 0);
+		const open = solver.createSimulation({ ...water, atmosphere: ATM });
+		run(open, 60);
+		const outside = open.bodies.read();
+		check('the air over the liquid of a box that is not sealed is the air outside', outside.list.length === 1 && outside.list[0].outside && outside.list[0].pressure === 0 && outside.sealedMost === 0, `${outside.list.length} bodies`);
+		const still = solver.createSimulation({ ...water, atmosphere: ATM, sealed: true });
+		run(still, 240);
+		const one = still.bodies.read();
+		check('the air of a sealed box at rest is one body, at the pressure it started with', one.list.length === 1 && !one.list[0].outside && Math.abs(one.list[0].pressure) < 20 && Math.abs(one.list[0].area - 0.012) < 1e-4 && Math.abs(one.list[0].amount - 0.012) < 1e-4 && still.stats.unconverged === 0, `${(one.list[0].area * 1e4).toFixed(2)} cm2 at ${one.list[0].pressure.toFixed(1)} Pa`);
+		// A round pocket of air under the water: nothing holds it open without an atmosphere; with one it is a bubble.
+		const emptyUnder = (simulation) => { const { n, x, y } = simulation.state, per = new Int32Array(1600); for (let p = 0; p < n; p += 1) per[Math.min(39, Math.floor(y[p] / 0.005)) * 40 + Math.min(39, Math.floor(x[p] / 0.005))] += 1; let empty = 0; for (let c = 0; c < 1040; c += 1) if (per[c] === 0) empty += 1; return empty; };
+		const bubbleOf = (simulation) => {
+			const told = simulation.bodies.read(), label = simulation.bodies.cells();
+			let best = null;
+			for (const body of told.list) {
+				if (body.outside) continue;
+				let sum = 0, many = 0, top = false;
+				for (let c = 0; c < 1600; c += 1) if (label[c] === body.id) { sum += (Math.floor(c / 40) + 0.5) * 0.005; many += 1; if (c >= 1560) top = true; }
+				if (!top && many > 0 && (!best || body.area > best.area)) best = { ...body, height: sum / many };
+			}
+			return best;
+		};
+		const fallen = solver.createSimulation(pocket);
+		const holes = [emptyUnder(fallen)];
+		run(fallen, 12);
+		holes.push(emptyUnder(fallen));
+		check('without an atmosphere a pocket in the water is closed at once', holes[0] > 30 && holes[1] === 0, `${holes[0]} empty cells under the surface at first, ${holes[1]} after 0.1 s`);
+		for (const sealed of [false, true]) {
+			const bubbling = solver.createSimulation({ ...pocket, atmosphere: ATM, sealed });
+			run(bubbling, 6);
+			const early = bubbleOf(bubbling);
+			run(bubbling, 12);
+			const later = bubbleOf(bubbling), ratio = later ? ((ATM + later.pressure) * later.area) / (ATM * later.amount) : 0;
+			check(`with an atmosphere the pocket is a bubble that keeps its air and rises (${sealed ? 'sealed box' : 'box open to the air outside'})`, early !== null && later !== null && Math.abs(early.area - 12.9e-4) < 1e-4 && early.pressure > 400 && early.pressure < 1200 && Math.abs(ratio - 1) < 0.05 && later.area > 11e-4 && later.height > early.height + 0.02 && bubbling.stats.unconverged === 0, early && later ? `${(early.area * 1e4).toFixed(2)} cm2 at ${early.pressure.toFixed(0)} Pa and ${(early.height * 1000).toFixed(0)} mm after 0.05 s, ${(later.area * 1e4).toFixed(2)} cm2 at ${(later.height * 1000).toFixed(0)} mm after 0.15 s; pressure x area ${ratio.toFixed(3)} of the amount` : 'no bubble');
+		}
+		const thin = solver.createSimulation({ ...pocket, atmosphere: ATM / 20, sealed: true });
+		run(thin, 6);
+		const pressed = bubbleOf(thin);
+		check('under a twentieth of the atmosphere the water presses the bubble visibly smaller', pressed !== null && pressed.area > 9e-4 && pressed.area < 11.6e-4 && pressed.pressure > 500, pressed ? `${(pressed.area * 1e4).toFixed(2)} cm2 at ${pressed.pressure.toFixed(0)} Pa after 0.05 s (12.9 cm2 at first)` : 'no bubble');
+		// The box turned over at once: the water must change places with the air, which takes time, and the box keeps its air.
+		const halfWay = (options, updates) => {
+			const simulation = solver.createSimulation(options);
+			let half = -1;
+			for (let update = 1; update <= updates; update += 1) {
+				simulation.update(() => [0, G]);
+				if (half < 0) { const { n, y } = simulation.state; let sum = 0; for (let p = 0; p < n; p += 1) sum += y[p]; if (sum / n >= 0.1) half = update / 120; }
+			}
+			// (The module keeps one box: what is asked of this one is asked before the next is made.)
+			const told = simulation.bodies.read();
+			return { half, unconverged: simulation.stats.unconverged, lost: told.lost, largest: told.list.filter((body) => !body.outside).sort((a, b) => b.cells - a.cells)[0] };
+		};
+		const slab = halfWay(water, 60), turnedSealed = halfWay({ ...water, atmosphere: ATM, sealed: true }, 360), turnedOpen = halfWay({ ...water, atmosphere: ATM }, 360);
+		const kept = turnedSealed.largest, hung = turnedOpen.largest;
+		check('turned over, the water falls as one slab without an atmosphere and changes places with the air with one', slab.half > 0 && slab.half < 0.15 && turnedSealed.half > 0.3 && turnedSealed.half < 1 && turnedOpen.half > 0.3 && turnedOpen.half < 1 && turnedSealed.unconverged === 0 && turnedOpen.unconverged === 0, `half the way after ${slab.half.toFixed(2)} s, ${turnedSealed.half.toFixed(2)} s sealed, ${turnedOpen.half.toFixed(2)} s open`);
+		check('a sealed box turned over keeps its air, at the pressure it had', kept !== undefined && kept.cells > 440 && Math.abs(kept.amount - 0.012) < 2.4e-4 && Math.abs(kept.pressure) < 500 && turnedSealed.lost === 0, kept ? `${kept.cells} cells, amount ${(kept.amount * 1e4).toFixed(1)} cm2, ${kept.pressure.toFixed(0)} Pa` : 'no body');
+		check('in a box open to the air outside the air ends under the water, below the atmosphere by no more than the water\'s weight', hung !== undefined && hung.cells > 440 && hung.pressure < -100 && hung.pressure > -1600, hung ? `${hung.cells} cells at ${hung.pressure.toFixed(0)} Pa (the water's weight: ${(998.2 * G * 0.14).toFixed(0)} Pa)` : 'no body');
+		// Shaken at the water's own beat with the lid closed: the pressure stays near the atmosphere's.
+		const shaken = solver.createSimulation({ ...water, atmosphere: ATM, sealed: true });
+		let low = 0, high = 0, finite = true;
+		for (let update = 1; update <= 360; update += 1) {
+			shaken.update((t) => [0.5 * G * Math.sin(4 * Math.PI * t), -G]);
+			for (const body of shaken.bodies.read().list) if (body.cells >= 40) { if (body.pressure < low) low = body.pressure; if (body.pressure > high) high = body.pressure; }
+		}
+		for (let p = 0; p < shaken.state.n; p += 1) if (!Number.isFinite(shaken.state.x[p] + shaken.state.y[p])) finite = false;
+		const after = shaken.bodies.read();
+		check('a sealed box shaken hard keeps its air near the pressure it had', finite && shaken.stats.unconverged === 0 && low > -3000 && high < 3000 && after.lost === 0 && after.sealedMost > 1, `between ${low.toFixed(0)} and ${high.toFixed(0)} Pa in bodies of 40 cells or more; up to ${after.sealedMost} sealed bodies at once`);
+	}
+	{
+		// Record 43: particles carry the gas. A sealed body's gas is with its puffs, a bubble smaller than a cell goes on as particles of air.
+		const ATM = 101325, water = { liquids: ['water'], arrangement: 'layered', fill: 0.7 }, small = { ...water, pockets: [{ x: 0.1, y: 0.03, radius: 0.01 }] };
+		const plain = solver.createSimulation(water);
+		run(plain, 30);
+		const none = plain.bodies.read();
+		check('without an atmosphere there are no puffs and no gas to count', none.puffs.length === 0 && none.gas.total === 0 && none.shed === 0 && none.taken === 0);
+		const still = solver.createSimulation({ ...water, atmosphere: ATM, sealed: true });
+		run(still, 120);
+		const calm = still.bodies.read(), cellsOf = still.bodies.cells();
+		const inTheirBody = calm.puffs.every((puff) => cellsOf[Math.floor(puff.y / 0.005) * 40 + Math.floor(puff.x / 0.005)] === puff.id);
+		const shares = calm.puffs.reduce((sum, puff) => sum + puff.amount, 0);
+		check('the air over the liquid of a sealed box is held by 14 puffs with equal shares, spread over it', calm.puffs.length === 14 && inTheirBody && Math.abs(shares - calm.list[0].amount) < 1e-12 && calm.puffs.every((puff) => Math.abs(puff.amount - calm.puffs[0].amount) < 1e-15) && Math.abs(calm.puffs[0].area - 0.012 / 14) < 2e-6 && still.kinds.length === 1, `${calm.puffs.length} puffs of ${(calm.puffs[0].area * 1e4).toFixed(2)} cm2; kinds ${still.kinds.map((kind) => kind.name).join('+')}`);
+		// (No two of them in the same place: the nearest pair is further apart than a cell and a half.)
+		let nearest = Infinity;
+		for (let a = 0; a < calm.puffs.length; a += 1) for (let b = a + 1; b < calm.puffs.length; b += 1) nearest = Math.min(nearest, Math.hypot(calm.puffs[a].x - calm.puffs[b].x, calm.puffs[a].y - calm.puffs[b].y));
+		check('the puffs of a body keep apart', nearest > 0.02, `the nearest two are ${(nearest * 1000).toFixed(1)} mm apart`);
+		// Shaken with the lid closed: the gas is in the bodies, in the liquid as particles of air, or in the crumbs, and the sum stays.
+		const shaken = solver.createSimulation({ ...water, atmosphere: ATM, sealed: true });
+		let least = Infinity, most = -Infinity, airMost = 0, puffsRight = true;
+		for (let update = 1; update <= 360; update += 1) {
+			shaken.update((t) => [0.5 * G * Math.sin(4 * Math.PI * t), -G]);
+			const told = shaken.bodies.read();
+			least = Math.min(least, told.gas.total); most = Math.max(most, told.gas.total); airMost = Math.max(airMost, told.gas.inLiquid / 6.25e-6);
+			if (update % 30 === 0) for (const body of told.list) { const sum = told.puffs.filter((puff) => puff.id === body.id).reduce((total, puff) => total + puff.amount, 0); if (Math.abs(sum - body.amount) > 1e-9 * body.amount) puffsRight = false; }
+		}
+		const after = shaken.bodies.read(), airKind = shaken.kinds.findIndex((kind) => kind.name === 'air');
+		let airNow = 0;
+		for (let p = 0; p < shaken.state.n; p += 1) if (shaken.state.kind[p] === airKind) airNow += 1;
+		check('a sealed box shaken hard keeps all of its gas: in its bodies, and as particles of air in the liquid', Math.abs(least - 0.012) < 1e-6 && most - least < 1e-12 && after.lost === 0 && after.moved === 0 && after.shed > 1e-4 && after.taken > 1e-4 && airMost >= 10 && Math.abs(after.gas.inLiquid - airNow * 6.25e-6) < 1e-12 && shaken.stats.unconverged === 0, `between ${(least * 1e4).toFixed(6)} and ${(most * 1e4).toFixed(6)} cm2; ${(after.shed * 1e4).toFixed(1)} cm2 shed into the liquid and ${(after.taken * 1e4).toFixed(1)} taken back, up to ${airMost.toFixed(0)} particles of air at once`);
+		check('every sealed body\'s puffs hold what the body holds', puffsRight && after.puffs.length >= 10);
+		// A bubble too small to stay a body: its gas reaches the air over the liquid all the same.
+		for (const sealed of [true, false]) {
+			const rising = solver.createSimulation({ ...small, atmosphere: ATM, sealed });
+			run(rising, 1);
+			const first = rising.bodies.read();
+			run(rising, 179);
+			const last = rising.bodies.read(), under = last.list.filter((body) => !body.outside && body.cells < 300).reduce((sum, body) => sum + body.amount, 0) + last.gas.inLiquid;
+			if (sealed) check('the gas of a small bubble comes up to the air over the liquid (sealed box)', Math.abs(first.gas.total - 0.012324) < 2e-6 && Math.abs(last.gas.total - first.gas.total) < 1e-9 && under < 1e-5 && last.shed > 5e-5 && last.lost === 0 && rising.stats.unconverged === 0, `${(first.gas.total * 1e4).toFixed(2)} cm2 in the box at first and ${(last.gas.total * 1e4).toFixed(2)} after 1.5 s, of which ${(under * 1e4).toFixed(2)} still under the surface; ${(last.shed * 1e4).toFixed(2)} cm2 went as particles`);
+			else check('the gas of a small bubble leaves a box that is open to the air outside', under < 1e-5 && last.gas.total < 1e-5 && last.shed > 5e-5 && rising.stats.unconverged === 0, `${(last.gas.total * 1e4).toFixed(2)} cm2 left in the box after 1.5 s; ${(last.shed * 1e4).toFixed(2)} cm2 went as particles, ${(last.lost * 1e4).toFixed(2)} cm2 of them out`);
+		}
+	}
+	{
+		// Record 44: bodies of gas with pipes and with the wheel.
+		const ATM = 101325, PARTICLE = 6.25e-6, water = { liquids: ['water'], arrangement: 'layered', fill: 0.7 }, shut = { ...water, atmosphere: ATM, sealed: true };
+		const top = { x: 0.05, y: 0.18, radius: 0.008 }, floor = { x: 0.1, y: 0.015, radius: 0.008 }, low = { x: 0.15, y: 0.03, radius: 0.01 };
+		const largest = (told) => told.list.filter((body) => !body.outside).sort((a, b) => b.cells - a.cells)[0];
+		// An air pump in a sealed box: what it draws from the air over the liquid comes out at the floor (as bubbles since record 49; the particles of air in the liquid are what the bubbles shed), and the box keeps its gas.
+		const round = solver.createSimulation(shut);
+		round.pipes.set([{ flow: 0.0005, capacity: 0, inlets: [top], outlets: [floor] }]);
+		let least = Infinity, most = -Infinity, airMost = 0;
+		for (let update = 1; update <= 240; update += 1) {
+			round.update(() => [0, -G]);
+			const told = round.bodies.read();
+			least = Math.min(least, told.gas.total); most = Math.max(most, told.gas.total); airMost = Math.max(airMost, told.gas.inLiquid / PARTICLE);
+		}
+		const pumped = round.bodies.read();
+		check('an air pump in a sealed box draws the air over the liquid at its rate, lets it out as bubbles, and the box keeps all of its gas', most - least < 1e-12 && Math.abs(pumped.drawn - 0.001) < 2e-5 && pumped.bubbles >= 2 && pumped.blown > 0.0005 && pumped.lost === 0 && pumped.pumps[0] === 1 && round.stats.unconverged === 0,
+			`${(pumped.drawn * 1e4).toFixed(2)} cm2 drawn in 2 s at 5 cm2/s; ${(least * 1e4).toFixed(6)} to ${(most * 1e4).toFixed(6)} cm2 in the box and its pipe; ${pumped.bubbles} bubbles started, which took ${(pumped.blown * 1e4).toFixed(2)} cm2; up to ${airMost.toFixed(0)} particles of air in the liquid`);
+		// Air let in from a tank: the box holds more, and its pressure is the gas law's.
+		const filled = solver.createSimulation(shut);
+		filled.pipes.set([{ flow: 0.001, capacity: 0, content: new Array(100).fill('air'), outlets: [floor] }]);
+		run(filled, 1);
+		const before = filled.bodies.read().gas.total;
+		run(filled, 299);
+		const more = filled.bodies.read(), head = largest(more), lawful = ATM * (100 * PARTICLE) / 0.012;
+		check('air let into a sealed box from a tank raises its pressure by the gas law', Math.abs(before - (0.012 + 100 * PARTICLE)) < 1e-7 && Math.abs(more.gas.total - before) < 1e-12 && more.gas.inPipes === 0 && head !== undefined && Math.abs(head.pressure - lawful) < 0.05 * lawful && filled.stats.unconverged === 0,
+			`${(before * 1e4).toFixed(4)} cm2 with the tank's 100 particles of air; the air over the liquid ends ${head ? head.pressure.toFixed(0) : '?'} Pa over the atmosphere (the gas law: ${lawful.toFixed(0)} Pa)`);
+		// A pump stops where the pressure it meets is all it can push against.
+		const pressed = solver.createSimulation(shut);
+		pressed.pipes.set([{ flow: 0.003, capacity: 0, push: 3000, content: new Array(1600).fill('water'), outlets: [low] }]);
+		run(pressed, 180);
+		const stopped = pressed.bodies.read(), heldThen = pressed.pipes.read().pipes[0].held;
+		run(pressed, 60);
+		const still = pressed.bodies.read(), heldNow = pressed.pipes.read().pipes[0].held, over = largest(still);
+		check('a pump that pushes 3 kPa stops filling a sealed box when the box pushes back as hard', stopped.pumps[0] < 0.05 && still.pumps[0] < 0.05 && heldNow === heldThen && heldNow > 1500 && over !== undefined && over.pressure > 1500 && over.pressure < 3000 && pressed.stats.unconverged === 0,
+			`the pump keeps ${still.pumps[0].toFixed(2)} of its flow; ${1600 - heldNow} of its tank's 1600 particles went in; the air over the liquid is ${over ? over.pressure.toFixed(0) : '?'} Pa over the atmosphere (the outlet lies 11 cm under the liquid)`);
+		// Water pumped out: the air over it takes the room, thinner by the gas law.
+		const drained = solver.createSimulation(shut);
+		drained.pipes.set([{ flow: 0.003, capacity: 0.03, inlets: [low] }]);
+		run(drained, 240);
+		const thin = drained.bodies.read(), stretched = largest(thin);
+		check('water pumped out of a sealed box stretches the air over it by the gas law', stretched !== undefined && stretched.area > 0.0170 && stretched.area < 0.0185 && Math.abs(stretched.area * (ATM + stretched.pressure) - stretched.amount * ATM) < 0.01 * stretched.amount * ATM && Math.abs(thin.gas.total - 0.012) < 1e-7 && drained.stats.unconverged === 0,
+			stretched ? `${(stretched.area * 1e4).toFixed(1)} cm2 at ${(stretched.pressure / 1000).toFixed(2)} kPa under the atmosphere's pressure after 2 s at 30 cm2/s; it holds ${(stretched.amount * 1e4).toFixed(2)} cm2` : 'no sealed body');
+		// The air itself pumped out: a volume at the box's own pressure each second, so what is left falls off as exp(-flow t / area).
+		const emptied = solver.createSimulation(shut);
+		emptied.pipes.set([{ flow: 0.003, capacity: 0.03, inlets: [top] }]);
+		run(emptied, 1);
+		const whole = emptied.bodies.read().gas.total;
+		run(emptied, 239);
+		const rare = emptied.bodies.read(), left = largest(rare), law = whole * Math.exp(-0.003 * 2 / 0.012);
+		let speed = 0;
+		for (let p = 0; p < emptied.state.n; p += 1) speed += Math.hypot(emptied.state.vx[p], emptied.state.vy[p]);
+		check('a pump that draws the air out of a sealed box takes a share of what is left each second', left !== undefined && Math.abs(left.amount - law) < 0.01 * law && Math.abs(rare.gas.total - whole) < 1e-12 && Math.abs(rare.gas.inPipes + left.amount - whole) < 1e-9 && speed / emptied.state.n < 0.002 && emptied.stats.unconverged === 0,
+			left ? `${(left.amount * 1e4).toFixed(2)} cm2 left after 2 s at 30 cm2/s (as a share each second: ${(law * 1e4).toFixed(2)}), at ${(left.pressure / 1000).toFixed(2)} kPa; ${(rare.gas.inPipes * 1e4).toFixed(2)} cm2 in the pipe; the liquid moves ${(1000 * speed / emptied.state.n).toFixed(2)} mm/s` : 'no sealed body');
+		// In an open box the air a pump blows in leaves at the top.
+		const vented = solver.createSimulation({ ...water, atmosphere: ATM });
+		vented.pipes.set([{ flow: 0.0005, capacity: 0, inlets: [top], outlets: [floor] }]);
+		run(vented, 360);
+		const gone = vented.bodies.read();
+		// (Record 49: the air leaves as bubbles, bodies of gas that the air outside takes in (`joined`), and as the particles their fragments are (`lost`).)
+		const left49 = gone.lost + gone.joined;
+		check('in an open box the air a pump blows in at the floor leaves to the air outside', left49 > 0.0006 && left49 < 0.0015 && gone.bubbles >= 2 && gone.drawn === 0 && gone.gas.total < 0.0009 && Math.abs(left49 + gone.gas.total - 0.0015) < 0.0001 && vented.stats.unconverged === 0, `${(left49 * 1e4).toFixed(1)} of 15 cm2 has left after 3 s (${(gone.joined * 1e4).toFixed(1)} in bubbles, ${(gone.lost * 1e4).toFixed(1)} as particles); ${(gone.gas.total * 1e4).toFixed(2)} cm2 is on its way; ${gone.bubbles} bubbles started`);
+		// The wheel. In the air alone it presses nothing and nothing presses it.
+		const aired = solver.createSimulation({ ...shut, fill: 0.5 });
+		aired.wheel.set({ x: 0.1, y: 0.15, paddles: 8, drive: 'motor', speed: 6 });
+		let twist = 0, low44 = Infinity, high44 = -Infinity, kept = true;
+		const start = (run(aired, 1), aired.bodies.read().gas.total);
+		for (let update = 2; update <= 120; update += 1) {
+			aired.update(() => [0, -G]);
+			const told = aired.bodies.read(), body = largest(told);
+			twist = Math.max(twist, Math.abs(aired.wheel.read().torque)); low44 = Math.min(low44, body.pressure); high44 = Math.max(high44, body.pressure);
+			if (Math.abs(told.gas.total - start) > 1e-12) kept = false;
+		}
+		check('a wheel that turns in the air of a sealed box presses nothing: no torque, and the air keeps its pressure', twist < 1e-9 && low44 > -100 && high44 < 100 && kept && aired.stats.unconverged === 0, `torque up to ${twist.toExponential(1)} N m; the air between ${low44.toFixed(0)} and ${high44.toFixed(0)} Pa`);
+		// A sealed box that starts with a wheel half in its still water starts at the atmosphere's pressure: its air is what the wheel and the liquid leave of the box.
+		const afloat = solver.createSimulation(shut);
+		afloat.wheel.set({ x: 0.1, y: 0.14, paddles: 8 });
+		run(afloat, 1);
+		const sealedIn = afloat.bodies.read().gas.total;
+		run(afloat, 239);
+		const rested = afloat.bodies.read(), pressedOn = largest(rested), resting = afloat.wheel.read().turned;
+		check('a sealed box that starts with a wheel half in its still water starts at the atmosphere\'s pressure, and the wheel stays where it is', Math.abs(resting) < 0.2 && sealedIn > 0.0100 && sealedIn < 0.0101 && Math.abs(rested.gas.total - sealedIn) < 1e-12 && pressedOn !== undefined && Math.abs(pressedOn.pressure) < 500 && afloat.stats.unconverged === 0,
+			`turned ${resting.toFixed(3)} rad in 2 s; the air, ${(sealedIn * 1e4).toFixed(2)} cm2 of it, is ${pressedOn ? pressedOn.pressure.toFixed(0) : '?'} Pa from the atmosphere's pressure`);
+		// Air let in beside it: the air's pressure rises on the paddles in the air and, through the liquid, on those under it, and the two cancel.
+		afloat.pipes.set([{ flow: 0.001, capacity: 0, content: new Array(100).fill('air'), outlets: [{ x: 0.03, y: 0.015, radius: 0.008 }] }]);
+		run(afloat, 360);
+		const risen = largest(afloat.bodies.read()), pushed = afloat.wheel.read().turned - resting;
+		check('more air in the sealed box presses on the wheel\'s paddles from both sides: the wheel stays', risen !== undefined && risen.pressure > 5000 && risen.pressure < 7500 && Math.abs(pushed) < 0.3 && afloat.stats.unconverged === 0,
+			`${risen ? (risen.pressure / 1000).toFixed(2) : '?'} kPa over the atmosphere after 100 particles of air were let in at the far side of the floor; the wheel turned ${pushed.toFixed(3)} rad in those 3 s`);
+		// A wheel in an open box: the pockets of air its paddles take under the water are sealed, not the air outside (the hub over a cell is no lid).
+		const dipped = solver.createSimulation({ ...water, atmosphere: ATM });
+		dipped.wheel.set({ x: 0.1, y: 0.14, paddles: 8, drive: 'motor', speed: 6 });
+		run(dipped, 240);
+		const carried = dipped.bodies.read();
+		check('the air a wheel\'s paddles take under the water of an open box is sealed in (the hub is no lid)', carried.sealedMean > 1.5 && carried.sealedMost >= 4 && dipped.stats.unconverged === 0, `${carried.sealedMean.toFixed(2)} sealed bodies on average, up to ${carried.sealedMost}`);
+		// Water poured on a free wheel: open or sealed, the wheel turns alike, and faster than without an atmosphere (its lower paddles run in the air they hold).
+		const speeds = [];
+		for (const extra of [{}, { atmosphere: ATM }, { atmosphere: ATM, sealed: true }]) {
+			const poured = solver.createSimulation({ ...water, ...extra });
+			poured.wheel.set({ x: 0.11, y: 0.15, paddles: 8 });
+			poured.pipes.set([{ flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.17, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.085, y: 0.19, radius: 0.008 }] }]);
+			run(poured, 180);
+			const from = poured.wheel.read().turned, first = poured.bodies.read().gas.total;
+			let steady = true;
+			for (let update = 181; update <= 420; update += 1) { poured.update(() => [0, -G]); if (extra.sealed && Math.abs(poured.bodies.read().gas.total - first) > 1e-12) steady = false; }
+			speeds.push((poured.wheel.read().turned - from) / 2);
+			if (!steady || poured.stats.unconverged !== 0) speeds.push(NaN);
+		}
+		check('water poured on a free wheel turns it alike in an open box and a sealed one, and faster than with no air to hold', speeds.length === 3 && speeds[1] > 8 && speeds[2] > 8 && Math.abs(speeds[1] - speeds[2]) < 3 && speeds[0] < 0.85 * Math.min(speeds[1], speeds[2]),
+			`${speeds.map((speed) => speed.toFixed(1)).join(', ')} rad/s from 1.5 to 3.5 s: without an atmosphere, open, sealed`);
+	}
+	{
+		// Record 45: with an atmosphere what boils is gas. A particle's worth of vapour takes 142 particles' areas at the atmosphere's pressure and at 100 C (record 46).
+		const ATM = 101325, PARTICLE = 6.25e-6, LATENT = 540, water = { liquids: ['water'], arrangement: 'layered', fill: 0.7 }, floor = { x: 0.1, y: 0.01, radius: 0.015 };
+		const count = (simulation, name) => { let n = 0; const { kind } = simulation.state; for (let p = 0; p < simulation.state.n; p += 1) if (simulation.kinds[kind[p]].name === name) n += 1; return n; };
+		const vapourOf = (told, name) => told.steam.ofKind.find((entry) => entry.name === name)?.particles ?? 0;
+		const inPipes = (simulation, name) => { let n = 0; simulation.pipes.read().pipes.forEach((pipe, at) => { for (const k of simulation.pipes.content(at, pipe.held)) if (k >= 0 && simulation.kinds[k].name === name) n += 1; }); return n; };
+		const heatOf = (simulation, name) => { let sum = 0; const { kind, warmth } = simulation.state; for (let p = 0; p < simulation.state.n; p += 1) if (simulation.kinds[kind[p]].name === name) sum += warmth[p]; return sum; };
+		// (Through `updates` updates: how far each liquid's particles and vapour together are from what the box started with, the pressures of
+		// the sealed bodies of 20 cells and more, the fastest particle, the air, and what the points of heat gave.)
+		const follow = (simulation, updates, first, piped = false) => {
+			const seen = { gap: 0, low: Infinity, high: -Infinity, fastest: 0, airLow: Infinity, airHigh: -Infinity, given: 0 };
+			for (let update = 0; update < updates; update += 1) {
+				simulation.update(down);
+				const told = simulation.bodies.read();
+				for (const name of Object.keys(first)) seen.gap = Math.max(seen.gap, Math.abs(count(simulation, name) + (piped ? inPipes(simulation, name) : 0) + vapourOf(told, name) - first[name]));
+				for (const body of told.list) if (!body.outside && body.cells >= 20) { seen.low = Math.min(seen.low, body.pressure); seen.high = Math.max(seen.high, body.pressure); }
+				seen.airLow = Math.min(seen.airLow, told.gas.air); seen.airHigh = Math.max(seen.airHigh, told.gas.air);
+				const { n, vx, vy } = simulation.state;
+				for (let p = 0; p < n; p += 1) { const speed = Math.hypot(vx[p], vy[p]); if (speed > seen.fastest) seen.fastest = speed; }
+				for (const point of simulation.heat.read().points) seen.given += (point.reached * point.power) / 120;
+			}
+			return seen;
+		};
+		const curve = (gauge) => { const x = (373.15 / 4893) * Math.log(1 + gauge / ATM); return (373.15 * x) / (1 - x); };
+		// An open box at a steady boil: bubbles rise, the vapour turns back under the wall above and falls as drops, and nothing is lost.
+		const open = solver.createSimulation({ ...water, ambient: 95, atmosphere: ATM });
+		open.heat.set([{ ...floor, power: 50 }]);
+		const openFirst = { water: count(open, 'water') }, openHeat = heatOf(open, 'water');
+		const boiling = follow(open, 720, openFirst);
+		const openTold = open.bodies.read(), openWarm = open.heat.read(), vapours = openTold.steam;
+		check('water that boils under an atmosphere keeps its amount: its particles and its vapour together are what the box had', boiling.gap < 1e-9 && openWarm.boiled >= 5 && vapours.dripped >= 3 && open.stats.unconverged === 0,
+			`${count(open, 'water')} particles and ${vapourOf(openTold, 'water').toFixed(3)} particles' worth of vapour of ${openFirst.water}; ${openWarm.boiled} boiled and ${vapours.dripped} fell as drops from the wall above in 6 s at 50 K/s`);
+		const sealedVapour = openTold.list.reduce((sum, body) => sum + body.vapour, 0);
+		check('a particle\'s worth of vapour is 142 particles\' areas at the atmosphere\'s pressure and at 100 C: at the box\'s own 95 C, that much less', Math.abs(sealedVapour - vapours.inBodies * 142 * PARTICLE * ((95 + 273.15) / 373.15)) < 1e-12 && vapours.risen > 3,
+			`${(sealedVapour * 1e4).toFixed(4)} cm2 of vapour in the bubbles (counted at 95 C), ${vapours.inBodies.toFixed(4)} particles' worth`);
+		check('an open box boils at the atmosphere\'s boiling point, calmly', Math.abs(openWarm.lift) < 0.6 && openWarm.mean > 98 && openWarm.mean < 100.5 && boiling.low > -3000 && boiling.high < 5000 && boiling.fastest < 5,
+			`the liquid's mean ${openWarm.mean.toFixed(2)} C; bubbles of 20 cells and more ${(boiling.low / 1000).toFixed(2)} to ${(boiling.high / 1000).toFixed(2)} kPa over the atmosphere; the fastest particle ${boiling.fastest.toFixed(2)} m/s`);
+		// (The heat: what the liquid holds more than at the start, what the vapour holds (its latent heat, and the 5 K that brought its
+		// liquid to the boiling point), and what left by the wall above. The air's particles take a little more: see the record.)
+		const accounted = heatOf(open, 'water') - openHeat + (vapours.inBodies + vapours.outside + vapours.waiting + vapours.wisps) * (5 + LATENT) + vapours.turnedBack * 5 + openWarm.lost;
+		check('the heat a point gives is in the liquid, in the vapour, or has left by the wall above', Math.abs(accounted / boiling.given - 1) < 0.01 && openWarm.lost > 0,
+			`given ${boiling.given.toFixed(0)}, found ${accounted.toFixed(0)} (kelvin of one particle); ${openWarm.lost.toFixed(0)} of it left by the wall above`);
+		// A sealed box: the vapour stays, the pressure rises and the boiling point with it. Cooled, it comes back.
+		const shut = solver.createSimulation({ ...water, ambient: 95, atmosphere: ATM, sealed: true });
+		shut.heat.set([{ ...floor, power: 150 }]);
+		const shutFirst = { water: count(shut, 'water') };
+		const cooker = follow(shut, 960, shutFirst);
+		const shutTold = shut.bodies.read(), shutWarm = shut.heat.read(), head = shutTold.list.filter((body) => !body.outside).sort((a, b) => b.cells - a.cells)[0];
+		check('a sealed box that boils keeps its air and its water, and its pressure rises', cooker.gap < 1e-9 && cooker.airHigh - cooker.airLow < 1e-12 && Math.abs(cooker.airLow - 0.012) < 1e-9 && shutWarm.gauge > 30000 && shutWarm.gauge < 120000 && head !== undefined && Math.abs(head.pressure - shutWarm.gauge) < 8000 && shut.stats.unconverged === 0,
+			`${(cooker.airLow * 1e4).toFixed(6)} cm2 of air throughout; after 8 s at 150 K/s its gas is ${(shutWarm.gauge / 1000).toFixed(1)} kPa over the atmosphere (the air over the liquid: ${head ? (head.pressure / 1000).toFixed(1) : '?'} kPa)`);
+		check('the boiling point follows the pressure of the box\'s gas, and the water is hotter than it could be in the open', Math.abs(shutWarm.lift - curve(shutWarm.gauge)) < 1e-9 && shutWarm.lift > 8 && shutWarm.mean > 105 && Math.abs(shutWarm.warmest - (100 + shutWarm.lift)) < 0.01,
+			`water boils at ${(100 + shutWarm.lift).toFixed(1)} C in it; the liquid's mean ${shutWarm.mean.toFixed(1)} C`);
+		check('no body of gas in a sealed box that boils falls far under the atmosphere, and no particle is thrown', cooker.low > -5000 && cooker.fastest < 5,
+			`bodies of 20 cells and more ${(cooker.low / 1000).toFixed(2)} to ${(cooker.high / 1000).toFixed(2)} kPa; the fastest particle ${cooker.fastest.toFixed(2)} m/s`);
+		shut.heat.set([{ x: 0.1, y: 0.1, radius: 0.03, power: -300 }]);
+		const cooled = follow(shut, 480, shutFirst), cold = shut.heat.read(), coldTold = shut.bodies.read(), coldHead = coldTold.list.filter((body) => !body.outside).sort((a, b) => b.cells - a.cells)[0];
+		// (Record 46: its air is as warm as the liquid along it, and pushes by that. What a gas at that temperature gives in that room:)
+		const coldLaw = coldHead ? ATM * ((coldHead.amount * (coldHead.celsius + 273.15)) / (95 + 273.15) / coldHead.area - 1) : NaN;
+		check('cooled, the sealed box\'s vapour is water again, and its air pushes as its temperature has it', cooled.gap < 1e-9 && Math.abs(cold.gauge - coldLaw) < 1500 && cold.gauge < 1000 && cold.gauge > -30000 && coldTold.steam.particles < 0.5 && cold.mean < 60 && cooled.low > -30000 && shut.stats.unconverged === 0,
+			`${(cold.gauge / 1000).toFixed(2)} kPa over the atmosphere after 4 s of a cold point (${(coldLaw / 1000).toFixed(2)} by its air at ${coldHead ? coldHead.celsius.toFixed(1) : '?'} C); ${coldTold.steam.particles.toFixed(2)} particles' worth of vapour left; the liquid's mean ${cold.mean.toFixed(1)} C`);
+		// Under twice the atmosphere water boils at about 121 C. (The bubbles take room and the air is warmed a little: the box ends somewhat over twice.)
+		const pressed = solver.createSimulation({ ...water, ambient: 99, atmosphere: ATM, sealed: true });
+		pressed.pipes.set([{ flow: 0.004, capacity: 0, content: new Array(1920).fill('air'), outlets: [{ x: 0.1, y: 0.18, radius: 0.008 }] }]);
+		run(pressed, 480);
+		pressed.heat.set([{ ...floor, power: 150 }]);
+		run(pressed, 120);
+		const twice = pressed.heat.read(), twiceTold = pressed.bodies.read();
+		check('with as much air again pumped into a sealed box, water boils at over 120 C', twice.gauge > 95000 && twice.gauge < 125000 && twice.lift > 20 && twice.lift < 24.5 && Math.abs(twice.warmest - (100 + twice.lift)) < 0.01 && twice.boiled + twiceTold.steam.risen > 1 && pressed.stats.unconverged === 0,
+			`the box's gas ${(twice.gauge / 1000).toFixed(1)} kPa over the atmosphere; the warmest water ${twice.warmest.toFixed(2)} C; ${twice.boiled} particles boiled in 1 s at 150 K/s`);
+		// Syrup, which hardly moves, boils as well. (A boiling point that fell with the height left its particles a trace short of their latent heat for ever.)
+		const thick = solver.createSimulation({ liquids: ['syrup'], arrangement: 'layered', fill: 0.7, ambient: 100, atmosphere: ATM });
+		thick.heat.set([{ ...floor, power: 100 }]);
+		const thickFirst = { syrup: count(thick, 'syrup') }, slow = follow(thick, 240, thickFirst), thickWarm = thick.heat.read();
+		let kept = 0;
+		{ const { warmth, n } = thick.state; for (let p = 0; p < n; p += 1) if (warmth[p] > 5 + thickWarm.lift) kept += warmth[p] - 5 - thickWarm.lift; }
+		check('syrup at rest boils at its point of heat, and holds no heat back', slow.gap < 1e-9 && thickWarm.boiled >= 5 && kept / LATENT < 2 && thick.stats.unconverged === 0,
+			`${thickWarm.boiled} particles boiled in 2 s at 100 K/s; ${(kept / LATENT).toFixed(2)} particles' worth of latent heat held in the liquid`);
+		// In cold water a bubble does not reach the surface: its vapour turns back in the liquid.
+		const chilly = solver.createSimulation({ ...water, atmosphere: ATM });
+		chilly.heat.set([{ ...floor, power: 400 }]);
+		const chillyFirst = { water: count(chilly, 'water') }, short = follow(chilly, 480, chillyFirst), chillyWarm = chilly.heat.read(), chillyTold = chilly.bodies.read();
+		check('in cold water the vapour of a bubble turns back in the liquid, and none reaches the wall above', short.gap < 1e-9 && chillyWarm.boiled >= 10 && chillyTold.steam.dripped === 0 && chillyTold.steam.formed >= chillyWarm.boiled - 5 && chillyTold.steam.particles < 5 && chillyWarm.mean < 60 && chilly.stats.unconverged === 0,
+			`${chillyWarm.boiled} boiled and ${chillyTold.steam.formed} were liquid again in 4 s at 400 K/s from 20 C; the liquid's mean ${chillyWarm.mean.toFixed(1)} C`);
+		// A round sealed box. (With the boiling point taken from the pressure the solve left in each cell, this one fell to a twentieth of the atmosphere at 7.65 s and threw a particle at 61 m/s.)
+		const round = solver.createSimulation({ ...water, ambient: 90, atmosphere: ATM, shape: 'circle', sealed: true });
+		round.heat.set([{ x: 0.1, y: 0.02, radius: 0.015, power: 100 }]);
+		const roundFirst = { water: count(round, 'water') }, turned = follow(round, 1080, roundFirst), roundWarm = round.heat.read();
+		check('a round sealed box boils for 9 s without a body of gas far under the atmosphere', turned.gap < 1e-9 && turned.airHigh - turned.airLow < 1e-12 && turned.low > -5000 && turned.fastest < 5 && roundWarm.mean > 104 && round.stats.unconverged === 0,
+			`bodies of 20 cells and more ${(turned.low / 1000).toFixed(2)} to ${(turned.high / 1000).toFixed(2)} kPa; the fastest particle ${turned.fastest.toFixed(2)} m/s; the liquid's mean ${roundWarm.mean.toFixed(1)} C`);
+		// Three liquids and an air pump in a sealed box: each liquid keeps its amount, in the box, in the pipe and as vapour, and the air stays air.
+		const mixed = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, ambient: 90, atmosphere: ATM, sealed: true });
+		mixed.heat.set([{ ...floor, power: 100 }]);
+		mixed.pipes.set([{ flow: 0.0005, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.17, y: 0.015, radius: 0.008 }] }]);
+		const mixedFirst = { oil: count(mixed, 'oil'), water: count(mixed, 'water'), syrup: count(mixed, 'syrup') }, pumped = follow(mixed, 720, mixedFirst, true), mixedTold = mixed.bodies.read(), mixedWarm = mixed.heat.read();
+		check('with three liquids and an air pump in a sealed box that boils, each liquid keeps its amount and the air stays air', pumped.gap < 1e-9 && pumped.airHigh - pumped.airLow < 1e-12 && mixedTold.drawn > 0.002 && mixedWarm.boiled >= 5 && mixed.stats.unconverged === 0,
+			`${(pumped.airLow * 1e4).toFixed(6)} cm2 of air throughout, ${(mixedTold.drawn * 1e4).toFixed(1)} cm2 of it drawn through the pipe; ${mixedWarm.boiled} particles of syrup boiled in 6 s at 100 K/s`);
+		// Without an atmosphere nothing of this: the boiling point stays, and what boils is a particle of vapour, as before.
+		const plain = solver.createSimulation({ ...water, ambient: 95 });
+		plain.heat.set([{ ...floor, power: 150 }]);
+		run(plain, 240);
+		const plainWarm = plain.heat.read(), plainTold = plain.bodies.read();
+		check('without an atmosphere the boiling point stays where it was, and what boils is a particle of vapour', plainWarm.lift === 0 && plainWarm.gauge === 0 && plainTold.steam.particles === 0 && plainWarm.boiled > 0 && count(plain, 'steam') + plainWarm.condensed + plainWarm.escaped === plainWarm.boiled,
+			`${plainWarm.boiled} boiled in 2 s at 150 K/s; ${count(plain, 'steam')} particles of vapour in the box`);
+	}
+	{
+		// Record 46: a gas has a temperature. It pushes with its amount times its absolute temperature over the box's own.
+		const ATM = 101325, PARTICLE = 6.25e-6, LATENT = 540, water = { liquids: ['water'], arrangement: 'layered', fill: 0.7 }, floor = { x: 0.1, y: 0.01, radius: 0.015 }, above = { x: 0.1, y: 0.17, radius: 0.015 };
+		const largest = (told) => told.list.filter((body) => !body.outside).sort((a, b) => b.cells - a.cells)[0];
+		// (What a body's gas pushes with, over the atmosphere's pressure, by its amount, its temperature and the area it has.)
+		const byLaw = (body, ambient) => ATM * ((body.amount * (body.celsius + 273.15)) / (ambient + 273.15) / body.area - 1);
+		const curve = (gauge) => { const x = (373.15 / 4893) * Math.log(1 + gauge / ATM); return (373.15 * x) / (1 - x); };
+		// A sealed box whose liquid is warmed and does not boil: the air over it follows the liquid, and its pressure rises with its temperature.
+		const shut = solver.createSimulation({ ...water, atmosphere: ATM, sealed: true, boiling: false });
+		shut.heat.set([{ ...floor, power: 150 }]);
+		run(shut, 1440);
+		const shutTold = shut.bodies.read(), shutWarm = shut.heat.read(), over = largest(shutTold);
+		check('the air over a liquid that is warmed in a sealed box is warmed by it, and pushes harder: by its temperature', over !== undefined && over.celsius > 45 && over.celsius < shutWarm.mean + 15 && Math.abs(over.pressure - byLaw(over, 20)) < 500 && over.pressure > 8000 && Math.abs(shutTold.gas.air - 0.012) < 1e-9 && shutTold.steam.particles === 0 && shut.stats.unconverged === 0,
+			`after 12 s at 150 K/s the liquid's mean is ${shutWarm.mean.toFixed(1)} C, the air over it ${over ? over.celsius.toFixed(1) : '?'} C and ${over ? (over.pressure / 1000).toFixed(2) : '?'} kPa over the atmosphere (${over ? (byLaw(over, 20) / 1000).toFixed(2) : '?'} by its amount, temperature and area); ${(shutTold.gas.air * 1e4).toFixed(4)} cm2 of air`);
+		check('the boiling point follows the pressure that warm air makes', Math.abs(shutWarm.lift - curve(shutWarm.gauge)) < 1e-9 && shutWarm.lift > 2 && Math.abs(shutWarm.gauge - over.pressure) < 500,
+			`water would boil at ${(100 + shutWarm.lift).toFixed(1)} C in it`);
+		// A point of heat in the air of a sealed box warms the air, and takes nothing from the liquid.
+		const aired = solver.createSimulation({ ...water, atmosphere: ATM, sealed: true });
+		aired.heat.set([{ ...above, power: 400 }]);
+		run(aired, 720);
+		const airedTold = aired.bodies.read(), airedWarm = aired.heat.read(), hot = largest(airedTold);
+		check('a point of heat in the air of a sealed box warms the air, and the liquid stays as it is', hot !== undefined && hot.celsius > 70 && hot.celsius <= 150 && Math.abs(hot.pressure - byLaw(hot, 20)) < 300 && hot.pressure > 15000 && airedWarm.mean === 20 && airedWarm.warmest === 20 && airedWarm.points[0].reached === 0 && aired.stats.unconverged === 0,
+			`after 6 s at 400 K/s the air is ${hot ? hot.celsius.toFixed(1) : '?'} C and ${hot ? (hot.pressure / 1000).toFixed(2) : '?'} kPa over the atmosphere; the liquid ${airedWarm.coolest.toFixed(1)} to ${airedWarm.warmest.toFixed(1)} C`);
+		// A cold point there: the air is as cold as a point makes anything, and the box is under the atmosphere.
+		const chilled = solver.createSimulation({ ...water, atmosphere: ATM, sealed: true });
+		chilled.heat.set([{ ...above, power: -150 }]);
+		run(chilled, 720);
+		const chilledTold = chilled.bodies.read(), cold = largest(chilledTold);
+		check('a cold point in the air of a sealed box leaves the box under the atmosphere', cold !== undefined && Math.abs(cold.celsius) < 0.5 && Math.abs(cold.pressure - ATM * (273.15 / 293.15 - 1)) < 300 && chilled.stats.unconverged === 0,
+			`after 6 s at -150 K/s the air is ${cold ? cold.celsius.toFixed(1) : '?'} C and ${cold ? (cold.pressure / 1000).toFixed(2) : '?'} kPa over the atmosphere (a gas at 0 C that filled its room at 20 C: ${((ATM * (273.15 / 293.15 - 1)) / 1000).toFixed(2)})`);
+		// An open box that boils: its bubbles are as warm as the water, so a particle's worth of vapour takes 142 areas there; and all the heat is found.
+		const open = solver.createSimulation({ ...water, ambient: 95, atmosphere: ATM });
+		open.heat.set([{ ...floor, power: 150 }]);
+		let heatFirst = 0;
+		{ const { kind, warmth } = open.state; for (let p = 0; p < open.state.n; p += 1) if (open.kinds[kind[p]].name === 'water') heatFirst += warmth[p]; }
+		let given = 0, sum = 0, weight = 0, coolest = Infinity, warmest = -Infinity;
+		for (let update = 0; update < 720; update += 1) {
+			open.update(down);
+			for (const point of open.heat.read().points) given += (point.reached * point.power) / 120;
+			if (update < 240) continue;
+			for (const body of open.bodies.read().list) {
+				if (body.outside || !(body.amount > 0) || body.vapour < 0.95 * body.amount) continue;
+				sum += body.amount * body.celsius; weight += body.amount; if (body.celsius < coolest) coolest = body.celsius; if (body.celsius > warmest) warmest = body.celsius;
+			}
+		}
+		const bubbles = weight > 0 ? sum / weight : NaN, areas = (142 * (bubbles + 273.15)) / 373.15;
+		check('the vapour of a bubble is as warm as the water that boils: a particle\'s worth takes 142 particles\' areas at the atmosphere\'s pressure', bubbles > 99 && bubbles < 110 && coolest > 95 && warmest <= 150 && areas > 141.5 && areas < 146,
+			`bubbles of vapour at ${bubbles.toFixed(1)} C by amount (${coolest.toFixed(1)} to ${warmest.toFixed(1)}): ${areas.toFixed(1)} particles' areas for a particle's worth`);
+		let heatLast = 0;
+		{ const { kind, warmth } = open.state; for (let p = 0; p < open.state.n; p += 1) if (open.kinds[kind[p]].name === 'water') heatLast += warmth[p]; }
+		const openTold = open.bodies.read(), openWarm = open.heat.read(), vapours = openTold.steam;
+		const accounted = heatLast - heatFirst + (vapours.inBodies + vapours.outside + vapours.waiting + vapours.wisps) * (5 + LATENT) + vapours.turnedBack * 5 + openWarm.lost;
+		check('a gas takes none of the box\'s heat: what a point gives is in the liquid, in the vapour, or has left by the wall above', Math.abs(accounted / given - 1) < 0.003 && openWarm.boiled > 20 && open.stats.unconverged === 0,
+			`given ${given.toFixed(0)}, found ${accounted.toFixed(0)} (kelvin of one particle) in 6 s at 150 K/s; ${openWarm.boiled} particles boiled`);
+	}
+	{
+		// Record 49: the air an outlet blows into the liquid leaves it as a bubble, a body of gas that holds `airBubble` particles' worth (0: as particles of air, as before).
+		const ATM = 101325, PARTICLE = 6.25e-6, water = { liquids: ['water'], arrangement: 'layered', fill: 0.7 }, shut = { ...water, atmosphere: ATM, sealed: true };
+		const floor = { x: 0.1, y: 0.015, radius: 0.008 }, top = { x: 0.05, y: 0.18, radius: 0.008 }, tank = (outlet) => [{ flow: 0.002, capacity: 0, content: new Array(64).fill('air'), outlets: [outlet] }];
+		const sealedOf = (told) => told.list.filter((body) => !body.outside).sort((a, b) => b.cells - a.cells);
+		const lawful = (ATM * 64 * PARTICLE) / 0.012;
+		// One bubble: a tank's 64 particles of air, let out at the floor of a sealed box.
+		const one = solver.createSimulation(shut);
+		one.pipes.set(tank(floor));
+		run(one, 1);
+		const whole = one.bodies.read().gas.total;
+		let kept = true, low = Infinity, high = -Infinity, cells = 0, joined = 0;
+		for (let update = 2; update <= 120; update += 1) {
+			one.update(down);
+			const told = one.bodies.read(), [head, ...under] = sealedOf(told);
+			if (Math.abs(told.gas.total - whole) > 1e-12) kept = false;
+			for (const body of under) { if (body.cells < 4) continue; cells = Math.max(cells, body.cells); low = Math.min(low, body.pressure - head.pressure); high = Math.max(high, body.pressure - head.pressure); }
+			if (joined === 0 && told.bubbles === 1 && under.length === 0) joined = update;
+		}
+		const risen = one.bodies.read(), over = sealedOf(risen)[0];
+		check('air let out under the liquid of a sealed box rises as a bubble that the liquid presses, and joins the air above', risen.bubbles === 1 && cells >= 8 && low > -200 && high > 600 && high < 2000 && joined > 0 && kept && Math.abs(whole - (0.012 + 64 * PARTICLE)) < 1e-7 && Math.abs(over.pressure - lawful) < 0.05 * lawful && risen.gas.inLiquid <= 8 * PARTICLE && one.stats.unconverged === 0,
+			`a bubble of up to ${cells} cells, ${low.toFixed(0)} to ${high.toFixed(0)} Pa over the air above it (the outlet lies 12.5 cm under the liquid: 1226 Pa); it has joined that air after ${(joined / 120).toFixed(2)} s, which ends ${over.pressure.toFixed(0)} Pa over the atmosphere (the gas law: ${lawful.toFixed(0)} Pa); ${(risen.gas.inLiquid / PARTICLE).toFixed(0)} particles of air are left in the liquid`);
+		// An outlet that lies in a gas gives it the air: no bubble.
+		const aired = solver.createSimulation(shut);
+		aired.pipes.set(tank({ x: 0.1, y: 0.17, radius: 0.008 }));
+		run(aired, 60);
+		const straight = aired.bodies.read(), above = sealedOf(straight)[0];
+		check('an outlet that lies in the air gives its air straight to that air: no bubble, no particles', straight.bubbles === 0 && Math.abs(straight.blown - 64 * PARTICLE) < 1e-12 && straight.gas.inLiquid === 0 && straight.gas.atOutlets === 0 && Math.abs(above.pressure - lawful) < 0.02 * lawful && aired.stats.unconverged === 0,
+			`${(straight.blown / PARTICLE).toFixed(1)} particles' worth of air went into the air above, which ends ${above.pressure.toFixed(0)} Pa over the atmosphere (the gas law: ${lawful.toFixed(0)} Pa)`);
+		// With `airBubble` 0 the air leaves as particles of air, as in record 44.
+		const dotted = solver.createSimulation({ ...shut, airBubble: 0 });
+		dotted.pipes.set([{ flow: 0.0005, capacity: 0, inlets: [top], outlets: [floor] }]);
+		let dotsMost = 0, least = Infinity, most = -Infinity;
+		for (let update = 1; update <= 240; update += 1) { dotted.update(down); const told = dotted.bodies.read(); dotsMost = Math.max(dotsMost, told.gas.inLiquid / PARTICLE); least = Math.min(least, told.gas.total); most = Math.max(most, told.gas.total); }
+		const dots = dotted.bodies.read();
+		check('with airBubble 0 an air pump lets its air out as particles of air, as before', dots.bubbles === 0 && dots.blown === 0 && dots.gas.atOutlets === 0 && dotsMost >= 10 && most - least < 1e-12 && dotted.stats.unconverged === 0, `up to ${dotsMost.toFixed(0)} particles of air in the liquid, no bubble started; ${(least * 1e4).toFixed(6)} to ${(most * 1e4).toFixed(6)} cm2 in the box and its pipe`);
+		// Under a twentieth of the atmosphere the liquid's own weight counts: a bubble takes more room as it rises (an open box).
+		const grows = (atmosphere) => {
+			const simulation = solver.createSimulation({ ...water, atmosphere });
+			simulation.pipes.set(tank(floor));
+			let deep = 0, shallow = 0, deepAt = 0, shallowAt = 0;
+			for (let update = 1; update <= 150; update += 1) {
+				simulation.update(down);
+				const bubble = sealedOf(simulation.bodies.read())[0];
+				if (bubble === undefined || bubble.cells < 6 || !(bubble.amount > 0)) continue;
+				const each = bubble.takes / bubble.amount;
+				if (deep === 0) { deep = each; deepAt = bubble.pressure; }
+				shallow = each; shallowAt = bubble.pressure;
+			}
+			return { ratio: deep > 0 ? shallow / deep : 0, law: (atmosphere + deepAt) / (atmosphere + shallowAt), unconverged: simulation.stats.unconverged };
+		};
+		const thin = grows(ATM / 20), thick = grows(ATM);
+		check('under a twentieth of the atmosphere a bubble of air grows as it rises, by the gas law; under the whole atmosphere it hardly does', thin.ratio > 1.1 && thin.ratio < 1.4 && Math.abs(thin.ratio - thin.law) < 0.01 && thick.ratio > 0.999 && thick.ratio < 1.02 && thin.unconverged === 0 && thick.unconverged === 0,
+			`the room a particle's worth of its air takes grows ${thin.ratio.toFixed(3)} times from the first sight of the bubble to the last (the pressures it was under: ${thin.law.toFixed(3)}); under the whole atmosphere ${thick.ratio.toFixed(4)} times`);
+		// Air blown into warm water warms with it, and takes more room by its temperature.
+		const warm = solver.createSimulation({ ...water, atmosphere: ATM, boiling: false });
+		warm.heat.set([{ x: 0.1, y: 0.02, radius: 0.04, power: 400 }]);
+		run(warm, 240);
+		warm.heat.set([]);
+		warm.pipes.set(tank(floor));
+		let warmest = 0, off = 0, sights = 0;
+		for (let update = 1; update <= 120; update += 1) {
+			warm.update(down);
+			for (const body of sealedOf(warm.bodies.read())) {
+				if (body.cells < 4 || !(body.amount > 0)) continue;
+				sights += 1; warmest = Math.max(warmest, body.celsius);
+				off = Math.max(off, Math.abs((body.takes * (ATM + body.pressure)) / (body.amount * ATM) - (273.15 + body.celsius) / 293.15));
+			}
+		}
+		check('air blown into warm water warms in it, and takes more room by its temperature', sights > 5 && warmest > 35 && warmest < warm.heat.read().warmest + 0.01 && off < 0.005 && warm.stats.unconverged === 0, `the bubble reaches ${warmest.toFixed(1)} C in water of ${warm.heat.read().mean.toFixed(1)} C (up to ${warm.heat.read().warmest.toFixed(1)}); its room over its amount is its absolute temperature over the box's, to ${off.toExponential(1)}`);
+	}
+	{
+		// Record 50: the box has a temperature (`walls`, the speed in m/s at which heat crosses its walls; 0: none does, as before).
+		const ATM = 101325, water = { liquids: ['water'], arrangement: 'layered', fill: 0.7 }, wide = { x: 0.1, y: 0.02, radius: 0.04, power: 400 };
+		const heatOf = (simulation) => { let sum = 0; const { n, warmth } = simulation.state; for (let p = 0; p < n; p += 1) sum += warmth[p]; return sum; };
+		const warmed = (options, updates = 240, point = wide) => { const simulation = solver.createSimulation({ ...water, boiling: false, ...options }); simulation.heat.set([point]); run(simulation, updates); simulation.heat.set([]); return simulation; };
+		const largest = (told) => told.list.filter((body) => !body.outside).sort((a, b) => b.cells - a.cells)[0];
+		// Without an atmosphere: a box that passes no heat keeps it, and one that does loses it to its walls and to the air over the liquid.
+		const kept = warmed({}), keptBefore = heatOf(kept);
+		run(kept, 1200);
+		const keptAfter = heatOf(kept), keptTold = kept.heat.read();
+		check('a box whose walls pass no heat keeps the heat it was given', Math.abs(keptAfter - keptBefore) < 1e-9 * keptBefore && keptTold.walled === 0 && keptTold.lost === 0 && keptTold.on && keptTold.rested === 0, `${keptBefore.toFixed(1)} K over all particles, ${keptAfter.toFixed(1)} after 10 s`);
+		const cooling = warmed({ walls: 0.004 }), before = heatOf(cooling), lostBefore = cooling.heat.read().lost;
+		run(cooling, 1200);
+		const after = heatOf(cooling), told = cooling.heat.read();
+		check('with walls that pass heat the liquid goes back towards the box\'s temperature, and what leaves is counted', after < 0.7 * before && after > 0.3 * before && Math.abs(before - after - (told.lost - lostBefore)) < 1e-9 * before && told.walled === told.lost && told.coolest >= 20 - 1e-9 && cooling.stats.unconverged === 0,
+			`${before.toFixed(0)} K over all particles falls to ${after.toFixed(0)} in 10 s at 4 mm/s (mean ${told.mean.toFixed(1)} C, ${told.coolest.toFixed(1)} to ${told.warmest.toFixed(1)}); the walls and the air took ${(told.lost - lostBefore).toFixed(0)}`);
+		// The round box: its wall is the arc.
+		const arc = warmed({ walls: 0.004, shape: 'circle' }), arcBefore = heatOf(arc), arcLost = arc.heat.read().lost;
+		run(arc, 600);
+		const arcAfter = heatOf(arc);
+		check('in the round box the arc passes the heat', arcAfter < 0.85 * arcBefore && Math.abs(arcBefore - arcAfter - (arc.heat.read().lost - arcLost)) < 1e-9 * arcBefore && arc.stats.unconverged === 0, `${arcBefore.toFixed(0)} K over all particles falls to ${arcAfter.toFixed(0)} in 5 s`);
+		// What a pipe holds is at the box too.
+		const tanked = (walls) => {
+			const simulation = warmed({ walls }), tank = { flow: 0.004, capacity: 0.002, inlets: [{ x: 0.1, y: 0.03, radius: 0.01 }] };
+			simulation.pipes.set([tank]);
+			run(simulation, 60);
+			simulation.pipes.set([{ ...tank, flow: 0 }]);
+			const first = simulation.pipes.warmth(0), held = simulation.pipes.read().pipes[0].held, inBox = heatOf(simulation), lost = simulation.heat.read().lost;
+			run(simulation, 300);
+			const last = simulation.pipes.warmth(0);
+			return { first, last, held, off: inBox - heatOf(simulation) + held * (first - last) - (simulation.heat.read().lost - lost), scale: inBox };
+		};
+		const thermos = tanked(0), pipe = tanked(0.004), lawful = 20 + (pipe.first - 20) * Math.exp((-0.004 * 2.5) / 0.005);
+		check('what a pipe holds goes towards the box\'s temperature as the liquid along a wall does, and keeps its heat where the walls pass none', thermos.held > 200 && thermos.first > 40 && thermos.last === thermos.first && pipe.held > 200 && pipe.first > 40 && Math.abs(pipe.last - lawful) < 1e-3 && Math.abs(pipe.off) < 1e-6 * pipe.scale,
+			`${pipe.held} particles taken in at ${pipe.first.toFixed(1)} C are at ${pipe.last.toFixed(2)} C after 2.5 s at 4 mm/s (by the rate: ${lawful.toFixed(2)}); ${thermos.first.toFixed(1)} C stays ${thermos.last.toFixed(1)} C in a box that passes no heat`);
+		// A bag in the liquid: the liquid around it cools, the bag's own keeps its heat (no heat passes a membrane, as before).
+		const bagged = solver.createSimulation({ liquids: ['water'], fill: 0.7, walls: 0.004, boiling: false });
+		bagged.bag.set({ x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, liquid: 'oil', immersed: true });
+		run(bagged, 120);
+		bagged.heat.set([{ x: 0.1, y: 0.06, radius: 0.08, power: 200 }]);
+		run(bagged, 120);
+		bagged.heat.set([]);
+		const sides = () => { const { n, around, warmth } = bagged.state; let own = 0, outer = 0; for (let p = 0; p < n; p += 1) { if (p < n - around) own += warmth[p]; else outer += warmth[p]; } return { own, outer }; };
+		const bagFirst = sides(), bagLost = bagged.heat.read().lost;
+		run(bagged, 600);
+		const bagLast = sides();
+		check('with a bag in the liquid the liquid around it goes towards the box\'s temperature, and the bag\'s own keeps its heat', bagFirst.own > 5000 && Math.abs(bagLast.own - bagFirst.own) < 1e-9 * bagFirst.own && bagLast.outer < 0.85 * bagFirst.outer && Math.abs(bagFirst.outer - bagLast.outer - (bagged.heat.read().lost - bagLost)) < 1e-6 * bagFirst.outer && bagged.heat.read().rested === 0 && bagged.stats.unconverged === 0,
+			`around the bag ${bagFirst.outer.toFixed(0)} K over all particles falls to ${bagLast.outer.toFixed(0)} in 5 s; in the bag ${bagFirst.own.toFixed(0)} stays ${bagLast.own.toFixed(0)} (to ${Math.abs(bagLast.own - bagFirst.own).toExponential(1)})`);
+		// A sealed box: its gas goes towards the wall as well as towards the liquid, and the box pushes less as it cools.
+		const alone = warmed({ atmosphere: ATM, sealed: true }, 480), hotAlone = alone.heat.read(), gasAlone = largest(alone.bodies.read()).celsius;
+		const walled = warmed({ atmosphere: ATM, sealed: true, walls: 0.004 }, 480), hot = walled.heat.read(), gasWalled = largest(walled.bodies.read()).celsius;
+		run(walled, 3600);
+		const cool = walled.heat.read(), gasCool = largest(walled.bodies.read()).celsius;
+		check('the gas of a sealed box goes towards its walls as well as towards the liquid', gasWalled > 20.5 && gasWalled < gasAlone - 3 && gasAlone < hotAlone.warmest, `after 4 s of warming the air over the liquid is ${gasWalled.toFixed(1)} C (${gasAlone.toFixed(1)} C in a box that passes no heat); the liquid's mean is ${hot.mean.toFixed(1)} C`);
+		check('a sealed box pushes less as it cools', hot.gauge > 2000 && cool.gauge < 0.75 * hot.gauge && cool.gauge > -200 && cool.mean < hot.mean - 15 && gasCool < gasWalled && Math.abs(walled.bodies.read().gas.total - 0.012) < 1e-9 && walled.stats.unconverged === 0,
+			`${(hot.gauge / 1000).toFixed(2)} kPa over the atmosphere at ${hot.mean.toFixed(1)} C falls to ${(cool.gauge / 1000).toFixed(2)} kPa at ${cool.mean.toFixed(1)} C in 30 s (its air: ${gasWalled.toFixed(1)} C to ${gasCool.toFixed(1)} C)`);
+		// Left alone, it comes to rest at the box's temperature: nothing is warm any more, and the heat is not computed.
+		const slight = { ...wide, power: 120 };
+		const never = warmed({ atmosphere: ATM, sealed: true }, 2, slight);
+		run(never, 2400);
+		const neverTold = never.heat.read();
+		const resting = warmed({ atmosphere: ATM, sealed: true, walls: 0.004 }, 2, slight), given = heatOf(resting) + resting.heat.read().lost;
+		let restedAt = 0;
+		for (let update = 1; update <= 4800 && restedAt === 0; update += 1) { resting.update(down); if (!resting.heat.read().on) restedAt = update; }
+		const rest = resting.heat.read();
+		let warmthLeft = 0;
+		for (let p = 0; p < resting.state.n; p += 1) warmthLeft = Math.max(warmthLeft, Math.abs(resting.state.warmth[p]));
+		const airLeft = Math.abs(largest(resting.bodies.read()).celsius - 20);
+		resting.heat.set([wide]);
+		check('a box that has come back to its own temperature rests: nothing is warm, and the heat is not computed until a point is set again', restedAt > 0 && rest.rested === 1 && warmthLeft === 0 && airLeft === 0 && rest.gauge === 0 && rest.mean === 20 && Math.abs(rest.lost - given) < 1e-6 * given && resting.heat.read().on && neverTold.on && neverTold.rested === 0 && neverTold.warmest > 20.5,
+			`warmed by 2 K at the most, it rests after ${(restedAt / 120).toFixed(1)} s at 4 mm/s; all ${given.toFixed(0)} K over all particles have left; a box that passes no heat is at up to ${neverTold.warmest.toFixed(2)} C after 20 s, and its heat still runs`);
+		// Open to the air outside, which is at the box's temperature: vapour that rises into it turns back.
+		const steams = (walls) => {
+			const simulation = solver.createSimulation({ ...water, atmosphere: ATM, walls });
+			simulation.heat.set([wide]);
+			run(simulation, 300);
+			const read = simulation.bodies.read(), heat = simulation.heat.read(), vapour = read.steam.ofKind.find((entry) => entry.name === 'water')?.particles ?? 0;
+			let liquid = 0;
+			for (let p = 0; p < simulation.state.n; p += 1) if (simulation.kinds[simulation.state.kind[p]].name === 'water') liquid += 1;
+			return { fogged: read.steam.fogged, boiled: heat.boiled, gap: Math.abs(liquid + vapour - 4480), lost: heat.lost, walled: heat.walled, unconverged: simulation.stats.unconverged };
+		};
+		const foggy = steams(0.0005), clear = steams(0);
+		check('over an open box whose walls pass heat, vapour turns back in the air outside, which is at the box\'s temperature', foggy.fogged > 5 && foggy.boiled > 100 && foggy.gap < 1e-6 && foggy.walled > 0 && foggy.lost > foggy.walled && clear.fogged === 0 && clear.walled === 0 && clear.boiled > 100 && clear.gap < 1e-6 && foggy.unconverged === 0,
+			`${foggy.fogged.toFixed(1)} particles' worth of vapour turned back in the air, of ${foggy.boiled} that boiled in 2.5 s; none of ${clear.boiled} in a box that passes no heat; the water is kept to ${foggy.gap.toExponential(1)} particles`);
+	}
+}
+
 if (typeof SharedArrayBuffer === 'function') {
 	const shared = await load('./mac-apic.mjs', 'shared');
 	const memory = new SharedArrayBuffer(shared.MEMORY_BYTES);
@@ -1028,6 +1717,15 @@ if (typeof SharedArrayBuffer === 'function') {
 		const at = firstDifference(one, many, shake(0.5, 2), 180), a = one.bag.read(), b = many.bag.read(), filled = one.state.n - one.state.around;
 		many.threads.use(0, false);
 		check(`with ${wanted} helper(s), the same bits as one thread: bag filled by a pump from the liquid around it, shake`, at < 0 && one.state.around === many.state.around && filled > 600 && a.x.every((value, k) => value === b.x[k] && a.y[k] === b.y[k]), at < 0 ? `${filled} particles in the bag` : `differs at update ${at}`);
+	}
+	{
+		// With air drawn by a pump and water boiling at a point, shaken (records 37 to 39): the slip a gas gets is the job's, and every thread reads it.
+		const make = (module) => { const simulation = module.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7, air: true }); simulation.pipes.set([{ flow: 0.001, capacity: 0, inlets: [{ x: 0.1, y: 0.19, radius: 0.008 }], outlets: [{ x: 0.15, y: 0.015, radius: 0.008 }] }]); simulation.heat.set([{ x: 0.06, y: 0.07, radius: 0.012, power: 600 }]); return simulation; };
+		const one = make(solver), many = make(shared);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(0.5, 2), 240), a = one.gas.read(), b = many.gas.read(), boiled = one.heat.read().boiled;
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: air pump and boiling water, shake`, at < 0 && a.drawn === b.drawn && a.drawn > 100 && boiled > 20 && boiled === many.heat.read().boiled, at < 0 ? `${a.drawn} of air drawn, ${boiled} boiled` : `differs from update ${at}`);
 	}
 	for (const worker of workers) await worker.terminate();
 } else console.log('skip helper threads: no SharedArrayBuffer here');
