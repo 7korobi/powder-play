@@ -1997,6 +1997,242 @@ for (const gas of [0, 101325]) {
 	const bagged = (immersed, weeds) => { const simulation = water(immersed ? 0.7 : 0); simulation.bag.set({ x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, ...(immersed ? { liquid: 'oil', immersed: true } : {}) }); if (weeds) simulation.weeds.set(roots); return copy(run(simulation, 120, shake(0.5, 2))); };
 	check('with a bag, in the air or in the liquid, strands rest and change nothing', same(bagged(false, false), bagged(false, true)) && same(bagged(true, false), bagged(true, true)));
 }
+// 17. Solid blocks (record 69): rigid polygons that float, sink, turn, and touch one another and the walls.
+{
+	const box = (x, y, width, height, density, extra = {}) => ({ shape: 'box', width, height, x, y, density, ...extra });
+	const tilted = (degrees) => () => [G * Math.sin((degrees * Math.PI) / 180), -G * Math.cos((degrees * Math.PI) / 180)];
+	const fastestBlock = (simulation) => Math.max(...simulation.solids.read().blocks.map((b) => Math.hypot(b.vx, b.vy) + Math.abs(b.spin) * b.radius));
+	const within = (b) => b.corners.every(([x, y]) => x > -1e-9 && x < 0.2 + 1e-9 && y > -1e-9 && y < 0.2 + 1e-9);
+	/** How deep the deepest particle lies in a block (m). */
+	const deepestIn = (simulation) => {
+		let deepest = 0;
+		for (const b of simulation.solids.read().blocks) {
+			const n = b.corners.length;
+			for (let p = 0; p < simulation.state.n; p += 1) {
+				const px = simulation.state.x[p], py = simulation.state.y[p];
+				if ((px - b.x) ** 2 + (py - b.y) ** 2 > b.radius ** 2) continue;
+				let outside = -Infinity;
+				for (let k = 0; k < n; k += 1) { const [ax, ay] = b.corners[k], [bx, by] = b.corners[(k + 1) % n], length = Math.hypot(bx - ax, by - ay); outside = Math.max(outside, ((px - ax) * (by - ay) - (py - ay) * (bx - ax)) / length); }
+				if (-outside > deepest) deepest = -outside;
+			}
+		}
+		return deepest;
+	};
+	// On the grid a block is what its shape covers: what a unit of each of its speeds sweeps out of a cell is what a small move
+	// takes from the cell's room (the block's area in the cell, by clipping). The box's own walls are not swept.
+	{
+		const N = 40, H = 0.005;
+		const clip = (polygon, a, b, c) => {
+			const out = [];
+			for (let k = 0; k < polygon.length; k += 1) {
+				const p = polygon[k], q = polygon[(k + 1) % polygon.length], dp = a * p[0] + b * p[1] - c, dq = a * q[0] + b * q[1] - c;
+				if (dp <= 0) out.push(p);
+				if ((dp < 0 && dq > 0) || (dp > 0 && dq < 0)) { const t = dp / (dp - dq); out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]); }
+			}
+			return out;
+		};
+		const area = (polygon) => { let sum = 0; for (let k = 0; k < polygon.length; k += 1) { const p = polygon[k], q = polygon[(k + 1) % polygon.length]; sum += p[0] * q[1] - q[0] * p[1]; } return 0.5 * sum; };
+		const inCell = (polygon, i, j) => { const part = clip(clip(clip(clip(polygon, -1, 0, -i * H), 1, 0, (i + 1) * H), 0, -1, -j * H), 0, 1, (j + 1) * H); return part.length > 2 ? area(part) : 0; };
+		const moved = (corners, cx, cy, vx, vy, spin, e) => corners.map(([px, py]) => { const rx = px - cx, ry = py - cy, c = Math.cos(spin * e), s = Math.sin(spin * e); return [cx + vx * e + rx * c - ry * s, cy + vy * e + rx * s + ry * c]; });
+		let worst = 0, cellsSeen = 0, worstArea = 0;
+		for (const spec of [box(0.1013, 0.0987, 0.03, 0.02, 600, { direction: [Math.cos(0.4), Math.sin(0.4)] }), { shape: 'disc', radius: 0.017, sides: 8, x: 0.0531, y: 0.1466 }, { corners: [[-0.02, -0.01], [0.022, -0.012], [0.01, 0.018]], x: 0.15, y: 0.06, direction: [Math.cos(2.2), Math.sin(2.2)] }, box(0.0156, 0.0156, 0.03, 0.03, 600)]) {
+			const simulation = solver.createSimulation({ fill: 0.02 });
+			simulation.solids.set([spec]);
+			simulation.update(() => [0, 0]);
+			const s = simulation.inner.solids, b = simulation.solids.read().blocks[0], sweep = new Map(), e = 1e-6;
+			for (let k = s.sweptFrom[0]; k < s.sweptFrom[1]; k += 1) sweep.set(s.sweptCell[k], [s.sweptX[k], s.sweptY[k], s.sweptT[k]]);
+			worstArea = Math.max(worstArea, Math.abs(area(b.corners) - b.area) / b.area, Math.abs(b.mass - b.density * b.area) / b.mass);
+			for (const [vx, vy, spin] of [[1, 0, 0], [0, 1, 0], [0, 0, 30]]) {
+				const after = moved(b.corners, b.x, b.y, vx, vy, spin, e), before = moved(b.corners, b.x, b.y, vx, vy, spin, -e);
+				for (let j = 1; j < N - 1; j += 1) for (let i = 1; i < N - 1; i += 1) {
+					const rate = -(inCell(after, i, j) - inCell(before, i, j)) / (2 * e) / (H * H), said = sweep.get(j * N + i) ?? [0, 0, 0];
+					worst = Math.max(worst, Math.abs(rate - (said[0] * vx + said[1] * vy + said[2] * spin)) / (Math.hypot(vx, vy) / H + (Math.abs(spin) * b.radius) / H));
+					cellsSeen += 1;
+				}
+			}
+		}
+		check('a block on the grid sweeps what its shape covers', worst < 0.035 && worstArea < 1e-9 && cellsSeen > 15000, `${cellsSeen} cells: within ${worst.toFixed(4)} of a whole face`);
+	}
+	// Taken out again, nothing of them is left on the grids; and a box they were in and out of before it ran computes what a box without them does.
+	{
+		const simulation = solver.createSimulation({});
+		simulation.solids.set([box(0.06, 0.17, 0.03, 0.03, 500), { shape: 'disc', radius: 0.014, sides: 8, x: 0.14, y: 0.17, density: 1800 }]);
+		for (let update = 0; update < 90; update += 1) simulation.update(shake(0.5, 2));
+		const one = simulation.solids.read();
+		simulation.solids.remove(0);
+		const left = simulation.solids.read();
+		simulation.solids.set([]);
+		const { wall, solids } = simulation.inner;
+		const same = (a, b) => a.every((value, index) => value === b[index]), none = (a) => a.every((value) => value === 0);
+		const clean = same(wall.uOpen, wall.uOwn) && same(wall.vOpen, wall.vOwn) && same(wall.inside, wall.insideOwn) && same(wall.room, wall.roomOwn) && wall.uPerOpen.every((value, k) => value === (wall.uOwn[k] > 0 ? 1 / wall.uOwn[k] : 0)) && none(solids.covered) && solids.reach.every((value) => value === 1) && none(solids.closed) && none(solids.lifted);
+		for (let update = 0; update < 60; update += 1) simulation.update(shake(0.5, 2));
+		check('blocks taken out leave the grids as the outer wall alone has them', clean && one.blocks.length === 2 && left.blocks.length === 1 && left.blocks[0].density === 1800 && simulation.solids.read() === null && simulation.state.n === 4480 && speeds(simulation).farthest < 142);
+		let differs = -1;
+		// (One box per module: the two are run one after the other and their particles compared at the end.)
+		const final = (make) => { const s = make(); for (let update = 0; update < 120; update += 1) s.update(shake(0.5, 2)); return [Float64Array.from(s.state.x.subarray(0, s.state.n)), Float64Array.from(s.state.vy.subarray(0, s.state.n))]; };
+		const a = final(() => solver.createSimulation({})), b = final(() => { const s = solver.createSimulation({}); s.solids.set([box(0.1, 0.18, 0.03, 0.03, 500)]); s.solids.set(null); return s; });
+		for (let p = 0; p < a[0].length && differs < 0; p += 1) if (a[0][p] !== b[0][p] || a[1][p] !== b[1][p]) differs = p;
+		check('a box that blocks were in and out of before it ran computes what a box without them does, bit for bit', differs < 0 && a[0].length === 4480);
+	}
+	// What blocks do not go together with, and what a block may not be, is said.
+	{
+		const refused = (make) => { try { make(); return false; } catch { return true; } };
+		const fresh = (options = {}) => solver.createSimulation(options);
+		const wooden = box(0.1, 0.17, 0.03, 0.03, 500);
+		const withWheel = refused(() => { const s = fresh(); s.wheel.set({ x: 0.1, y: 0.1 }); s.solids.set([wooden]); }), wheelAfter = refused(() => { const s = fresh(); s.solids.set([wooden]); s.wheel.set({ x: 0.1, y: 0.1 }); });
+		const withBag = refused(() => { const s = fresh({ fill: 0 }); s.bag.set({ x: 0.1, y: 0.1, radius: 0.05 }); s.solids.set([wooden]); }), bagAfter = refused(() => { const s = fresh(); s.solids.set([wooden]); s.bag.set({ x: 0.1, y: 0.1, radius: 0.05 }); });
+		const round = refused(() => fresh({ shape: 'circle' }).solids.set([wooden])), gassy = refused(() => fresh({ atmosphere: 101325 }).solids.set([wooden]));
+		const thin = refused(() => fresh().solids.set([box(0.1, 0.17, 0.04, 0.006, 500)])), dented = refused(() => fresh().solids.set([{ corners: [[0, 0], [0.03, 0], [0.01, 0.01], [0, 0.03]], x: 0.1, y: 0.15 }]));
+		const many = refused(() => fresh().solids.set(Array.from({ length: 13 }, (_, k) => box(0.02 + 0.013 * k, 0.17, 0.012, 0.012, 500)))), wide = refused(() => fresh().solids.set([box(0.1, 0.1, 0.12, 0.03, 500)]));
+		const s = fresh();
+		s.solids.set([{ corners: [[0.03, 0], [0, 0.03], [0, 0]], x: 0.1, y: 0.15 }, box(0.001, 0.001, 0.02, 0.02, 500)]);
+		const [turned, corner] = s.solids.read().blocks;
+		check('blocks say what they do not go together with, and what a block may not be', withWheel && wheelAfter && withBag && bagAfter && round && gassy && thin && dented && many && wide,
+			[withWheel, wheelAfter, withBag, bagAfter, round, gassy, thin, dented, many, wide].map(Number).join(''));
+		check('corners given clockwise are turned, and a block put past a wall lies in the box', Math.abs(turned.area - 0.00045) < 1e-12 && Math.abs(turned.x - 0.11) < 1e-12 && Math.abs(turned.y - 0.16) < 1e-12 && within(corner) && Math.min(...corner.corners.map(([x]) => x)) > 0.0005);
+	}
+	// A wooden block floats, a heavy one sinks and lies on the floor, and the pressure reaches under it: it carries what the water it displaces weighs.
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.5 });
+		simulation.solids.set([box(0.06, 0.13, 0.03, 0.03, 500), box(0.14, 0.13, 0.03, 0.03, 2000)]);
+		let lift = 0, liftHeavy = 0, level = 0;
+		for (let update = 0; update < 720; update += 1) {
+			simulation.update(down);
+			if (update < 600) continue;
+			const [wood, stone] = simulation.solids.read().blocks;
+			lift += wood.force[1] / 120; liftHeavy += stone.force[1] / 120;
+		}
+		for (let p = 0; p < simulation.state.n; p += 1) level = Math.max(level, simulation.state.y[p]);
+		const [wood, stone] = simulation.solids.read().blocks, weight = 0.0009 * 500 * G, displaced = 0.0009 * 998.2 * G;
+		check('a wooden block floats and the water carries its weight', Math.abs(lift / weight - 1) < 0.1 && wood.y > level - 0.02 && wood.y < level + 0.01, `the pressure lifts it by ${(lift / weight).toFixed(3)} of its weight; its middle lies ${((level - wood.y) * 1000).toFixed(1)} mm under the highest particle`);
+		check('a heavy block sinks and lies on the floor, and the pressure reaches under it', Math.abs(stone.y - 0.0156) < 5e-5 && Math.hypot(stone.vx, stone.vy) < 1e-3 && liftHeavy / displaced > 0.9 && liftHeavy / displaced < 1.1, `y ${(stone.y * 1000).toFixed(3)} mm; lifted by ${(liftHeavy / displaced).toFixed(3)} of the water it displaces`);
+		check('no particle lies in a block, and none is lost', deepestIn(simulation) < 2e-4 && simulation.state.n === 3200, `deepest ${(deepestIn(simulation) * 1000).toFixed(3)} mm`);
+	}
+	// A wooden block set on the floor under water rises off it; so does one set on a shelf, wherever the shelf's top lies against the grid.
+	{
+		const risen = [];
+		for (const top of [0, 0.05, 0.0512, 0.0547]) {
+			const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7 });
+			simulation.solids.set(top === 0 ? [box(0.1, 0.0106, 0.04, 0.02, 500)] : [box(0.1, top - 0.0075, 0.08, 0.015, 1000, { fixed: true }), box(0.1, top + 0.0106, 0.04, 0.02, 500)]);
+			for (let update = 0; update < 60; update += 1) simulation.update(down);
+			const blocks = simulation.solids.read().blocks;
+			risen.push((blocks[blocks.length - 1].y - top - 0.0106) * 1000);
+			if (top !== 0 && (blocks[0].x !== 0.1 || blocks[0].y !== top - 0.0075 || blocks[0].vx !== 0)) risen.push(-1);
+		}
+		check('a wooden block rises off the floor, and off a shelf wherever its top lies against the grid', risen.length === 4 && risen.every((mm) => mm > 40), `after 0.5 s by ${risen.map((mm) => mm.toFixed(0)).join(', ')} mm`);
+	}
+	// Three blocks piled under water stay as they are.
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.6 });
+		simulation.solids.set([box(0.1, 0.0156, 0.04, 0.03, 2000), box(0.1, 0.0462, 0.036, 0.03, 1600), box(0.1, 0.0768, 0.03, 0.03, 1300)]);
+		const first = simulation.solids.read().blocks;
+		for (let update = 0; update < 1200; update += 1) simulation.update(down);
+		const r = simulation.solids.read(), far = Math.max(...r.blocks.map((b, k) => Math.hypot(b.x - first[k].x, b.y - first[k].y))), envelope = simulation.diagnostics().envelope;
+		check('three blocks piled under water stay as they are for ten seconds', far < 5e-4 && fastestBlock(simulation) < 1e-3 && r.deepest === 0 && simulation.stats.unconverged === 0 && Math.abs(envelope - (1 + 0.00318 / 0.024)) < 0.02 && simulation.stats.solves < 1.05 * simulation.stats.steps,
+			`moved ${(far * 1000).toFixed(3)} mm, fastest ${(fastestBlock(simulation) * 1000).toFixed(3)} mm/s; liquid and blocks take ${envelope.toFixed(4)} of the liquid's area (${(1 + 0.00318 / 0.024).toFixed(4)}); ${r.rounds} solves more for the rows`);
+	}
+	// Friction: on a floor that leans less than the friction lets a block lie, it lies; on a steeper one it slides as the friction says.
+	{
+		const slide = (degrees) => {
+			const simulation = solver.createSimulation({ liquids: ['water'], fill: 0 });
+			simulation.solids.set([box(0.03, 0.0106, 0.03, 0.02, 1000)]);
+			for (let update = 0; update < 60; update += 1) simulation.update(tilted(degrees));
+			return simulation.solids.read().blocks[0].vx;
+		};
+		const lies = slide(15), slides = slide(20), expected = 0.5 * G * (Math.sin((20 * Math.PI) / 180) - 0.3 * Math.cos((20 * Math.PI) / 180));
+		check('a block lies on a floor that leans by 15 degrees and slides on one that leans by 20, as its friction says', Math.abs(lies) < 1e-4 && Math.abs(slides / expected - 1) < 0.03, `${(lies * 1000).toFixed(3)} mm/s; ${(slides * 1000).toFixed(1)} mm/s after 0.5 s (${(expected * 1000).toFixed(1)})`);
+	}
+	// A disc rolls: on a slope it turns as fast as it goes.
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0 });
+		simulation.solids.set([{ shape: 'disc', radius: 0.015, sides: 12, x: 0.03, y: 0.0157, density: 1000 }]);
+		for (let update = 0; update < 60; update += 1) simulation.update(tilted(10));
+		const disc = simulation.solids.read().blocks[0];
+		check('a disc rolls down a slope', disc.vx > 0.1 && Math.abs((-disc.spin * 0.015) / disc.vx - 1) < 0.1, `${(disc.vx * 1000).toFixed(0)} mm/s, turning at ${(-disc.spin * 15).toFixed(0)} mm/s at its rim`);
+	}
+	// A heavy block dropped on a floating board holds it down: the two sink together and lie on the floor, the block on the board.
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.5 });
+		simulation.solids.set([box(0.1, 0.102, 0.05, 0.02, 500), box(0.1, 0.16, 0.025, 0.025, 2500)]);
+		for (let update = 0; update < 480; update += 1) simulation.update(down);
+		const r = simulation.solids.read(), [board, stone] = r.blocks;
+		check('a heavy block dropped on a floating board holds it down on the floor', Math.abs(board.y - 0.0106) < 2e-4 && Math.abs(stone.y - 0.0337) < 4e-4 && Math.abs(stone.x - board.x) < 0.015 && r.deepest < 2e-4 && fastestBlock(simulation) < 0.01,
+			`the board at y ${(board.y * 1000).toFixed(2)} mm, the block on it at ${(stone.y * 1000).toFixed(2)} mm; deepest ${(r.deepest * 1000).toFixed(3)} mm`);
+	}
+	// In three liquids every block comes to lie at the liquid that carries it.
+	{
+		const simulation = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6 });
+		simulation.solids.set([box(0.04, 0.15, 0.03, 0.03, 500), box(0.1, 0.15, 0.04, 0.02, 700), box(0.16, 0.15, 0.025, 0.025, 1200), box(0.07, 0.18, 0.03, 0.02, 2000), box(0.13, 0.18, 0.02, 0.03, 900), { shape: 'disc', radius: 0.014, sides: 8, x: 0.1, y: 0.185, density: 1600 }]);
+		for (let update = 0; update < 960; update += 1) simulation.update(down);
+		const r = simulation.solids.read(), y = r.blocks.map((b) => b.y * 1000);
+		// The layers are 40 mm each: syrup to 40, water to 80, oil to 120 (and what the blocks displace on top of that).
+		check('in three liquids every block comes to lie where its weight puts it', y[3] < 20 && y[5] < 20 && y[2] > 25 && y[2] < 70 && y[4] > 70 && y[4] < 105 && y[1] > y[4] && y[0] > y[1] && y[0] > 110 && r.deepest < 5e-4 && r.blocks.every(within),
+			`at ${y.map((mm) => mm.toFixed(0)).join(', ')} mm for 500, 700, 1200, 2000, 900 and 1600 kg/m^3`);
+	}
+	// Two blocks that fly at one another corner first, in the air, do not come to lie in one another; nor do two that are put into one another stay there.
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0 });
+		const turn = [Math.SQRT1_2, Math.SQRT1_2];
+		simulation.solids.set([box(0.06, 0.1, 0.03, 0.03, 800, { direction: turn, vx: 1.5 }), box(0.14, 0.1, 0.03, 0.03, 800, { direction: turn, vx: -1.5 })]);
+		for (let update = 0; update < 30; update += 1) simulation.update(() => [0, 0]);
+		const struck = simulation.solids.read(), [left, right] = struck.blocks;
+		check('two blocks that fly at one another corner first do not come to lie in one another', struck.deepest < 3e-4 && right.x - left.x > 0.04 && left.vx < 0.2 && right.vx > -0.2, `deepest ${(struck.deepest * 1000).toFixed(3)} mm; they part at ${((right.vx - left.vx) * 1000).toFixed(0)} mm/s`);
+		const other = solver.createSimulation({ liquids: ['water'], fill: 0.5 });
+		other.solids.set([box(0.1, 0.03, 0.03, 0.03, 2000), box(0.11, 0.035, 0.03, 0.03, 2000)]);
+		let fastest = 0;
+		for (let update = 0; update < 240; update += 1) { other.update(down); fastest = Math.max(fastest, fastestBlock(other)); }
+		const parted = other.solids.read();
+		check('two blocks put into one another part, and no faster than they are let', parted.deepestNow === 0 && parted.deepest > 0.015 && fastest < 0.5 && parted.blocks.every(within), `from ${(parted.deepest * 1000).toFixed(1)} mm in one another, at ${fastest.toFixed(2)} m/s at the most`);
+	}
+	// Liquid shut in between blocks that touch has nowhere to go: its pressure is counted from one of its cells, and nothing is thrown.
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.6 });
+		simulation.solids.set([box(0.06, 0.0156, 0.04, 0.03, 2000), box(0.1, 0.0156, 0.04, 0.03, 2000), box(0.14, 0.0156, 0.04, 0.03, 2000)]);
+		let fastest = 0, quickest = 0, worstPressure = 0;
+		for (let update = 0; update < 60; update += 1) {
+			simulation.update(down);
+			fastest = Math.max(fastest, fastestBlock(simulation));
+			for (let p = 0; p < simulation.state.n; p += 1) quickest = Math.max(quickest, Math.hypot(simulation.state.vx[p], simulation.state.vy[p]));
+			for (const value of simulation.inner.cells.p) worstPressure = Math.max(worstPressure, Math.abs(value));
+		}
+		check('blocks set side by side in water, touching, throw nothing', fastest < 0.1 && quickest < 3 && worstPressure < 20000 && simulation.stats.unconverged === 0, `fastest block ${fastest.toFixed(3)} m/s, fastest particle ${quickest.toFixed(2)} m/s, highest pressure ${worstPressure.toFixed(0)} Pa`);
+	}
+	// A pull holds a block where it is pulled to, also a wooden one under water; let go, it rises again. A block held fast stays, and one that lands on it lies on it.
+	{
+		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.6 });
+		simulation.solids.set([box(0.1, 0.13, 0.03, 0.03, 500), box(0.15, 0.06, 0.06, 0.015, 1000, { fixed: true }), box(0.15, 0.1, 0.03, 0.03, 2000)]);
+		for (let update = 0; update < 240; update += 1) { simulation.solids.pull(0, { x: 0.05, y: 0.04 }); simulation.update(down); }
+		const heldAt = simulation.solids.read().blocks[0];
+		simulation.solids.pull(0, null);
+		for (let update = 0; update < 240; update += 1) simulation.update(down);
+		const [wood, shelf, stone] = simulation.solids.read().blocks;
+		check('a pull holds a wooden block under water, and let go it rises again', Math.hypot(heldAt.x - 0.05, heldAt.y - 0.04) < 0.008 && heldAt.pulled && !wood.pulled && wood.y > 0.1, `held ${(Math.hypot(heldAt.x - 0.05, heldAt.y - 0.04) * 1000).toFixed(1)} mm from where it was pulled to; back at y ${(wood.y * 1000).toFixed(0)} mm`);
+		check('a block held fast stays, and one that lands on it lies on it', shelf.x === 0.15 && shelf.y === 0.06 && shelf.fixed && Math.abs(stone.y - 0.0831) < 3e-4 && Math.hypot(stone.vx, stone.vy) < 1e-3, `the block at y ${(stone.y * 1000).toFixed(2)} mm`);
+	}
+	// Shaken hard with six blocks: nothing breaks, the blocks stay in the box and out of one another, the particles out of the blocks.
+	{
+		const simulation = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6 });
+		simulation.solids.set([box(0.04, 0.15, 0.03, 0.03, 500), box(0.1, 0.15, 0.04, 0.02, 700), box(0.16, 0.15, 0.025, 0.025, 1200), box(0.07, 0.18, 0.03, 0.02, 2000), box(0.13, 0.18, 0.02, 0.03, 900), { shape: 'disc', radius: 0.014, sides: 8, x: 0.1, y: 0.185, density: 1600 }]);
+		let deepIn = 0, fastest = 0, out = false;
+		for (let update = 0; update < 600; update += 1) {
+			simulation.update(shake(1, 2));
+			if (update % 10 === 9) deepIn = Math.max(deepIn, deepestIn(simulation));
+			fastest = Math.max(fastest, fastestBlock(simulation));
+			if (!simulation.solids.read().blocks.every(within)) out = true;
+		}
+		const r = simulation.solids.read();
+		check('six blocks shaken hard for five seconds stay in the box, out of one another, and the liquid out of them', !out && r.deepest < 1.5e-3 && deepIn < 1e-3 && fastest < 5 && simulation.state.n === 3840 && simulation.stats.unconverged === 0 && r.spilt === 0,
+			`deepest in one another ${(r.deepest * 1000).toFixed(2)} mm, deepest particle ${(deepIn * 1000).toFixed(2)} mm, fastest block ${fastest.toFixed(2)} m/s; ${(r.rounds / simulation.stats.steps).toFixed(2)} solves more a step for the rows`);
+	}
+	// The loops cut into the pieces helper threads take give the same bits with blocks in the box.
+	{
+		const blocks = [box(0.05, 0.15, 0.03, 0.03, 500), box(0.12, 0.16, 0.04, 0.02, 1500), { shape: 'disc', radius: 0.014, sides: 8, x: 0.16, y: 0.12, density: 900 }];
+		const final = (pieces) => { const s = solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6, pieces }); s.solids.set(blocks); for (let update = 0; update < 150; update += 1) s.update(shake(0.5, 2)); return [Float64Array.from(s.state.x.subarray(0, s.state.n)), Float64Array.from(s.state.vy.subarray(0, s.state.n)), JSON.stringify(s.solids.read().blocks)]; };
+		const whole = final(false), cut = final(true);
+		check('with blocks, the loops cut into pieces give the same bits', whole[2] === cut[2] && whole[0].every((value, p) => value === cut[0][p]) && whole[1].every((value, p) => value === cut[1][p]));
+	}
+}
+
 if (typeof SharedArrayBuffer === 'function') {
 	const shared = await load('./mac-apic.mjs', 'shared');
 	const memory = new SharedArrayBuffer(shared.MEMORY_BYTES);
@@ -2097,6 +2333,15 @@ if (typeof SharedArrayBuffer === 'function') {
 		const at = firstDifference(one, many, shake(0.5, 2), 180), a = one.weeds.read(), b = many.weeds.read();
 		many.threads.use(0, false);
 		check(`with ${wanted} helper(s), the same bits as one thread: strands of seaweed, shake`, at < 0 && a.length === 3 && a.every((strand, s) => strand.x.every((value, i) => value === b[s].x[i] && strand.y[i] === b[s].y[i])), at < 0 ? '' : `differs at update ${at}`);
+	}
+	{
+		// With blocks (record 69): they are laid, pushed and moved on the thread that runs the box, and the threads' particles are kept out of them there.
+		const make = (module) => { const simulation = module.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6 }); simulation.solids.set([{ shape: 'box', width: 0.03, height: 0.03, x: 0.05, y: 0.15, density: 500 }, { shape: 'box', width: 0.04, height: 0.02, x: 0.12, y: 0.16, density: 1500 }, { shape: 'disc', radius: 0.014, sides: 8, x: 0.16, y: 0.12, density: 900 }]); return simulation; };
+		const one = make(solver), many = make(shared);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(0.5, 2), 180), a = JSON.stringify(one.solids.read().blocks), b = JSON.stringify(many.solids.read().blocks);
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: blocks, shake`, at < 0 && a === b && one.solids.read().blocks.length === 3, at < 0 ? '' : `differs at update ${at}`);
 	}
 	for (const worker of workers) await worker.terminate();
 } else console.log('skip helper threads: no SharedArrayBuffer here');

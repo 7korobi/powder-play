@@ -243,6 +243,13 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 .ports .wheel .mark { fill: #8a7b62; }
 .ports .wheel .axle { fill: #090c10; }
 .ports .wheel:focus-visible .hub { stroke: #ffd166; stroke-width: 3px; }
+.ports .block { pointer-events: all; cursor: grab; touch-action: none; outline: none; fill: #b9b3a6; stroke: #090c10; stroke-width: 1.5px; vector-effect: non-scaling-stroke; paint-order: stroke; stroke-linejoin: round; }
+.ports .block:active { cursor: grabbing; }
+.ports .block[hidden] { display: none; }
+.ports .block.light { fill: #d9b98a; }
+.ports .block.heavy { fill: #8f97a3; }
+.ports .block.fixed { fill: #5b6370; }
+.ports .block:focus-visible, .ports .block.held { stroke: #ffd166; stroke-width: 3px; }
 .ports .pin[hidden], .ports .link[hidden], .ports .bag[hidden] { display: none; }
 .ports .membrane { fill: none; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .ports .bag.aim .membrane.light { stroke: #ffd166; }
@@ -297,7 +304,7 @@ canvas.adding { cursor: crosshair; }
 				</div>
 			</div>
 			<div class="under">
-				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります（「指でさわると」が「傾ける」のとき）。入口と出口の丸、温める点と冷やす点、水車は、つまんで動かせます。箱の液体の中の袋の上で丸を離すと、袋に差さります。</p>
+				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります（「指でさわると」が「傾ける」のとき）。入口と出口の丸、温める点と冷やす点、水車、塊は、つまんで動かせます。箱の液体の中の袋の上で丸を離すと、袋に差さります。</p>
 				<ul class="legend" id="legend" aria-label="液体"></ul>
 			</div>
 			<dl class="load">
@@ -610,6 +617,23 @@ canvas.adding { cursor: crosshair; }
 			</fieldset>
 
 			<fieldset class="group">
+				<legend>塊</legend>
+				<p>かたい塊です。軽いものは浮き、重いものは沈みます。塊どうしや壁とはぶつかって止まり、積み重なります。指でつまむと動かせます。数・重さ・形を選び直すと、上から置き直します。水車・ゴム袋・円い容器・気圧があるあいだは、置かれません。</p>
+				<div class="field">
+					<span class="label" id="block-count-label">数</span>
+					<div class="segments" id="block-count" role="radiogroup" aria-labelledby="block-count-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="block-weight-label">重さ</span>
+					<div class="segments" id="block-weight" role="radiogroup" aria-labelledby="block-weight-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="block-shape-label">形</span>
+					<div class="segments" id="block-shape" role="radiogroup" aria-labelledby="block-shape-label"></div>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
 				<legend>ゴム袋</legend>
 				<p>液体を詰めた丸いゴムの袋を、箱の中に落とします。傾けたり揺すったりすると、袋ごと動きます。置いているあいだ、容器は四角になり、水車は休みます。入口と出口のポンプは、袋のまわりが「空気」のあいだは休み、「箱の液体」のあいだは使えて、口を袋に差せます。袋のまわりを「箱の液体」にすると、はじめの状態の液体が袋のまわりに残り、袋は中身の重さで浮いたり沈んだりします。袋の液体の量は袋の大きさで決まり、タンクとつないだポンプで増やしたり減らしたりできます。床や壁との摩擦を「あり」にしておくと、置いた袋はその場にとどまります（記録28〜34）。</p>
 				<div class="row">
@@ -852,6 +876,12 @@ function engine(createSimulation, send) {
 	const BOUNCE_UPDATES = 480, SETTLED_UPDATES = 3600;
 	// The measurement: three liquids at 70% through the scenes of the ledger's tables (the solver's own
 	// schedules), then the hard shake of record 16. The first part only warms up.
+	/** Record 69: the measurement's blocks. Boxes, a board and two discs of 500 to 2,000 kg/m^3, above the liquid when the scene starts. */
+	const BENCH_BLOCKS = [
+		{ shape: 'box', width: 0.03, height: 0.03, x: 0.04, y: 0.165, density: 500 }, { shape: 'box', width: 0.04, height: 0.02, x: 0.1, y: 0.16, density: 700 },
+		{ shape: 'box', width: 0.025, height: 0.025, x: 0.16, y: 0.165, density: 1200 }, { shape: 'box', width: 0.03, height: 0.02, x: 0.065, y: 0.187, density: 2000 },
+		{ shape: 'disc', radius: 0.012, sides: 8, x: 0.135, y: 0.186, density: 900 }, { shape: 'disc', radius: 0.012, sides: 12, x: 0.1, y: 0.186, density: 1600 }
+	];
 	const BENCH = [
 		{ id: 'warm', seconds: 0.5, scenario: 'rotating' },
 		{ id: 'rest', seconds: 3, scenario: 'down' },
@@ -875,7 +905,9 @@ function engine(createSimulation, send) {
 		{ id: 'gas', seconds: 3, scenario: 'down', atmosphere: 101325, sealed: true, air: true, pipes: [{ flow: 0.001, capacity: 0, inlets: [{ x: 0.05, y: 0.18, radius: 0.008 }], outlets: [{ x: 0.1, y: 0.015, radius: 0.008 }] }] },
 		{ id: 'steam', seconds: 4, scenario: 'down', atmosphere: 101325, sealed: true, heat: [{ x: 0.1, y: 0.07, radius: 0.012, power: 300 }] },
 		// Record 67: three strands of seaweed on the floor, under the same shake as `shake`.
-		{ id: 'weed', seconds: 4, scenario: 'shake', weeds: [0.06, 0.1, 0.14].map((x) => ({ x, y: 0.004, length: 0.08 })) }
+		{ id: 'weed', seconds: 4, scenario: 'shake', weeds: [0.06, 0.1, 0.14].map((x) => ({ x, y: 0.004, length: 0.08 })) },
+		// Record 69: six blocks of different weights, dropped into the three liquids under the same shake.
+		{ id: 'blocks', seconds: 4, scenario: 'shake', blocks: BENCH_BLOCKS }
 	];
 	// Record 63: the largest bag in the liquid, under the same shake as `shake`. The page has it measured where such a
 	// bag is computed: on a thread of its own where there is one (`sunk: 'only'`), else after the others (`'with'`).
@@ -933,6 +965,10 @@ function engine(createSimulation, send) {
 	let wheeling = null;
 	/** The strands of seaweed the page asks for (record 67): each a root (m) and a length. */
 	let weeding = [];
+	/** The blocks the page asks for (record 69): each as the solver's `solids.set` takes it, where it starts. */
+	let blocking = [];
+	/** Whether a box takes blocks: the solver does not lay them beside a wheel, in the round wall or under an atmosphere (nor beside a bag: `build` sees to that). */
+	const takesBlocks = (of) => of.options.shape === 'box' && !(of.options.atmosphere > 0) && !of.wheel.read();
 	/**
 	 * Whether the scene that runs has a bag (the solver's `bag.set`). It then has no wheel, and in the air no pipes either: the solver
 	 * does not take them together. The bag lies in the air, alone in the box, or (`immersed`, record 33) in the scene's own liquid,
@@ -1087,7 +1123,7 @@ function engine(createSimulation, send) {
 		simulation.options.ambient = tuning.ambient; simulation.options.membraneHeat = tuning.membraneHeat; simulation.options.steamEscapes = tuning.steamEscapes; simulation.options.lowBoil = tuning.lowBoil; simulation.options.gasHeat = tuning.gasHeat;
 	}
 
-	function build(scene, pipesOf = [], wheelOf = null, bagOf = null, heatOf = [], weedsOf = []) {
+	function build(scene, pipesOf = [], wheelOf = null, bagOf = null, heatOf = [], weedsOf = [], blocksOf = []) {
 		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, ambient: scene.ambient ?? tuning.ambient, membraneHeat: scene.membraneHeat ?? tuning.membraneHeat, steamEscapes: scene.steamEscapes ?? tuning.steamEscapes, lowBoil: scene.lowBoil ?? tuning.lowBoil, gasHeat: scene.gasHeat ?? tuning.gasHeat, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
 		applyTuning(made);
 		// (Not with a bag: the solver rests them then.)
@@ -1109,6 +1145,8 @@ function engine(createSimulation, send) {
 			return made;
 		}
 		if (wheelOf) made.wheel.set(wheelOf);
+		// (Blocks, record 69: where the solver takes them. Before the pipes: the particles a block lies on make way.)
+		if (blocksOf.length > 0 && takesBlocks(made)) made.solids.set(blocksOf);
 		if (pipesOf.length > 0) made.pipes.set(pipesOf);
 		if (heatOf.length > 0) made.heat.set(heatAt(made, heatOf, false));
 		return made;
@@ -1342,6 +1380,9 @@ function engine(createSimulation, send) {
 		// The wheel as it stands and turns, for the page to draw it by.
 		const turning = of.wheel.read();
 		if (turning) message.wheel = turning;
+		// The blocks as they lie (record 69): each one's corners in the box, x and y in turn, and what it weighs, for the page to draw them by.
+		const solid = of.solids.read();
+		if (solid) message.blocks = solid.blocks.map(({ corners, density, fixed, pulled }) => ({ corners: Float32Array.from(corners.flat()), density, fixed, pulled }));
 		// The bag's membrane as it lies (its nodes in order), with its pull and the pressure inside, for the page to draw it by.
 		const held = of.bag.read();
 		// The strands of seaweed (record 67): their nodes, for the page to draw them by. (A bag rests them.)
@@ -1385,7 +1426,7 @@ function engine(createSimulation, send) {
 		const bagOf = scene.bag ?? null;
 		if (bagOf?.way) tanking = { way: bagOf.way, flow: bagOf.flow > 0 ? bagOf.flow : tanking.flow };
 		try {
-			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf ? 'box' : scene.shape ?? 'box' }, pipesNow(Boolean(bagOf?.immersed)), wheeling, bagOf, heating, weeding);
+			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf ? 'box' : scene.shape ?? 'box' }, pipesNow(Boolean(bagOf?.immersed)), wheeling, bagOf, heating, weeding, blocking);
 		} catch (error) {
 			// What the solver refuses is reported, not thrown: the page tells it and waits for another scene.
 			simulation = null; bagged = false; tanked = false; immersedBag = false; failed = true;
@@ -1470,7 +1511,7 @@ function engine(createSimulation, send) {
 			return;
 		}
 		const part = bench.plan[bench.index];
-		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag && !part.bag.immersed ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true, atmosphere: part.atmosphere ?? 0, sealed: part.sealed ?? false, walls: 0, airBubble: 64, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? [], part.weeds ?? []);
+		const of = build({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag && !part.bag.immersed ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true, atmosphere: part.atmosphere ?? 0, sealed: part.sealed ?? false, walls: 0, airBubble: 64, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? [], part.weeds ?? [], part.blocks ?? []);
 		bench.simulation = of;
 		bench.pullAt = part.shakeG
 			? (time) => { pull[0] = part.shakeG * G * Math.sin(2 * Math.PI * part.shakeHz * time); pull[1] = -G; return pull; }
@@ -1725,10 +1766,28 @@ function engine(createSimulation, send) {
 		else if (message.type === 'wheel') {
 			wheeling = message.wheel ?? null;
 			if (simulation && !bench && !failed && !bagged) {
-				try { simulation.wheel.set(wheeling); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// (Blocks and a wheel do not go together: the blocks wait while there is a wheel, and come back where they started when it goes.)
+				try {
+					if (wheeling && simulation.solids.read()) simulation.solids.set([]);
+					simulation.wheel.set(wheeling);
+					if (!wheeling && blocking.length > 0 && takesBlocks(simulation) && !simulation.solids.read()) simulation.solids.set(blocking);
+				} catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
 				// Shown at once, also while the simulation is paused.
 				frame();
 			}
+		}
+		else if (message.type === 'blocks') {
+			// The blocks the page asks for (record 69). They are put where they start, also the ones that were there.
+			blocking = message.blocks ?? [];
+			if (simulation && !bench && !failed && !bagged) {
+				try { simulation.solids.set(takesBlocks(simulation) ? blocking : []); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// Shown at once, also while the simulation is paused.
+				frame();
+			}
+		}
+		else if (message.type === 'pull') {
+			// A finger on a block (record 69): pulls it by the point it took hold of (`at`, when it takes hold) towards where it is now; nothing lets it go.
+			if (simulation && !bench && !failed && message.block < (simulation.solids.read()?.blocks.length ?? 0)) simulation.solids.pull(message.block, message.to ?? null);
 		}
 		else if (message.type === 'weeds') {
 			weeding = message.weeds ?? [];
@@ -2150,12 +2209,12 @@ function createRenderer(canvas) {
 		},
 		/**
 		 * The thin walls in the liquid, in metres, or null where there is none: a wheel as the engine tells it, the nodes of a
-		 * bag's membrane in their order (`bag.x`, `bag.y`), and the tone to show inside the membrane.
+		 * bag's membrane in their order (`bag.x`, `bag.y`), the tone to show inside the membrane, and the blocks' corners (record 69).
 		 */
 		setWalls(shape) {
 			walled = Boolean(shape) && pen !== null;
 			if (!walled) return;
-			const scale = WALLS_ACROSS / box.size, { wheel, bag } = shape;
+			const scale = WALLS_ACROSS / box.size, { wheel, bag, blocks } = shape;
 			pen.globalCompositeOperation = 'source-over';
 			pen.fillStyle = '#000';
 			pen.fillRect(0, 0, WALLS_ACROSS, WALLS_ACROSS);
@@ -2186,6 +2245,18 @@ function createRenderer(canvas) {
 				pen.arc(wheel.x * scale, wheel.y * scale, (wheel.hub + 0.003) * scale, 0, 2 * Math.PI);
 				pen.fillStyle = '#f00';
 				pen.fill();
+			}
+			if (blocks) {
+				// (Record 69.) A block is wall all through, and the liquid's picture comes up to it as to a paddle.
+				pen.fillStyle = '#f00';
+				pen.lineWidth = 0.006 * scale;
+				for (const block of blocks) {
+					pen.beginPath();
+					for (let k = 0; k < block.corners.length; k += 2) pen[k === 0 ? 'moveTo' : 'lineTo'](block.corners[k] * scale, block.corners[k + 1] * scale);
+					pen.closePath();
+					pen.fill();
+					pen.stroke();
+				}
 			}
 			gl.bindTexture(gl.TEXTURE_2D, walls);
 			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, wallsSheet);
@@ -2444,8 +2515,8 @@ const heating = {
 	heater: { level: 'off', x: 100, y: 15, radius: 15, inBag: false, sign: 1 },
 	cooler: { level: 'off', x: 100, y: 120, radius: 15, inBag: false, sign: -1 }
 };
-const BENCH_LABELS = { sunk: 'ゴム袋（液体の中）0.5 g・2 Hz', rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）', wheel: '水車（ポンプ 30 cm²/s の流れで回る）', bag: 'ゴム袋（半径 45 mm）の揺らし 0.5 g・2 Hz', bubbles: '泡（空気を吸うポンプ 10 cm²/s）', boil: '沸騰（水の層を温める）', gas: '気体の泡（閉じた箱。空気を吸うポンプ 10 cm²/s）', steam: '蒸気（閉じた箱。水の層を温める）', weed: '海藻 3 本の揺らし 0.5 g・2 Hz' };
-const BENCH_SHORT = { sunk: '液中の袋', rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ', wheel: '水車', bag: 'ゴム袋', bubbles: '泡', boil: '沸騰', gas: '気体の泡', steam: '蒸気', weed: '海藻' };
+const BENCH_LABELS = { sunk: 'ゴム袋（液体の中）0.5 g・2 Hz', rest: '静置', shake: '揺らし 0.5 g・2 Hz', rotating: '回転（向きの切り替え）', hard: '強い揺すり 2 g・0.8 Hz', round: '円い容器の揺らし 0.5 g・2 Hz', pump: 'ポンプ 30 cm²/s（出口は空中）', wheel: '水車（ポンプ 30 cm²/s の流れで回る）', bag: 'ゴム袋（半径 45 mm）の揺らし 0.5 g・2 Hz', bubbles: '泡（空気を吸うポンプ 10 cm²/s）', boil: '沸騰（水の層を温める）', gas: '気体の泡（閉じた箱。空気を吸うポンプ 10 cm²/s）', steam: '蒸気（閉じた箱。水の層を温める）', weed: '海藻 3 本の揺らし 0.5 g・2 Hz', blocks: '塊 6 個の揺らし 0.5 g・2 Hz' };
+const BENCH_SHORT = { sunk: '液中の袋', rest: '静置', shake: '揺らし', rotating: '回転', hard: '強い揺すり', round: '円い容器', pump: 'ポンプ', wheel: '水車', bag: 'ゴム袋', bubbles: '泡', boil: '沸騰', gas: '気体の泡', steam: '蒸気', weed: '海藻', blocks: '塊' };
 const WAIT_LABELS = { rest: '休む', poll: '休まない', auto: '自動' };
 const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
 /**
@@ -2453,7 +2524,7 @@ const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
  * of the page's version. (A version published again with nothing but a comment changed keeps its
  * number, so the artifact's own count of publications runs one ahead since the twelfth.)
  */
-const REVISION = '記録67・第32版';
+const REVISION = '記録69・第33版';
 const play = { paused: false, speed: 1, awake: 'auto' };
 const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null, felt: null };
 const view = { mode: 'liquid', scale: 1, heat: true };
@@ -2701,13 +2772,14 @@ function handle(message, link) {
 		renderer?.setMist(message.mist ?? null);
 		renderer?.setLight(message.light ?? null);
 		renderer?.setDyes(message.dye ?? null);
-		renderer?.setWalls(message.wheel || message.bag ? { wheel: message.wheel ?? null, bag: message.bag ?? null, inside: message.bag ? bagTone(message) : null } : null);
+		renderer?.setWalls(message.wheel || message.bag || message.blocks ? { wheel: message.wheel ?? null, bag: message.bag ?? null, blocks: message.blocks ?? null, inside: message.bag ? bagTone(message) : null } : null);
 		waiting = message.positions;
 		pull = message.gravity;
 		flowShown = message.flow ?? null;
 		wheelShown = message.wheel ?? null;
 		bagShown = message.bag ?? null;
 		weedsShown = message.weeds ?? null;
+		blocksShown = message.blocks ?? null;
 		showCount();
 		dirty = true;
 	} else if (message.type === 'report') showReport(message);
@@ -2793,6 +2865,7 @@ function draw(now) {
 	showWheel(now);
 	showBag(now);
 	showWeeds();
+	showBlocks();
 	if (!renderer || !shown) return;
 	if (waiting) renderer.setPositions(waiting);
 	renderer.draw(view.mode, pull, view.heat);
@@ -3040,7 +3113,10 @@ const weedPins = Array.from({ length: 5 }, (_, k) => {
 	return { stem, dark, light, group, hit, dot };
 });
 let weedGrabbed = null;
-portsLayer.append(...weedPins.map((pin) => pin.stem), ...portLinks, bagMark.group, wheelPin.group, ...weedPins.map((pin) => pin.group), ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
+// Blocks (record 69): each a polygon through its corners as the engine tells them. A finger on one pulls it.
+const blockMarks = Array.from({ length: 12 }, (_, k) => svg('polygon', { class: 'block', tabindex: '0', role: 'button', 'aria-roledescription': 'つまみ', 'aria-label': `塊 ${k + 1}`, hidden: '' }));
+let blockGrabbed = null;
+portsLayer.append(...weedPins.map((pin) => pin.stem), ...portLinks, bagMark.group, ...blockMarks, wheelPin.group, ...weedPins.map((pin) => pin.group), ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
 let grabbed = null;
 
 /** Keeps a port within the wall of the scene, three millimetres from it at the least. */
@@ -3424,6 +3500,54 @@ weedPins.forEach((pin, k) => {
 	});
 });
 
+/**
+ * The blocks (record 69): how many, how heavy and of what shape. They are put above the liquid, where a box that is 70% full
+ * leaves room (mm, y up), and fall in. `mixed` takes the weights and the shapes in turn: wood, stone, and what lies between the liquids.
+ */
+const blocking = { count: 0, weight: 'mixed', shape: 'mixed' };
+const BLOCK_PLACES = { 0: [], 1: [[100, 165]], 3: [[55, 165], [100, 165], [145, 165]], 6: [[40, 160], [100, 160], [160, 160], [70, 186], [130, 186], [100, 186]] };
+const BLOCK_WEIGHTS = { light: [500], mixed: [500, 2000, 900, 1300, 700, 1600], heavy: [2000] };
+const BLOCK_SHAPES = ['box', 'board', 'triangle', 'disc', 'board', 'disc'];
+const blocksAsked = () => BLOCK_PLACES[blocking.count].map(([x, y], k) => {
+	const weights = BLOCK_WEIGHTS[blocking.weight], shape = blocking.shape === 'box' ? 'box' : BLOCK_SHAPES[k % BLOCK_SHAPES.length];
+	const block = { x: x / 1000, y: y / 1000, density: weights[k % weights.length] };
+	if (shape === 'board') return { ...block, shape: 'box', width: 0.04, height: 0.018 };
+	if (shape === 'disc') return { ...block, shape: 'disc', radius: 0.012, sides: 12 };
+	if (shape === 'triangle') return { ...block, corners: [[-0.016, -0.009], [0.016, -0.009], [0, 0.016]] };
+	return { ...block, shape: 'box', width: 0.026, height: 0.026 };
+});
+const sendBlocks = () => { post({ type: 'blocks', blocks: blocksAsked() }); dirty = true; };
+let blocksShown = null;
+function showBlocks() {
+	blockMarks.forEach((mark, k) => {
+		const block = blocksShown?.[k] ?? null;
+		mark.toggleAttribute('hidden', !block);
+		if (!block) return;
+		let points = '';
+		for (let i = 0; i < block.corners.length; i += 2) points += `${(block.corners[i] * 1000).toFixed(2)},${(200 - block.corners[i + 1] * 1000).toFixed(2)} `;
+		mark.setAttribute('points', points);
+		mark.setAttribute('class', `block ${block.fixed ? 'fixed' : block.density < 850 ? 'light' : block.density < 1450 ? 'middle' : 'heavy'}${blockGrabbed?.k === k ? ' held' : ''}`);
+	});
+}
+blockMarks.forEach((mark, k) => {
+	mark.addEventListener('pointerdown', (event) => {
+		if (benching || !blocksShown?.[k]) return;
+		event.preventDefault();
+		mark.setPointerCapture?.(event.pointerId);
+		const at = millimetres(event), to = { x: at.x / 1000, y: at.y / 1000 };
+		blockGrabbed = { k };
+		post({ type: 'pull', block: k, to: { ...to, at: to } });
+		dirty = true;
+	});
+	mark.addEventListener('pointermove', (event) => {
+		if (blockGrabbed?.k !== k) return;
+		const at = millimetres(event);
+		post({ type: 'pull', block: k, to: { x: Math.min(200, Math.max(0, at.x)) / 1000, y: Math.min(200, Math.max(0, at.y)) / 1000 } });
+	});
+	for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+		mark.addEventListener(type, () => { if (blockGrabbed?.k === k) { blockGrabbed = null; post({ type: 'pull', block: k, to: null }); dirty = true; } });
+	}
+});
 function millimetres(event) {
 	const bounds = canvas.getBoundingClientRect();
 	return { x: ((event.clientX - bounds.left) / bounds.width) * 200, y: (1 - (event.clientY - bounds.top) / bounds.height) * 200 };
@@ -3655,6 +3779,9 @@ const showWheelControls = () => {
 element('wheel').addEventListener('click', () => { wheeling.on = !wheeling.on; showWheelControls(); sendWheel(); });
 choices('weed-count', [{ value: 0, label: 'なし' }, { value: 1, label: '1 本' }, { value: 3, label: '3 本' }, { value: 5, label: '5 本' }], weeding.count, (value) => { weeding.count = value; layWeeds(); sendWeeds(); });
 choices('weed-length', [40, 80, 120].map((value) => ({ value, label: String(value) })), weeding.length, (value) => { weeding.length = value; sendWeeds(); });
+choices('block-count', [{ value: 0, label: 'なし' }, { value: 1, label: '1 個' }, { value: 3, label: '3 個' }, { value: 6, label: '6 個' }], blocking.count, (value) => { blocking.count = value; sendBlocks(); });
+choices('block-weight', [{ value: 'light', label: '軽い' }, { value: 'mixed', label: 'まぜる' }, { value: 'heavy', label: '重い' }], blocking.weight, (value) => { blocking.weight = value; sendBlocks(); });
+choices('block-shape', [{ value: 'box', label: '四角' }, { value: 'mixed', label: 'まぜる' }], blocking.shape, (value) => { blocking.shape = value; sendBlocks(); });
 choices('wheel-drive', [{ value: 'free', label: '液体で回る' }, { value: 'motor', label: 'モーターで回す' }], wheeling.drive, (value) => { wheeling.drive = value; showWheelControls(); sendWheel(); });
 element('wheel-speed').addEventListener('input', (event) => { wheeling.turns = Number(event.target.value); showWheelControls(); sendWheel(); });
 choices('wheel-size', [20, 30, 40].map((value) => ({ value, label: String(value) })), wheeling.radius, (value) => { wheeling.radius = value; wheelIntoWall(); sendWheel(); });

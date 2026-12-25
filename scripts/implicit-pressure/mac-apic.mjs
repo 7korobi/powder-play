@@ -312,6 +312,9 @@ function defaults() {
 		 * (see `crew` in `build`) and runs them on this thread: the result has to be the same, bit for bit.
 		 */
 		pieces: false,
+		/** Blocks (`solids` on the handle, record 69): the coefficient of their friction on one another and on the walls, and the rate at which the liquid slows a wet block that barely moves through it (1/s; see `solidsAhead`). */
+		solidFriction: 0.3,
+		solidDrag: 0.5,
 	};
 }
 
@@ -1360,6 +1363,7 @@ function build(memory = null) {
 			return;
 		}
 		if (bag.on) throw new Error('a wheel and a bag do not go together yet');
+		if (solids.on) throw new Error('a wheel and blocks do not go together yet');
 		const number = (value, otherwise) => (value === undefined || value === null ? otherwise : Number(value));
 		const count = Math.round(number(spec.paddles, 6)), turn = PADDLE_TURN[count];
 		if (!turn) throw new Error('a wheel has 2, 3, 4, 5, 6, 8, 10 or 12 paddles');
@@ -1414,6 +1418,1242 @@ function build(memory = null) {
 		else if (spec.spin !== undefined && spec.spin !== null) wheel.speed = Number(spec.spin) || 0;
 		// The particles that the wheel now lies on make way at once.
 		keepOut(0, wheel.cos, wheel.sin, 2);
+	}
+
+	/**
+	 * Solid blocks (`solids` on the handle, ledger record 69): rigid convex polygons that float, sink, turn, and
+	 * touch one another and the box's walls. A block is a wall that moves, laid over the grids at every step
+	 * the way the wheel is (`laySolids`: the open shares of the faces and what their closed parts sweep along),
+	 * but it has three speeds of its own, along x, along y and its spin, and all three are unknowns of the
+	 * pressure equation, for the reason the wheel's one speed is: a block lighter than the liquid around it
+	 * cannot be pushed step by step. That adds `dt h^2 S W S^T` to the system, with `S` what a unit of each speed
+	 * sweeps out of each cell and `W` what a push does to the speeds (`solidsTimes`).
+	 *   Where two blocks are near, or a block and a wall, a row says what the two may not do: come closer than
+	 * they are, measured across the face between them (`findRows`). A row that touches and pushes is part of `W`
+	 * (`holdRows`): there the two do not move against one another across the face, and the blocks such rows tie
+	 * answer the liquid as one thing. So a pile on the floor is a pile to the pressure, and a block that another
+	 * one holds down does not rise into it. Which rows push is found with the pressure: guessed from the last
+	 * step's (`guessRows`), then a row that would have to pull is let go, a row left out that the blocks would
+	 * break is taken in, and the pressure is solved again, three times at most (`reviseRows`).
+	 *   A held row only ever stops two blocks against one another: whatever rows are held, the blocks lose
+	 * movement by them and never gain any. Everything else the rows ask for is settled after the pressure, by the
+	 * blocks alone, one row after the other (`finishSolids`): two blocks that are still apart may close their gap
+	 * and no more, two that lie in one another part, and where two slide the friction slows them. The liquid sees
+	 * that a step later. (Until this was so, held rows also closed gaps and parted blocks, each by its own measure.
+	 * Rows that asked for different things of the same blocks then fought it out in the pressure equation: a
+	 * block came out of one step at 500 rad/s.)
+	 *   Blocks keep a film of liquid between them and to the walls (`SOLID_FILM`): through it the pressure reaches
+	 * under a block that lies on the floor, which is what lifts a wooden one off it again.
+	 * Liquid that blocks shut in altogether has its pressure counted from one of its own cells (`ventPockets`).
+	 *   Where blocks do not slide on one another, or on a wall, their friction is a row too, along the face; where
+	 * they slide it pushes as hard as the row across lets it. The liquid slides along a block freely: `drag` stands
+	 * for what would hold a block back in it, and slows a wet block towards the liquid around it (`solidsAhead`).
+	 *   A row is two blocks (or a wall and a block), what a unit of each of their speeds does to the row, and what
+	 * the row asks for. A joint would be a row that is always held, and a block that is `fixed` is one that no push
+	 * moves: both fit what is here. Blocks do not go together with the wheel, a bag, the round wall or an
+	 * atmosphere yet. As at the wheel, nothing uses a sine or a cosine.
+	 */
+	const MOST_SOLIDS = 12, MOST_CORNERS = 12, MOST_ROWS = 96, MOST_DOF = 3 * MOST_SOLIDS, MOST_SWEPT = 4 * N * N, FACES = uFaces + vFaces, MOST_LAID = 2 * FACES;
+	/** The film two blocks keep between them, how much closer than that they may come before they are pushed apart, how near a row is made, and the fastest they are pushed apart (m/s). */
+	const SOLID_FILM = 0.12 * H, SOLID_SLOP = 0.02 * H, SOLID_NEAR = 0.5 * H, SOLID_OUT = 0.25;
+	/** Two blocks no further apart than this beyond the film touch: only rows that touch are held with the pressure (see `holdRows`). */
+	const SOLID_TOUCH = 0.02 * H;
+	/**
+	 * What makes `reviseRows` ask for another solve: a held row that pulls by more than this share of the hardest push, or a row left
+	 * out that closes faster than this (m/s). Less than that the blocks settle after the pressure, and it is not worth a solve.
+	 */
+	const SOLID_PULLS = 0.01, SOLID_CLOSES = 0.002;
+	/** The speed through the liquid (m/s) at which a wet block is slowed twice as fast as at rest (see `solidsAhead`). */
+	const SOLID_DRAG_AT = 0.05;
+	/** A cell that sees less open space than this pools with its neighbours (as at the wheel), and how many rings deep cells that see nothing take their neighbours' filling. */
+	const SOLID_RINGS = 6;
+	/** The least share of a face that a block leaves open: less is closed whole (see `laySolids`). */
+	const SOLID_SLIVER = 0.03;
+	const solidCorner = () => new Float64Array(MOST_SOLIDS * MOST_CORNERS), solidOne = () => new Float64Array(MOST_SOLIDS), solidRow = () => new Float64Array(MOST_ROWS), solidDof = () => new Float64Array(MOST_DOF);
+	const solids = {
+		on: false, count: 0,
+		/** The step's gravity, the blocks' friction on one another and on the walls, and the rate at which the liquid slows a wet block that barely moves through it (1/s). */
+		gx: 0, gy: 0, friction: 0.3, drag: 0.5,
+		/** Each block: its number of corners, whether it is held fast, the corners and the sides' outward normals in its own frame (from its centre of mass) and in the box. */
+		n: new Int32Array(MOST_SOLIDS), fixed: new Uint8Array(MOST_SOLIDS),
+		ownX: solidCorner(), ownY: solidCorner(), sideX: solidCorner(), sideY: solidCorner(), sideD: solidCorner(),
+		atX: solidCorner(), atY: solidCorner(), outX: solidCorner(), outY: solidCorner(), outD: solidCorner(),
+		/** Where it is, how it stands (a unit vector), how it moves, the turns so far; per metre of depth its mass and moment of inertia and their reciprocals (zero for one held fast). */
+		x: solidOne(), y: solidOne(), cos: solidOne(), sin: solidOne(), vx: solidOne(), vy: solidOne(), spin: solidOne(), turned: solidOne(),
+		mass: solidOne(), inertia: solidOne(), perMass: solidOne(), perInertia: solidOne(), density: solidOne(), area: solidOne(), radius: solidOne(),
+		/** A pull on a block (`pull` on the handle): towards where, of which point of the block (in its own frame), and whether there is one. */
+		pullX: solidOne(), pullY: solidOne(), gripX: solidOne(), gripY: solidOne(), pulled: new Uint8Array(MOST_SOLIDS),
+		/** The cells each block lay over, and all of them together. */
+		laid: 0, laidI0: new Int32Array(MOST_SOLIDS), laidI1: new Int32Array(MOST_SOLIDS), laidJ0: new Int32Array(MOST_SOLIDS), laidJ1: new Int32Array(MOST_SOLIDS), i0: 0, i1: -1, j0: 0, j1: -1,
+		/** The faces the blocks cover, block by block (the level faces after the upright ones, `uFaces` further on): which, how much of it, and the first moment of that part along the face. */
+		faces: 0, faceFrom: new Int32Array(MOST_SOLIDS + 1), faceAt: new Int32Array(MOST_LAID), faceBy: new Float64Array(MOST_LAID), faceFirst: new Float64Array(MOST_LAID),
+		/** Of each face: how much the blocks cover between them, the first moment of that, the block that has most of it, and that block's part. */
+		closed: new Float64Array(FACES), first: new Float64Array(FACES), most: new Int8Array(FACES).fill(-1), mostBy: new Float64Array(FACES),
+		partBy: new Float64Array(FACES), partFirst: new Float64Array(FACES),
+		/** The faces the blocks close, with the block's outward normal there and what `slideAlongSolids` is about to take out of each. */
+		shut: 0, shutAt: new Int32Array(FACES), shutOf: new Int8Array(FACES), shutX: new Float64Array(FACES), shutY: new Float64Array(FACES), shutBy: new Float64Array(FACES), shutMark: new Uint8Array(FACES),
+		/** What a unit of each of a block's speeds sweeps out of the cells along it, block by block; where those cells are in the solver's list; and what the blocks' change of speed since the right-hand side was made sweeps out of each cell. */
+		sweptFrom: new Int32Array(MOST_SOLIDS + 1), sweptCell: new Int32Array(MOST_SWEPT), sweptX: new Float64Array(MOST_SWEPT), sweptY: new Float64Array(MOST_SWEPT), sweptT: new Float64Array(MOST_SWEPT), sweptSlot: new Int32Array(MOST_SWEPT),
+		lifted: new Float64Array(N * N), stiff: false,
+		/** As the wheel's: how much of a quarter-cell sample the blocks cover, the share of each cell's view they leave open, and the marks and room `fillAtSolids` works with. */
+		covered: new Float64Array(FINER * FINER), reach: new Float64Array(N * N).fill(1), mark: new Uint8Array(N * N).fill(1), fillNext: new Float64Array(N * N), massNext: new Float64Array(N * N), lines: new Float64Array((FINER + 8) * N),
+		/** The cells a particle has to lie in to be anywhere near a block (`keepOutOfSolids`). */
+		close: new Uint8Array(N * N),
+		/** For `ventPockets`: the cells a way to the air has been found for, and those still to go on from. */
+		reached: new Uint8Array(N * N), queue: new Int32Array(N * N),
+		/**
+		 * The speeds, three to a block. `per`: what a push does to each (the reciprocal of the mass or of the moment of inertia). `free`:
+		 * what they would be with neither the liquid nor a row; `ahead`: with the rows held but no liquid; `speed`: as the last solve
+		 * leaves them. `dot`: the pressure's sum over what each speed sweeps; `force`: the last step's push by the pressure (N, and N m,
+		 * per metre of depth); `struck`: by the particles the block stopped. `give`: what a unit of `dot` does to the speeds.
+		 */
+		per: solidDof(), free: solidDof(), ahead: solidDof(), speed: solidDof(), dot: solidDof(), got: solidDof(), force: solidDof(), struck: solidDof(), give: new Float64Array(MOST_DOF * MOST_DOF),
+		/**
+		 * The rows. `rowA`, `rowB`: the two blocks (-1 to -4 for a wall in the first place: see `addRow`). `rowJ`: what a unit of each of their six speeds does
+		 * to the row (how fast the two part); `rowT`: the same along the face between them, for the friction. `rowWant`: how fast they must
+		 * part at the least (negative: they may still close a gap). `rowGap`: how far they are apart beyond the film; `rowX`, `rowY`: where.
+		 * `rowPush`, `rowSlide`: the row's push and its friction in the step (N s per metre of depth); `rowHeld`: whether the row is in `W`;
+		 * `rowStuck`: whether its friction is too (the two do not slide: see `guessRows`).
+		 */
+		rows: 0, held: 0, rowA: new Int32Array(MOST_ROWS), rowB: new Int32Array(MOST_ROWS), rowJ: new Float64Array(6 * MOST_ROWS), rowT: new Float64Array(6 * MOST_ROWS),
+		rowWant: solidRow(), rowGap: solidRow(), rowX: solidRow(), rowY: solidRow(), rowPush: solidRow(), rowSlide: solidRow(), rowOver: solidRow(), rowAlong: solidRow(), rowHeld: new Uint8Array(MOST_ROWS), rowStuck: new Uint8Array(MOST_ROWS),
+		heldRow: new Int32Array(2 * MOST_ROWS), need: new Float64Array(2 * MOST_ROWS), mu: new Float64Array(2 * MOST_ROWS), lower: new Float64Array(4 * MOST_ROWS * MOST_ROWS), tie: new Float64Array(2 * MOST_ROWS * MOST_DOF), half: new Float64Array(2 * MOST_ROWS * MOST_DOF),
+		near2: solidOne(),
+		/** Which blocks slid on which (or on which wall) when the last step ended: their friction starts the next step sliding (see `guessRows`). */
+		slides: new Uint8Array((MOST_SOLIDS + 4) * MOST_SOLIDS), pairPush: new Float64Array((MOST_SOLIDS + 4) * MOST_SOLIDS), pairSlide: new Float64Array((MOST_SOLIDS + 4) * MOST_SOLIDS),
+		/** For checks: the solves the rows asked for beyond the first, the steps in which the blocks settled something among themselves (see `finishSolids`), rows that found no room, cells let go to vent a pocket (`ventPockets`), and the deepest two blocks (or a block and a wall) have lain in one another (m). */
+		rounds: 0, settled: 0, spilt: 0, vented: 0, deepest: 0, deepestNow: 0
+	};
+	const apart = { d: 0, k: 0 }, nearest = { d: 0, ax: 0, ay: 0, bx: 0, by: 0 };
+
+	/** Where a block's corners and sides are in the box, from where it stands. */
+	function placeSolid(b) {
+		const { ownX, ownY, sideX, sideY, sideD, atX, atY, outX, outY, outD } = solids;
+		const base = b * MOST_CORNERS, cos = solids.cos[b], sin = solids.sin[b], px = solids.x[b], py = solids.y[b];
+		for (let k = base, end = base + solids.n[b]; k < end; k += 1) {
+			atX[k] = px + ownX[k] * cos - ownY[k] * sin; atY[k] = py + ownX[k] * sin + ownY[k] * cos;
+			const nx = sideX[k] * cos - sideY[k] * sin, ny = sideX[k] * sin + sideY[k] * cos;
+			outX[k] = nx; outY[k] = ny; outD[k] = sideD[k] + nx * px + ny * py;
+		}
+	}
+
+	/** The side of a block nearest a point in the box: into `facing` go how far outside the block the point is (negative inside) and the outward normal there. */
+	function sideOf(b, px, py) {
+		const { outX, outY, outD } = solids, base = b * MOST_CORNERS;
+		let best = -Infinity, at = base;
+		for (let k = base, end = base + solids.n[b]; k < end; k += 1) { const d = outX[k] * px + outY[k] * py - outD[k]; if (d > best) { best = d; at = k; } }
+		facing.d = best; facing.x = outX[at]; facing.y = outY[at];
+	}
+
+	/** Takes the blocks off the grids: the cells they lay over are the outer wall's alone again. */
+	function raiseSolids() {
+		const s = solids;
+		if (s.laid === 0) return;
+		const { uOpen, vOpen, uPerOpen, vPerOpen, inside, room, uOwn, vOwn, insideOwn, roomOwn } = wall;
+		const { faceAt, closed, first, most, mostBy, shutMark, covered, reach, mark, lifted, sweptCell } = s;
+		for (let e = 0, end = s.faces; e < end; e += 1) {
+			const f = faceAt[e];
+			closed[f] = 0; first[f] = 0; most[f] = -1; mostBy[f] = 0; shutMark[f] = 0;
+			if (f < uFaces) { uOpen[f] = uOwn[f]; uPerOpen[f] = uOwn[f] > 0 ? 1 / uOwn[f] : 0; }
+			else { const k = f - uFaces; vOpen[k] = vOwn[k]; vPerOpen[k] = vOwn[k] > 0 ? 1 / vOwn[k] : 0; }
+		}
+		for (let b = 0; b < s.laid; b += 1) {
+			const i0 = s.laidI0[b], i1 = s.laidI1[b], j0 = s.laidJ0[b], j1 = s.laidJ1[b];
+			for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; inside[c] = insideOwn[c]; room[c] = roomOwn[c]; }
+			for (let j = j0 > 0 ? j0 - 1 : 0; j <= j1 + 1 && j < N; j += 1) for (let i = i0 > 0 ? i0 - 1 : 0; i <= i1 + 1 && i < N; i += 1) { reach[j * N + i] = 1; mark[j * N + i] = 1; }
+			for (let q = 4 * j0; q < 4 * j1 + 4; q += 1) covered.fill(0, q * FINER + 4 * i0, q * FINER + 4 * i1 + 4);
+		}
+		for (let e = 0, end = s.sweptFrom[s.laid]; e < end; e += 1) lifted[sweptCell[e]] = 0;
+		s.sweptFrom.fill(0);
+		s.faces = 0; s.laid = 0; s.shut = 0; s.i0 = 0; s.i1 = -1; s.j0 = 0; s.j1 = -1;
+	}
+
+	/**
+	 * Lays the blocks, as they stand now, over the grids: the faces' open shares, what each block's part of a
+	 * face sweeps along per unit of its three speeds, the cells' room, and the share of each cell's view that
+	 * is not block. A face that the blocks cover but for a sliver is closed whole, and the block that has most
+	 * of it sweeps with what the others leave. The box's own walls are not swept: a block does not go through them.
+	 */
+	function laySolids() {
+		raiseSolids();
+		const s = solids, many = s.count;
+		const { uOpen, vOpen, uPerOpen, vPerOpen, inside, room, uOwn, vOwn, roomOwn } = wall;
+		const { atX, atY, outX, outY, outD, faceFrom, faceAt, faceBy, faceFirst, closed, first, most, mostBy, partBy, partFirst, covered, reach } = s;
+		const { shutAt, shutOf, shutX, shutY, shutMark, sweptFrom, sweptCell, sweptX, sweptY, sweptT } = s;
+		const quarter = 0.25 * H, perQuarter = 4 * PER_H;
+		let faces = 0, a0 = N, a1 = -1, b0 = N, b1 = -1;
+		for (let b = 0; b < many; b += 1) {
+			placeSolid(b);
+			const base = b * MOST_CORNERS, end = base + s.n[b];
+			let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+			for (let k = base; k < end; k += 1) { if (atX[k] < x0) x0 = atX[k]; if (atX[k] > x1) x1 = atX[k]; if (atY[k] < y0) y0 = atY[k]; if (atY[k] > y1) y1 = atY[k]; }
+			const i0 = Math.max(0, Math.min(N - 1, Math.floor((x0 - quarter) * PER_H))), i1 = Math.min(N - 1, Math.max(0, Math.floor((x1 + quarter) * PER_H)));
+			const j0 = Math.max(0, Math.min(N - 1, Math.floor((y0 - quarter) * PER_H))), j1 = Math.min(N - 1, Math.max(0, Math.floor((y1 + quarter) * PER_H)));
+			s.laidI0[b] = i0; s.laidI1[b] = i1; s.laidJ0[b] = j0; s.laidJ1[b] = j1;
+			if (i0 < a0) a0 = i0; if (i1 > a1) a1 = i1; if (j0 < b0) b0 = j0; if (j1 > b1) b1 = j1;
+			faceFrom[b] = faces;
+			// The upright faces, which carry the horizontal velocity: the part of each between the block's sides.
+			for (let i = i0 > 1 ? i0 : 1, last = i1 + 1 < N ? i1 + 1 : N - 1; i <= last; i += 1) {
+				const fixed = i * H;
+				if (fixed <= x0 || fixed >= x1) continue;
+				for (let j = j0; j <= j1; j += 1) {
+					let from = j * H, to = from + H;
+					for (let k = base; k < end && to > from; k += 1) {
+						const across = outY[k], rest = outD[k] - outX[k] * fixed;
+						if (across > 1e-12) { const t = rest / across; if (t < to) to = t; }
+						else if (across < -1e-12) { const t = rest / across; if (t > from) from = t; }
+						else if (rest < 0) to = from;
+					}
+					if (!(to > from) || faces >= MOST_LAID) continue;
+					const f = j * (N + 1) + i, length = to - from, moment = 0.5 * (to * to - from * from);
+					faceAt[faces] = f; faceBy[faces] = length; faceFirst[faces] = moment; faces += 1;
+					closed[f] += length; first[f] += moment;
+					if (length > mostBy[f]) { mostBy[f] = length; most[f] = b; }
+				}
+			}
+			// The level faces, which carry the vertical velocity.
+			for (let j = j0 > 1 ? j0 : 1, last = j1 + 1 < N ? j1 + 1 : N - 1; j <= last; j += 1) {
+				const fixed = j * H;
+				if (fixed <= y0 || fixed >= y1) continue;
+				for (let i = i0; i <= i1; i += 1) {
+					let from = i * H, to = from + H;
+					for (let k = base; k < end && to > from; k += 1) {
+						const across = outX[k], rest = outD[k] - outY[k] * fixed;
+						if (across > 1e-12) { const t = rest / across; if (t < to) to = t; }
+						else if (across < -1e-12) { const t = rest / across; if (t > from) from = t; }
+						else if (rest < 0) to = from;
+					}
+					if (!(to > from) || faces >= MOST_LAID) continue;
+					const f = uFaces + j * N + i, length = to - from, moment = 0.5 * (to * to - from * from);
+					faceAt[faces] = f; faceBy[faces] = length; faceFirst[faces] = moment; faces += 1;
+					closed[f] += length; first[f] += moment;
+					if (length > mostBy[f]) { mostBy[f] = length; most[f] = b; }
+				}
+			}
+		}
+		faceFrom[many] = faces; s.faces = faces; s.laid = many; s.i0 = a0; s.i1 = a1; s.j0 = b0; s.j1 = b1;
+		let shut = 0;
+		for (let e = 0; e < faces; e += 1) {
+			const f = faceAt[e], upright = f < uFaces, k = upright ? f : f - uFaces;
+			// (A sliver of a face is closed, as at the wheel, but a thinner one: the film two blocks keep between them may lie across a line of the
+			// grid and have half its width in either row of cells. With those faces closed the cells of the film were shut in two by two, the
+			// pressure did not reach under a block there, and a wooden block lay on a shelf under water as if stuck to it.)
+			let share = (upright ? uOwn[k] : vOwn[k]) * (1 - closed[f] * PER_H);
+			if (share < SOLID_SLIVER) share = 0;
+			if (upright) { uOpen[k] = share; uPerOpen[k] = share > 0 ? 1 / share : 0; }
+			else { vOpen[k] = share; vPerOpen[k] = share > 0 ? 1 / share : 0; }
+			if (share === 0 && shutMark[f] === 0) {
+				shutMark[f] = 1;
+				const b = most[f], i = upright ? k % (N + 1) : k % N, j = upright ? (k - i) / (N + 1) : (k - i) / N;
+				sideOf(b, upright ? i * H : (i + 0.5) * H, upright ? (j + 0.5) * H : j * H);
+				shutAt[shut] = f; shutOf[shut] = b; shutX[shut] = facing.x; shutY[shut] = facing.y; shut += 1;
+			}
+		}
+		s.shut = shut;
+		let swept = 0;
+		for (let b = 0; b < many; b += 1) {
+			sweptFrom[b] = swept;
+			if (s.fixed[b]) continue;
+			const cx = s.x[b], cy = s.y[b];
+			for (let e = faceFrom[b], end = faceFrom[b + 1]; e < end; e += 1) {
+				const f = faceAt[e];
+				let length = faceBy[e], moment = faceFirst[e];
+				if (shutMark[f] !== 0 && most[f] === b) {
+					// The whole face, less what the other blocks have of it. Along an upright face the place is y, along a level one x.
+					const upright = f < uFaces, k = upright ? f : f - uFaces, along = upright ? (k - (k % (N + 1))) / (N + 1) : k % N;
+					length += H - closed[f]; moment += (along + 0.5) * H * H - first[f];
+				}
+				partBy[f] = length; partFirst[f] = moment;
+			}
+			for (let j = s.laidJ0[b], j1 = s.laidJ1[b]; j <= j1; j += 1) {
+				for (let i = s.laidI0[b], i1 = s.laidI1[b]; i <= i1; i += 1) {
+					const west = j * (N + 1) + i, east = west + 1, south = uFaces + j * N + i, north = south + N;
+					const le = partBy[east], lw = partBy[west], ln = partBy[north], ls = partBy[south];
+					if (le === 0 && lw === 0 && ln === 0 && ls === 0) continue;
+					const sx = (le - lw) * PER_H * PER_H, sy = (ln - ls) * PER_H * PER_H;
+					const st = ((partFirst[west] - cy * lw) - (partFirst[east] - cy * le) + (partFirst[north] - cx * ln) - (partFirst[south] - cx * ls)) * PER_H * PER_H;
+					if ((sx === 0 && sy === 0 && st === 0) || swept >= MOST_SWEPT) continue;
+					sweptCell[swept] = j * N + i; sweptX[swept] = sx; sweptY[swept] = sy; sweptT[swept] = st; swept += 1;
+				}
+			}
+			for (let e = faceFrom[b], end = faceFrom[b + 1]; e < end; e += 1) { partBy[faceAt[e]] = 0; partFirst[faceAt[e]] = 0; }
+		}
+		sweptFrom[many] = swept;
+		// How much of each quarter-cell sample the blocks cover, by how far the sample lies outside the block (half covered on its side).
+		// A cell whose middle lies well outside has no sample covered, one whose middle lies well inside has them all.
+		const well = (0.375 * Math.SQRT2 + 0.126) * H;
+		for (let b = 0; b < many; b += 1) {
+			const base = b * MOST_CORNERS, end = base + s.n[b];
+			for (let j = s.laidJ0[b], j1 = s.laidJ1[b]; j <= j1; j += 1) {
+				for (let i = s.laidI0[b], i1 = s.laidI1[b]; i <= i1; i += 1) {
+					const mx = (i + 0.5) * H, my = (j + 0.5) * H;
+					let middle = -Infinity;
+					for (let k = base; k < end; k += 1) { const d = outX[k] * mx + outY[k] * my - outD[k]; if (d > middle) middle = d; }
+					if (middle > well) continue;
+					for (let q = 4 * j; q < 4 * j + 4; q += 1) {
+						const py = (q + 0.5) * quarter;
+						for (let a = 4 * i; a < 4 * i + 4; a += 1) {
+							let share = 1;
+							if (middle >= -well) {
+								const px = (a + 0.5) * quarter;
+								let outside = -Infinity;
+								for (let k = base; k < end; k += 1) { const d = outX[k] * px + outY[k] * py - outD[k]; if (d > outside) outside = d; }
+								share = 0.5 - outside * perQuarter;
+								if (!(share > 0)) continue;
+							}
+							const sum = covered[q * FINER + a] + (share > 1 ? 1 : share);
+							covered[q * FINER + a] = sum > 1 ? 1 : sum;
+						}
+					}
+				}
+			}
+		}
+		for (let b = 0; b < many; b += 1) {
+			const i0 = s.laidI0[b], i1 = s.laidI1[b], j0 = s.laidJ0[b], j1 = s.laidJ1[b];
+			for (let j = j0; j <= j1; j += 1) {
+				for (let i = i0; i <= i1; i += 1) {
+					const c = j * N + i;
+					// (A face of the box's own wall is no way out of a cell: a cell that a block leaves no other is no liquid's, as one inside a block.
+					// Counted as open, such a cell between a block and the wall was a row of the pressure equation with nothing in it.)
+					inside[c] = (i > 0 ? uOpen[j * (N + 1) + i] : 0) + (i < N - 1 ? uOpen[j * (N + 1) + i + 1] : 0) + (j > 0 ? vOpen[j * N + i] : 0) + (j < N - 1 ? vOpen[(j + 1) * N + i] : 0) > 0 ? 1 : 0;
+					let solid = 0;
+					for (let q = 4 * j; q < 4 * j + 4; q += 1) for (let a = 4 * i; a < 4 * i + 4; a += 1) solid += covered[q * FINER + a];
+					room[c] = roomOwn[c] * (1 - solid / 16);
+				}
+			}
+			// What a cell looks at for its filling is a tent two cells wide; past the box's edge it sees the box mirrored.
+			// (The tent across first, for every row of samples the cells look at; then down.)
+			const jA = j0 > 0 ? j0 - 1 : 0, jB = j1 < N - 1 ? j1 + 1 : N - 1, iA = i0 > 0 ? i0 - 1 : 0, iB = i1 < N - 1 ? i1 + 1 : N - 1, lines = s.lines, rowA = 4 * jA - 2;
+			for (let q = rowA, last = 4 * jB + 5; q <= last; q += 1) {
+				const row = q < 0 ? -1 - q : q >= FINER ? 2 * FINER - 1 - q : q, to = (q - rowA) * N;
+				for (let i = iA; i <= iB; i += 1) {
+					let line = 0;
+					for (let a = 0; a < 8; a += 1) {
+						let column = 4 * i - 2 + a;
+						if (column < 0) column = -1 - column; else if (column >= FINER) column = 2 * FINER - 1 - column;
+						line += TENT[a] * covered[row * FINER + column];
+					}
+					lines[to + i] = line;
+				}
+			}
+			for (let j = jA; j <= jB; j += 1) {
+				for (let i = iA; i <= iB; i += 1) {
+					let solid = 0;
+					for (let q = 0; q < 8; q += 1) solid += TENT[q] * lines[(4 * j - 2 + q - rowA) * N + i];
+					reach[j * N + i] = 1 - solid / 16;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Next to a block a cell's share of the liquid falls short, as next to the wheel (`fillAtWheel`), and is taken of
+	 * the part of its view that is not block. Cells that see next to nothing take their neighbours' filling, here
+	 * through several rings: the film under a block that lies on the floor is a row of such cells, and counts as
+	 * liquid where liquid lies around the block.
+	 */
+	function fillAtSolids() {
+		const s = solids, { reach, mark, fillNext, massNext } = s;
+		const fill = cells.fill, mass = cells.mass, inside = wall.inside;
+		if (s.i1 < s.i0) return;
+		const a0 = s.i0 > 0 ? s.i0 - 1 : 0, a1 = s.i1 < N - 1 ? s.i1 + 1 : N - 1, b0 = s.j0 > 0 ? s.j0 - 1 : 0, b1 = s.j1 < N - 1 ? s.j1 + 1 : N - 1;
+		let buried = 0;
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				if (reach[c] >= WHEEL_SEES) { mark[c] = 1; continue; }
+				let open = reach[c], sum = fill[c], heavy = mass[c];
+				if (i > 0) { open += reach[c - 1]; sum += fill[c - 1]; heavy += mass[c - 1]; }
+				if (i < N - 1) { open += reach[c + 1]; sum += fill[c + 1]; heavy += mass[c + 1]; }
+				if (j > 0) { open += reach[c - N]; sum += fill[c - N]; heavy += mass[c - N]; }
+				if (j < N - 1) { open += reach[c + N]; sum += fill[c + N]; heavy += mass[c + N]; }
+				if (open < WHEEL_POOL) { mark[c] = 0; if (inside[c] !== 0) buried += 1; }
+				else { fillNext[c] = sum / open; massNext[c] = heavy / open; mark[c] = 2; }
+			}
+		}
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				if (mark[c] === 1 && reach[c] < 1) { const scale = 1 / reach[c]; fill[c] *= scale; mass[c] *= scale; }
+			}
+		}
+		for (let j = b0; j <= b1; j += 1) for (let i = a0; i <= a1; i += 1) { const c = j * N + i; if (mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; } }
+		// (Only cells that have an open face: the liquid does not reach the others, and they pass nothing on.)
+		for (let ring = 0; ring < SOLID_RINGS && buried > 0; ring += 1) {
+			let found = 0;
+			for (let j = b0; j <= b1; j += 1) {
+				for (let i = a0; i <= a1; i += 1) {
+					const c = j * N + i;
+					if (mark[c] !== 0 || inside[c] === 0) continue;
+					let sum = 0, heavy = 0, total = 0;
+					if (i > 0 && mark[c - 1] === 1 && wall.uOpen[j * (N + 1) + i] > 0) { sum += fill[c - 1]; heavy += mass[c - 1]; total += 1; }
+					if (i < N - 1 && mark[c + 1] === 1 && wall.uOpen[j * (N + 1) + i + 1] > 0) { sum += fill[c + 1]; heavy += mass[c + 1]; total += 1; }
+					if (j > 0 && mark[c - N] === 1 && wall.vOpen[j * N + i] > 0) { sum += fill[c - N]; heavy += mass[c - N]; total += 1; }
+					if (j < N - 1 && mark[c + N] === 1 && wall.vOpen[(j + 1) * N + i] > 0) { sum += fill[c + N]; heavy += mass[c + N]; total += 1; }
+					if (total === 0) continue;
+					// (Such a cell has no measure of its own, so it cannot say that it holds too little or too much: where its
+					// neighbours make it liquid it is full. A film that asked to be filled (see `volumeSeconds`) would draw liquid
+					// in for ever, since no particle fits in it: 18 mm/s under a block on the floor, and six times the iterations.)
+					const seen = sum / total;
+					if (seen > 0.5) { fillNext[c] = 1; massNext[c] = heavy / sum; } else { fillNext[c] = seen; massNext[c] = heavy / total; }
+					mark[c] = 2; found += 1;
+				}
+			}
+			if (found === 0) break;
+			for (let j = b0; j <= b1; j += 1) for (let i = a0; i <= a1; i += 1) { const c = j * N + i; if (mark[c] === 2) { fill[c] = fillNext[c]; mass[c] = massNext[c]; mark[c] = 1; buried -= 1; } }
+		}
+	}
+
+	/** Makes a row between two blocks (`a` is -1 to -4 for the floor and the walls to the left, to the right and above): `nx`, `ny` points from the first to the second, the point is where they touch, `gap` how far apart they are beyond the film. */
+	function addRow(a, b, nx, ny, px, py, gap, dt) {
+		const s = solids;
+		if (s.rows >= MOST_ROWS) { s.spilt += 1; return; }
+		const i = s.rows, at = 6 * i, { rowJ, rowT } = s;
+		if (a >= 0) {
+			const rx = px - s.x[a], ry = py - s.y[a];
+			rowJ[at] = -nx; rowJ[at + 1] = -ny; rowJ[at + 2] = -(rx * ny - ry * nx);
+			rowT[at] = ny; rowT[at + 1] = -nx; rowT[at + 2] = -(rx * nx + ry * ny);
+		} else { rowJ[at] = 0; rowJ[at + 1] = 0; rowJ[at + 2] = 0; rowT[at] = 0; rowT[at + 1] = 0; rowT[at + 2] = 0; }
+		const rx = px - s.x[b], ry = py - s.y[b];
+		rowJ[at + 3] = nx; rowJ[at + 4] = ny; rowJ[at + 5] = rx * ny - ry * nx;
+		rowT[at + 3] = -ny; rowT[at + 4] = nx; rowT[at + 5] = rx * nx + ry * ny;
+		s.rowA[i] = a; s.rowB[i] = b; s.rowGap[i] = gap; s.rowX[i] = px; s.rowY[i] = py;
+		// Apart, they may close the gap and no more. In one another, they part at a fifth of the depth a step, and no faster than SOLID_OUT.
+		s.rowWant[i] = gap > 0 ? -gap / dt : Math.min(SOLID_OUT, (0.2 * Math.max(0, -gap - SOLID_SLOP)) / dt);
+		s.rowPush[i] = 0; s.rowSlide[i] = 0; s.rowHeld[i] = 0; s.rowStuck[i] = 0;
+		s.rows = i + 1;
+	}
+
+	/** How far block `b` lies outside the side of block `a` it is furthest outside of: into `apart`, with the side. Stops at the first side it lies further outside than `limit`. */
+	function apartFrom(a, b, limit) {
+		const { atX, atY, outX, outY, outD } = solids;
+		const baseA = a * MOST_CORNERS, endA = baseA + solids.n[a], baseB = b * MOST_CORNERS, endB = baseB + solids.n[b];
+		let best = -Infinity, at = baseA;
+		for (let k = baseA; k < endA; k += 1) {
+			let least = Infinity;
+			for (let q = baseB; q < endB; q += 1) { const d = outX[k] * atX[q] + outY[k] * atY[q] - outD[k]; if (d < least) least = d; }
+			if (least > best) { best = least; at = k; if (best > limit) break; }
+		}
+		apart.d = best; apart.k = at - baseA;
+	}
+
+	/**
+	 * Where two blocks that lie apart are nearest one another: a corner of one and a point on a side of the other.
+	 * Into `nearest` go the point on the first block, the point on the second, and how far apart they are.
+	 */
+	function nearestApart(a, b) {
+		const { atX, atY } = solids, n = solids.n;
+		let best = Infinity;
+		for (let turn = 0; turn < 2; turn += 1) {
+			const of = turn === 0 ? a : b, on = turn === 0 ? b : a, baseOf = of * MOST_CORNERS, baseOn = on * MOST_CORNERS;
+			for (let k = baseOf, end = baseOf + n[of]; k < end; k += 1) {
+				const vx = atX[k], vy = atY[k];
+				for (let e = 0, sides = n[on]; e < sides; e += 1) {
+					const x1 = atX[baseOn + e], y1 = atY[baseOn + e], ex = atX[baseOn + (e + 1) % sides] - x1, ey = atY[baseOn + (e + 1) % sides] - y1;
+					let t = ((vx - x1) * ex + (vy - y1) * ey) / (ex * ex + ey * ey);
+					t = t < 0 ? 0 : t > 1 ? 1 : t;
+					const cx = x1 + t * ex, cy = y1 + t * ey, d2 = (vx - cx) * (vx - cx) + (vy - cy) * (vy - cy);
+					if (d2 >= best) continue;
+					best = d2;
+					if (turn === 0) { nearest.ax = vx; nearest.ay = vy; nearest.bx = cx; nearest.by = cy; }
+					else { nearest.ax = cx; nearest.ay = cy; nearest.bx = vx; nearest.by = vy; }
+				}
+			}
+		}
+		nearest.d = Math.sqrt(best);
+	}
+
+	/**
+	 * The rows of this step: every corner of a block that is near a wall, and for every two blocks near one another
+	 * the side of one that the other is furthest outside of, with the one or two points of the other's side that
+	 * faces it (cut to the first side's length). "Near" is half a cell and what the two can travel in the step.
+	 */
+	function findRows(dt) {
+		const s = solids, many = s.count, { atX, atY, outX, outY, n: sides } = s;
+		s.rows = 0;
+		let deepest = 0;
+		const fall = Math.sqrt(s.gx * s.gx + s.gy * s.gy) * dt;
+		for (let b = 0; b < many; b += 1) s.near2[b] = SOLID_NEAR + dt * (Math.sqrt(s.vx[b] * s.vx[b] + s.vy[b] * s.vy[b]) + Math.abs(s.spin[b]) * s.radius[b] + fall);
+		for (let b = 0; b < many; b += 1) {
+			if (s.fixed[b]) continue;
+			const near = s.near2[b] + SOLID_FILM, radius = s.radius[b], base = b * MOST_CORNERS, end = base + sides[b];
+			if (s.x[b] - radius < near) for (let k = base; k < end; k += 1) if (atX[k] < near) { addRow(-2, b, 1, 0, atX[k], atY[k], atX[k] - SOLID_FILM, dt); if (-atX[k] > deepest) deepest = -atX[k]; }
+			if (SIZE - s.x[b] - radius < near) for (let k = base; k < end; k += 1) if (SIZE - atX[k] < near) { addRow(-3, b, -1, 0, atX[k], atY[k], SIZE - atX[k] - SOLID_FILM, dt); if (atX[k] - SIZE > deepest) deepest = atX[k] - SIZE; }
+			if (s.y[b] - radius < near) for (let k = base; k < end; k += 1) if (atY[k] < near) { addRow(-1, b, 0, 1, atX[k], atY[k], atY[k] - SOLID_FILM, dt); if (-atY[k] > deepest) deepest = -atY[k]; }
+			if (SIZE - s.y[b] - radius < near) for (let k = base; k < end; k += 1) if (SIZE - atY[k] < near) { addRow(-4, b, 0, -1, atX[k], atY[k], SIZE - atY[k] - SOLID_FILM, dt); if (atY[k] - SIZE > deepest) deepest = atY[k] - SIZE; }
+		}
+		for (let a = 0; a < many; a += 1) {
+			for (let b = a + 1; b < many; b += 1) {
+				if (s.fixed[a] && s.fixed[b]) continue;
+				const near = s.near2[a] + s.near2[b] + SOLID_FILM, far = s.radius[a] + s.radius[b] + near;
+				const ox = s.x[b] - s.x[a], oy = s.y[b] - s.y[a];
+				if (ox * ox + oy * oy >= far * far) continue;
+				apartFrom(a, b, near);
+				const fromA = apart.d, sideA = apart.k;
+				if (fromA > near) continue;
+				apartFrom(b, a, near);
+				const fromB = apart.d, sideB = apart.k;
+				if (fromB > near) continue;
+				// The side to measure from: the first block's, unless the second's says clearly more (two faces that lie flat on one another say the same).
+				const second = fromB > fromA + 0.1 * SOLID_SLOP, ref = second ? b : a, inc = second ? a : b;
+				const k = ref * MOST_CORNERS + (second ? sideB : sideA), next = ref * MOST_CORNERS + ((second ? sideB : sideA) + 1) % sides[ref];
+				const nx = outX[k], ny = outY[k], r1x = atX[k], r1y = atY[k];
+				const length = (atX[next] - r1x) * -ny + (atY[next] - r1y) * nx;
+				// The other block's side that faces this one most squarely.
+				const baseI = inc * MOST_CORNERS, endI = baseI + sides[inc];
+				let facingMost = Infinity, q = baseI;
+				for (let e = baseI; e < endI; e += 1) { const d = outX[e] * nx + outY[e] * ny; if (d < facingMost) { facingMost = d; q = e; } }
+				const q2 = baseI + (q - baseI + 1) % sides[inc];
+				let p1x = atX[q], p1y = atY[q], p2x = atX[q2], p2y = atY[q2];
+				let s1 = (p1x - r1x) * -ny + (p1y - r1y) * nx, s2 = (p2x - r1x) * -ny + (p2y - r1y) * nx;
+				if ((s1 < 0 && s2 < 0) || (s1 > length && s2 > length)) {
+					// The two face one another past the ends of their sides, corner to corner: one row, across the line between the nearest points.
+					// (Without it two blocks that flew at one another corner first were 2 mm in one another before a row saw them.)
+					nearestApart(a, b);
+					const d = nearest.d;
+					if (d > 1e-9 && d < near) addRow(a, b, (nearest.bx - nearest.ax) / d, (nearest.by - nearest.ay) / d, 0.5 * (nearest.ax + nearest.bx), 0.5 * (nearest.ay + nearest.by), d - SOLID_FILM, dt);
+					continue;
+				}
+				if (s1 !== s2) {
+					const dx = (p2x - p1x) / (s2 - s1), dy = (p2y - p1y) / (s2 - s1);
+					const c1 = s1 < 0 ? 0 : s1 > length ? length : s1, c2 = s2 < 0 ? 0 : s2 > length ? length : s2;
+					const m1x = p1x + (c1 - s1) * dx, m1y = p1y + (c1 - s1) * dy;
+					p2x = p1x + (c2 - s1) * dx; p2y = p1y + (c2 - s1) * dy; p1x = m1x; p1y = m1y; s1 = c1; s2 = c2;
+				}
+				const d1 = (p1x - r1x) * nx + (p1y - r1y) * ny, d2 = (p2x - r1x) * nx + (p2y - r1y) * ny;
+				// (The point is put halfway between the two faces. Two points closer together than a slop are one.)
+				if (d1 < near) { addRow(ref, inc, nx, ny, p1x - 0.5 * d1 * nx, p1y - 0.5 * d1 * ny, d1 - SOLID_FILM, dt); if (-d1 > deepest) deepest = -d1; }
+				if (d2 < near && Math.abs(s2 - s1) > SOLID_SLOP) { addRow(ref, inc, nx, ny, p2x - 0.5 * d2 * nx, p2y - 0.5 * d2 * ny, d2 - SOLID_FILM, dt); if (-d2 > deepest) deepest = -d2; }
+			}
+		}
+		s.deepestNow = deepest;
+		if (deepest > s.deepest) s.deepest = deepest;
+	}
+
+	/**
+	 * A first reckoning of the rows without the liquid, the blocks one row after the other (projected Gauss-Seidel),
+	 * with the pressure's push of the last step standing in for this step's. It says which rows push, to start
+	 * from, and no more. Where a row pushes, the friction starts out holding, unless the two slid when the last
+	 * step ended: the row along the face is held as the row across it is (`rowStuck`), and whether it holds is
+	 * found with the pressure (`reviseRows`).
+	 * (The pushes and the friction this reckoning leaves are not to be trusted. At a face that lies flat its two
+	 * ends come out pulling against one another, a little unevenly: a pile crept sideways at millimetres a second
+	 * with that friction put into the blocks' speeds. And where it took two blocks to strike one another hard, the
+	 * friction that went with that push, kept while the push itself was solved anew, spun a block up to 500 rad/s.)
+	 */
+	function guessRows(dt) {
+		const s = solids, rows = s.rows, dof = 3 * s.count, mu = s.friction;
+		const { rowA, rowB, rowJ, rowT, rowWant, rowPush, rowSlide, rowOver, rowAlong, rowHeld, per, free, force, speed: v } = s;
+		if (rows === 0) return;
+		for (let k = 0; k < dof; k += 1) v[k] = free[k] + dt * per[k] * force[k];
+		for (let i = 0; i < rows; i += 1) {
+			const at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i];
+			let across = rowJ[at + 3] * rowJ[at + 3] * per[b] + rowJ[at + 4] * rowJ[at + 4] * per[b + 1] + rowJ[at + 5] * rowJ[at + 5] * per[b + 2];
+			let along = rowT[at + 3] * rowT[at + 3] * per[b] + rowT[at + 4] * rowT[at + 4] * per[b + 1] + rowT[at + 5] * rowT[at + 5] * per[b + 2];
+			if (a >= 0) {
+				across += rowJ[at] * rowJ[at] * per[a] + rowJ[at + 1] * rowJ[at + 1] * per[a + 1] + rowJ[at + 2] * rowJ[at + 2] * per[a + 2];
+				along += rowT[at] * rowT[at] * per[a] + rowT[at + 1] * rowT[at + 1] * per[a + 1] + rowT[at + 2] * rowT[at + 2] * per[a + 2];
+			}
+			rowOver[i] = across > 0 ? 1 / across : 0; rowAlong[i] = along > 0 ? 1 / along : 0;
+		}
+		for (let round = 0; round < 20; round += 1) {
+			for (let i = 0; i < rows; i += 1) {
+				const at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i];
+				let slip = rowT[at + 3] * v[b] + rowT[at + 4] * v[b + 1] + rowT[at + 5] * v[b + 2];
+				if (a >= 0) slip += rowT[at] * v[a] + rowT[at + 1] * v[a + 1] + rowT[at + 2] * v[a + 2];
+				const most = mu * rowPush[i];
+				let next = rowSlide[i] - slip * rowAlong[i];
+				if (next > most) next = most; else if (next < -most) next = -most;
+				let more = next - rowSlide[i];
+				rowSlide[i] = next;
+				if (more !== 0) {
+					v[b] += per[b] * rowT[at + 3] * more; v[b + 1] += per[b + 1] * rowT[at + 4] * more; v[b + 2] += per[b + 2] * rowT[at + 5] * more;
+					if (a >= 0) { v[a] += per[a] * rowT[at] * more; v[a + 1] += per[a + 1] * rowT[at + 1] * more; v[a + 2] += per[a + 2] * rowT[at + 2] * more; }
+				}
+				let parting = rowJ[at + 3] * v[b] + rowJ[at + 4] * v[b + 1] + rowJ[at + 5] * v[b + 2];
+				if (a >= 0) parting += rowJ[at] * v[a] + rowJ[at + 1] * v[a + 1] + rowJ[at + 2] * v[a + 2];
+				next = rowPush[i] + (rowWant[i] - parting) * rowOver[i];
+				if (next < 0) next = 0;
+				more = next - rowPush[i];
+				rowPush[i] = next;
+				if (more !== 0) {
+					v[b] += per[b] * rowJ[at + 3] * more; v[b + 1] += per[b + 1] * rowJ[at + 4] * more; v[b + 2] += per[b + 2] * rowJ[at + 5] * more;
+					if (a >= 0) { v[a] += per[a] * rowJ[at] * more; v[a + 1] += per[a + 1] * rowJ[at + 1] * more; v[a + 2] += per[a + 2] * rowJ[at + 2] * more; }
+				}
+			}
+		}
+		const rowStuck = s.rowStuck;
+		const rowGap = s.rowGap;
+		const slides = s.slides;
+		for (let i = 0; i < rows; i += 1) { rowHeld[i] = rowPush[i] > 0 && rowGap[i] < SOLID_TOUCH ? 1 : 0; rowStuck[i] = rowHeld[i] && slides[(rowA[i] + 4) * MOST_SOLIDS + rowB[i]] === 0 ? 1 : 0; rowSlide[i] = 0; }
+	}
+
+	/**
+	 * With the rows that are held: the speeds the blocks have ahead of the pressure (`ahead`) and what a push by
+	 * the pressure does to them (`give`, with the step and the cells' size in it). The held rows are `N V = 0`:
+	 * across a face that is held the two blocks do not close or part, along one whose friction holds they do not
+	 * slide. With `K = N M^-1 N^T`, a push `f` leaves `V = P (free + M^-1 f)` with `P = 1 - M^-1 N^T K^-1 N`: so
+	 * `W = M^-1 - M^-1 N^T K^-1 N M^-1`, which is symmetric and takes nothing the liquid could use against it.
+	 * `K` is factored as `L L^T` (kept in `lower` for `rowPushes`); rows that say the same thing twice, as the
+	 * two ends of a face that lies flat do under a turn they cannot make, are told apart by a part in 10^8.
+	 */
+	function holdRows(dt) {
+		const s = solids, dof = 3 * s.count, rows = s.rows, scale = dt * H * H;
+		const { rowA, rowB, rowJ, rowT, rowHeld, rowStuck, heldRow, per, free, ahead, give, need, lower, tie, half } = s;
+		// The rows across the faces first, then the rows along them where the friction holds (`MOST_ROWS` further on).
+		let m = 0;
+		for (let i = 0; i < rows; i += 1) if (rowHeld[i]) { heldRow[m] = i; m += 1; }
+		for (let i = 0; i < rows; i += 1) if (rowHeld[i] && rowStuck[i]) { heldRow[m] = MOST_ROWS + i; m += 1; }
+		s.held = m;
+		give.fill(0, 0, dof * dof);
+		for (let k = 0; k < dof; k += 1) { give[k * dof + k] = scale * per[k]; ahead[k] = free[k]; }
+		if (m === 0) return;
+		tie.fill(0, 0, m * dof);
+		for (let r = 0; r < m; r += 1) {
+			const along = heldRow[r] >= MOST_ROWS, i = along ? heldRow[r] - MOST_ROWS : heldRow[r], of = along ? rowT : rowJ, at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i], to = r * dof;
+			tie[to + b] = of[at + 3] * per[b]; tie[to + b + 1] = of[at + 4] * per[b + 1]; tie[to + b + 2] = of[at + 5] * per[b + 2];
+			let short = -(of[at + 3] * free[b] + of[at + 4] * free[b + 1] + of[at + 5] * free[b + 2]);
+			if (a >= 0) {
+				tie[to + a] = of[at] * per[a]; tie[to + a + 1] = of[at + 1] * per[a + 1]; tie[to + a + 2] = of[at + 2] * per[a + 2];
+				short -= of[at] * free[a] + of[at + 1] * free[a + 1] + of[at + 2] * free[a + 2];
+			}
+			need[r] = short;
+		}
+		for (let r = 0; r < m; r += 1) {
+			const to = r * dof;
+			for (let c = 0; c <= r; c += 1) {
+				const along = heldRow[c] >= MOST_ROWS, i = along ? heldRow[c] - MOST_ROWS : heldRow[c], of = along ? rowT : rowJ, at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i];
+				let sum = tie[to + b] * of[at + 3] + tie[to + b + 1] * of[at + 4] + tie[to + b + 2] * of[at + 5];
+				if (a >= 0) sum += tie[to + a] * of[at] + tie[to + a + 1] * of[at + 1] + tie[to + a + 2] * of[at + 2];
+				lower[r * m + c] = sum;
+			}
+			lower[r * m + r] *= 1 + 1e-8;
+		}
+		// Cholesky, in place, row by row. A pivot that rounding has left at nothing stands for a row that says nothing new: it is taken out.
+		for (let r = 0; r < m; r += 1) {
+			for (let c = 0; c <= r; c += 1) {
+				let sum = lower[r * m + c];
+				for (let e = 0; e < c; e += 1) sum -= lower[r * m + e] * lower[c * m + e];
+				if (c < r) lower[r * m + c] = lower[c * m + c] > 0 ? sum / lower[c * m + c] : 0;
+				else lower[r * m + r] = sum > 0 ? Math.sqrt(sum) : 0;
+			}
+		}
+		// The rows' pushes without the liquid, `K^-1 need`, and the speeds with them.
+		const push = s.mu;
+		for (let r = 0; r < m; r += 1) { let sum = need[r]; for (let e = 0; e < r; e += 1) sum -= lower[r * m + e] * push[e]; push[r] = lower[r * m + r] > 0 ? sum / lower[r * m + r] : 0; }
+		for (let r = m - 1; r >= 0; r -= 1) { let sum = push[r]; for (let e = r + 1; e < m; e += 1) sum -= lower[e * m + r] * push[e]; push[r] = lower[r * m + r] > 0 ? sum / lower[r * m + r] : 0; }
+		for (let r = 0; r < m; r += 1) {
+			const to = r * dof, by = push[r];
+			if (heldRow[r] >= MOST_ROWS) s.rowSlide[heldRow[r] - MOST_ROWS] = by; else s.rowPush[heldRow[r]] = by;
+			for (let k = 0; k < dof; k += 1) ahead[k] += tie[to + k] * by;
+		}
+		// `half = L^-1 N M^-1`, a column at a time; then `W = M^-1 - half^T half`.
+		for (let k = 0; k < dof; k += 1) {
+			for (let r = 0; r < m; r += 1) { let sum = tie[r * dof + k]; for (let e = 0; e < r; e += 1) sum -= lower[r * m + e] * half[e * dof + k]; half[r * dof + k] = lower[r * m + r] > 0 ? sum / lower[r * m + r] : 0; }
+		}
+		for (let k = 0; k < dof; k += 1) {
+			for (let q = 0; q <= k; q += 1) {
+				let sum = 0;
+				for (let r = 0; r < m; r += 1) sum += half[r * dof + k] * half[r * dof + q];
+				give[k * dof + q] -= scale * sum;
+				if (q < k) give[q * dof + k] -= scale * sum;
+			}
+		}
+	}
+
+	/**
+	 * Liquid that blocks have shut in: cells that carry pressure and have no way, from cell to cell, to one that
+	 * carries none (the air, or a cell let go). The pressure of such a pocket is the liquid's guess: whatever the
+	 * cells ask for together (see `volumeSeconds`) has nowhere to go, and where the blocks around it are held the
+	 * equation has no answer at all (a pocket of two cells between two blocks that touched came out at 10^11 Pa and
+	 * threw them across the box). So one cell of every pocket is let go before each solve: the pocket's pressure
+	 * is counted from there, and what it asks for leaves by that cell. Returns how many were.
+	 */
+	function ventPockets() {
+		const { held, p } = cells, uk = U.k, vk = V.k, { reached, queue } = solids;
+		let count = 0, tail = 0;
+		for (let j = 0; j < N; j += 1) {
+			for (let i = 0; i < N; i += 1) {
+				const c = j * N + i;
+				reached[c] = 0;
+				if (!held[c]) continue;
+				count += 1;
+				if ((i > 0 && !held[c - 1] && uk[j * (N + 1) + i] > 0) || (i < N - 1 && !held[c + 1] && uk[j * (N + 1) + i + 1] > 0) || (j > 0 && !held[c - N] && vk[j * N + i] > 0) || (j < N - 1 && !held[c + N] && vk[(j + 1) * N + i] > 0)) { reached[c] = 1; queue[tail] = c; tail += 1; }
+			}
+		}
+		let head = 0, vented = 0, scan = 0;
+		for (;;) {
+			while (head < tail) {
+				const c = queue[head], i = c % N, j = (c - i) / N;
+				head += 1;
+				if (i > 0 && held[c - 1] && !reached[c - 1] && uk[j * (N + 1) + i] > 0) { reached[c - 1] = 1; queue[tail] = c - 1; tail += 1; }
+				if (i < N - 1 && held[c + 1] && !reached[c + 1] && uk[j * (N + 1) + i + 1] > 0) { reached[c + 1] = 1; queue[tail] = c + 1; tail += 1; }
+				if (j > 0 && held[c - N] && !reached[c - N] && vk[j * N + i] > 0) { reached[c - N] = 1; queue[tail] = c - N; tail += 1; }
+				if (j < N - 1 && held[c + N] && !reached[c + N] && vk[(j + 1) * N + i] > 0) { reached[c + N] = 1; queue[tail] = c + N; tail += 1; }
+			}
+			if (tail >= count) break;
+			// The next cell that nothing has reached is let go, and what lies behind it is reached from it.
+			while (scan < N * N && (!held[scan] || reached[scan])) scan += 1;
+			if (scan >= N * N) break;
+			held[scan] = 0; p[scan] = 0; count -= 1; vented += 1;
+			const i = scan % N, j = (scan - i) / N;
+			if (i > 0 && held[scan - 1] && !reached[scan - 1] && uk[j * (N + 1) + i] > 0) { reached[scan - 1] = 1; queue[tail] = scan - 1; tail += 1; }
+			if (i < N - 1 && held[scan + 1] && !reached[scan + 1] && uk[j * (N + 1) + i + 1] > 0) { reached[scan + 1] = 1; queue[tail] = scan + 1; tail += 1; }
+			if (j > 0 && held[scan - N] && !reached[scan - N] && vk[j * N + i] > 0) { reached[scan - N] = 1; queue[tail] = scan - N; tail += 1; }
+			if (j < N - 1 && held[scan + N] && !reached[scan + N] && vk[(j + 1) * N + i] > 0) { reached[scan + N] = 1; queue[tail] = scan + N; tail += 1; }
+		}
+		solids.vented += vented;
+		return vented;
+	}
+
+	/** Puts into the cells' right-hand sides what the blocks sweep out of them at the speeds they have ahead of the pressure (`sign` 1), or takes it out again (-1). */
+	function askSolids(sign) {
+		const s = solids, { sweptFrom, sweptCell, sweptX, sweptY, sweptT, ahead } = s, fluid = cells.fluid, rhs = cells.rhs;
+		for (let b = 0; b < s.count; b += 1) {
+			const vx = sign * ahead[3 * b], vy = sign * ahead[3 * b + 1], spin = sign * ahead[3 * b + 2];
+			if (vx === 0 && vy === 0 && spin === 0) continue;
+			for (let e = sweptFrom[b], end = sweptFrom[b + 1]; e < end; e += 1) { const c = sweptCell[e]; if (fluid[c]) rhs[c] -= sweptX[e] * vx + sweptY[e] * vy + sweptT[e] * spin; }
+		}
+	}
+
+	/**
+	 * What the blocks are about to do in this step, before the pressure is solved: the speeds gravity and a pull
+	 * leave them with, the rows, the guess at which of them push, and what follows from that for the system.
+	 */
+	function solidsAhead(dt) {
+		const s = solids, many = s.count, fluid = cells.fluid;
+		const { per, free, sweptFrom, sweptCell } = s;
+		let stiff = false;
+		const u = U.value, v = V.value, uOpen = wall.uOpen, vOpen = wall.vOpen;
+		for (let b = 0; b < many; b += 1) {
+			const k = 3 * b;
+			if (s.fixed[b]) { per[k] = 0; per[k + 1] = 0; per[k + 2] = 0; free[k] = 0; free[k + 1] = 0; free[k + 2] = 0; continue; }
+			// How much of the block's outline is wet, and how the liquid along it moves (the cells' own faces, by their open shares).
+			let wet = 0, flowX = 0, flowY = 0;
+			for (let e = sweptFrom[b], end = sweptFrom[b + 1]; e < end; e += 1) {
+				const c = sweptCell[e];
+				if (!fluid[c]) continue;
+				const i = c % N, j = (c - i) / N, west = j * (N + 1) + i, south = j * N + i;
+				const acrossX = uOpen[west] + uOpen[west + 1], acrossY = vOpen[south] + vOpen[south + N];
+				wet += 1;
+				if (acrossX > 0) flowX += (uOpen[west] * u[west] + uOpen[west + 1] * u[west + 1]) / acrossX;
+				if (acrossY > 0) flowY += (vOpen[south] * v[south] + vOpen[south + N] * v[south + N]) / acrossY;
+			}
+			if (wet > 0) { stiff = true; flowX /= wet; flowY /= wet; }
+			// The liquid slides along a block freely, and what is solved here knows no other way for it to hold a block back. So a wet
+			// block is slowed towards the liquid around it, and its spin towards none, the faster the faster it moves through the liquid.
+			const all = sweptFrom[b + 1] - sweptFrom[b], share = all > 0 ? wet / all : 0;
+			const through = Math.sqrt((s.vx[b] - flowX) ** 2 + (s.vy[b] - flowY) ** 2), round = Math.abs(s.spin[b]) * s.radius[b];
+			const slowed = 1 + dt * s.drag * share * (1 + through / SOLID_DRAG_AT), spun = 1 + dt * s.drag * share * (1 + round / SOLID_DRAG_AT);
+			per[k] = s.perMass[b] / slowed; per[k + 1] = s.perMass[b] / slowed; per[k + 2] = s.perInertia[b] / spun;
+			let ax = s.gx, ay = s.gy, turn = 0;
+			if (s.pulled[b]) {
+				// A pull: a spring from the point of the block that is held to where it is pulled, as stiff as lets it follow a finger, and damped so that it does not swing.
+				const cos = s.cos[b], sin = s.sin[b], rx = s.gripX[b] * cos - s.gripY[b] * sin, ry = s.gripX[b] * sin + s.gripY[b] * cos;
+				let fx = 2500 * (s.pullX[b] - s.x[b] - rx) - 100 * (s.vx[b] - s.spin[b] * ry), fy = 2500 * (s.pullY[b] - s.y[b] - ry) - 100 * (s.vy[b] + s.spin[b] * rx);
+				const size = Math.sqrt(fx * fx + fy * fy), most = 100;
+				if (size > most) { fx *= most / size; fy *= most / size; }
+				ax += fx; ay += fy; turn = (rx * fy - ry * fx) * s.mass[b] * s.perInertia[b] - 10 * s.spin[b];
+			}
+			free[k] = (s.vx[b] + dt * ax + (slowed - 1) * flowX) / slowed; free[k + 1] = (s.vy[b] + dt * ay + (slowed - 1) * flowY) / slowed; free[k + 2] = (s.spin[b] + dt * turn) / spun;
+		}
+		s.stiff = stiff;
+		findRows(dt);
+		guessRows(dt);
+		holdRows(dt);
+		askSolids(1);
+	}
+
+	/**
+	 * The blocks' part of the system times a vector: `S give S^T v` is added to `out` (`sign` 1) or taken from it
+	 * (-1), and the vector's product with it is returned. `v` and `out` are in the order of the solver's list of
+	 * `count` cells; a cell that carries no pressure has its place at `count`, where `v` is zero.
+	 */
+	function solidsTimes(v, out, sign, count) {
+		const s = solids, many = s.count, dof = 3 * many, { sweptFrom, sweptSlot, sweptX, sweptY, sweptT, dot, got, give } = s;
+		for (let b = 0; b < many; b += 1) {
+			let fx = 0, fy = 0, ft = 0;
+			for (let e = sweptFrom[b], end = sweptFrom[b + 1]; e < end; e += 1) { const vm = v[sweptSlot[e]]; fx += sweptX[e] * vm; fy += sweptY[e] * vm; ft += sweptT[e] * vm; }
+			dot[3 * b] = fx; dot[3 * b + 1] = fy; dot[3 * b + 2] = ft;
+		}
+		for (let k = 0; k < dof; k += 1) { let sum = 0; for (let q = 0, row = k * dof; q < dof; q += 1) sum += give[row + q] * dot[q]; got[k] = sum; }
+		let product = 0;
+		for (let b = 0; b < many; b += 1) {
+			const gx = sign * got[3 * b], gy = sign * got[3 * b + 1], gt = sign * got[3 * b + 2];
+			if (gx === 0 && gy === 0 && gt === 0) continue;
+			for (let e = sweptFrom[b], end = sweptFrom[b + 1]; e < end; e += 1) {
+				const m = sweptSlot[e];
+				if (m >= count) continue;
+				const more = sweptX[e] * gx + sweptY[e] * gy + sweptT[e] * gt;
+				out[m] += more; product += v[m] * more;
+			}
+		}
+		return sign * product;
+	}
+
+	/**
+	 * The blocks' speeds with the pressure at hand (`speed`), and what their change since the right-hand side was
+	 * made sweeps out of each cell (`lifted`, for `takeBack`). A cell that carries no pressure has none here.
+	 */
+	function solidsFollow() {
+		const s = solids, many = s.count, dof = 3 * many, p = cells.p;
+		const { sweptFrom, sweptCell, sweptX, sweptY, sweptT, dot, give, ahead, speed, lifted } = s;
+		for (let b = 0; b < many; b += 1) {
+			let fx = 0, fy = 0, ft = 0;
+			for (let e = sweptFrom[b], end = sweptFrom[b + 1]; e < end; e += 1) { const pc = p[sweptCell[e]]; fx += sweptX[e] * pc; fy += sweptY[e] * pc; ft += sweptT[e] * pc; lifted[sweptCell[e]] = 0; }
+			dot[3 * b] = fx; dot[3 * b + 1] = fy; dot[3 * b + 2] = ft;
+		}
+		for (let k = 0; k < dof; k += 1) { let sum = 0; for (let q = 0, row = k * dof; q < dof; q += 1) sum += give[row + q] * dot[q]; speed[k] = ahead[k] + sum; }
+		for (let b = 0; b < many; b += 1) {
+			const lx = speed[3 * b] - ahead[3 * b], ly = speed[3 * b + 1] - ahead[3 * b + 1], lt = speed[3 * b + 2] - ahead[3 * b + 2];
+			if (lx === 0 && ly === 0 && lt === 0) continue;
+			for (let e = sweptFrom[b], end = sweptFrom[b + 1]; e < end; e += 1) lifted[sweptCell[e]] += sweptX[e] * lx + sweptY[e] * ly + sweptT[e] * lt;
+		}
+	}
+
+	/** How hard the held rows push with the pressure at hand (`dot`): into `rowPush`, and into `rowSlide` where the friction holds. A row that is not held has none. */
+	function rowPushes(dt) {
+		const s = solids, rows = s.rows, m = s.held, scale = dt * H * H;
+		const { rowA, rowB, rowJ, rowT, rowHeld, rowStuck, rowPush, rowSlide, heldRow, per, free, dot, need, lower, mu: push } = s;
+		for (let i = 0; i < rows; i += 1) { if (!rowHeld[i]) rowPush[i] = 0; if (!rowStuck[i]) rowSlide[i] = 0; }
+		for (let r = 0; r < m; r += 1) {
+			const along = heldRow[r] >= MOST_ROWS, i = along ? heldRow[r] - MOST_ROWS : heldRow[r], of = along ? rowT : rowJ, at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i];
+			let short = -(of[at + 3] * (free[b] + scale * per[b] * dot[b]) + of[at + 4] * (free[b + 1] + scale * per[b + 1] * dot[b + 1]) + of[at + 5] * (free[b + 2] + scale * per[b + 2] * dot[b + 2]));
+			if (a >= 0) short -= of[at] * (free[a] + scale * per[a] * dot[a]) + of[at + 1] * (free[a + 1] + scale * per[a + 1] * dot[a + 1]) + of[at + 2] * (free[a + 2] + scale * per[a + 2] * dot[a + 2]);
+			need[r] = short;
+		}
+		for (let r = 0; r < m; r += 1) { let sum = need[r]; for (let e = 0; e < r; e += 1) sum -= lower[r * m + e] * push[e]; push[r] = lower[r * m + r] > 0 ? sum / lower[r * m + r] : 0; }
+		for (let r = m - 1; r >= 0; r -= 1) { let sum = push[r]; for (let e = r + 1; e < m; e += 1) sum -= lower[e * m + r] * push[e]; push[r] = lower[r * m + r] > 0 ? sum / lower[r * m + r] : 0; }
+		for (let r = 0; r < m; r += 1) { if (heldRow[r] >= MOST_ROWS) rowSlide[heldRow[r] - MOST_ROWS] = push[r]; else rowPush[heldRow[r]] = push[r]; }
+	}
+
+	/**
+	 * After a solve: lets go the held rows that pull, lets slide the faces whose friction would have to hold harder
+	 * than the push between them lets it, takes in the rows left out that touch and that the blocks now close, and
+	 * if any changed makes `ahead` and `give` anew (the right-hand sides with them) and says so: the pressure is
+	 * then solved again. On the `last` round no push is let go, so that the rounds end with every row the blocks
+	 * would break in hand: a row held a step too long keeps two blocks together for that step and no longer.
+	 */
+	function reviseRows(dt, last) {
+		const s = solids, rows = s.rows;
+		if (rows === 0) return false;
+		solidsFollow();
+		rowPushes(dt);
+		const mu = s.friction, { rowA, rowB, rowJ, rowGap, rowHeld, rowStuck, rowPush, rowSlide, speed, slides, pairPush, pairSlide } = s;
+		let changed = 0, largest = 0;
+		for (let i = 0; i < rows; i += 1) if (rowHeld[i] && rowPush[i] > largest) largest = rowPush[i];
+		// A face that touches at two points holds by the friction of both together, however the two share it (that is not determined).
+		for (let i = 0; i < rows; i += 1) if (rowStuck[i]) { const pair = (rowA[i] + 4) * MOST_SOLIDS + rowB[i]; pairPush[pair] = 0; pairSlide[pair] = 0; }
+		for (let i = 0; i < rows; i += 1) if (rowStuck[i]) { const pair = (rowA[i] + 4) * MOST_SOLIDS + rowB[i]; if (rowPush[i] > 0) pairPush[pair] += rowPush[i]; pairSlide[pair] += rowSlide[i]; }
+		for (let i = 0; i < rows; i += 1) {
+			if (rowHeld[i]) {
+				const pair = (rowA[i] + 4) * MOST_SOLIDS + rowB[i];
+				if (!last && rowPush[i] < -SOLID_PULLS * largest - 1e-12) { rowHeld[i] = 0; rowStuck[i] = 0; rowPush[i] = 0; rowSlide[i] = 0; changed += 1; }
+				else if (rowStuck[i] && Math.abs(pairSlide[pair]) > mu * pairPush[pair] * 1.02 + SOLID_PULLS * largest) { rowStuck[i] = 0; slides[pair] = 1; changed += 1; }
+				continue;
+			}
+			if (!(rowGap[i] < SOLID_TOUCH)) continue;
+			const at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i];
+			let parting = rowJ[at + 3] * speed[b] + rowJ[at + 4] * speed[b + 1] + rowJ[at + 5] * speed[b + 2];
+			if (a >= 0) parting += rowJ[at] * speed[a] + rowJ[at + 1] * speed[a + 1] + rowJ[at + 2] * speed[a + 2];
+			if (parting < -SOLID_CLOSES) { rowHeld[i] = 1; rowStuck[i] = slides[(rowA[i] + 4) * MOST_SOLIDS + rowB[i]] === 0 ? 1 : 0; changed += 1; }
+		}
+		if (changed === 0) return false;
+		askSolids(-1);
+		holdRows(dt);
+		askSolids(1);
+		s.rounds += 1;
+		return true;
+	}
+
+	/**
+	 * The step's last word on the blocks. Their speeds with the pressure the liquid is about to be moved by; then
+	 * what the rows ask beyond holding, settled by the blocks alone, one row after the other: two blocks that are
+	 * apart close their gap and no more, two that lie in one another part (`rowWant`), and where two slide the
+	 * friction slows them, as hard as the push between them lets it. The liquid does not see this until the next
+	 * step (`settled` counts the steps in which it changed a speed by more than a millimetre a second). And the
+	 * pressure's push, for `read` and for the next step's guess.
+	 */
+	function finishSolids(dt) {
+		const s = solids, many = s.count, rows = s.rows, mu = s.friction;
+		solidsFollow();
+		const { rowA, rowB, rowJ, rowT, rowWant, rowOver, rowAlong, rowStuck, rowPush, rowSlide, per, speed: v, dot, force } = s;
+		if (rows > 0) {
+			rowPushes(dt);
+			for (let i = 0; i < rows; i += 1) if (rowPush[i] < 0) rowPush[i] = 0;
+			const pushed = s.need, slid = s.mu;
+			pushed.fill(0, 0, rows); slid.fill(0, 0, rows);
+			let first = 0;
+			for (let round = 0; round < 30; round += 1) {
+				let most = 0;
+				for (let i = 0; i < rows; i += 1) {
+					const at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i];
+					let parting = rowJ[at + 3] * v[b] + rowJ[at + 4] * v[b + 1] + rowJ[at + 5] * v[b + 2];
+					if (a >= 0) parting += rowJ[at] * v[a] + rowJ[at + 1] * v[a + 1] + rowJ[at + 2] * v[a + 2];
+					// (A held row's push may be taken back, down to none: the friction turns a block, and the row at its other end then has less to hold.)
+					const least = rowPush[i] > 0 ? -rowPush[i] : 0;
+					let next = pushed[i] + (rowWant[i] - parting) * rowOver[i];
+					if (next < least) next = least;
+					let more = next - pushed[i];
+					if (more !== 0) {
+						pushed[i] = next;
+						v[b] += per[b] * rowJ[at + 3] * more; v[b + 1] += per[b + 1] * rowJ[at + 4] * more; v[b + 2] += per[b + 2] * rowJ[at + 5] * more;
+						if (a >= 0) { v[a] += per[a] * rowJ[at] * more; v[a + 1] += per[a + 1] * rowJ[at + 1] * more; v[a + 2] += per[a + 2] * rowJ[at + 2] * more; }
+						const by = Math.abs(rowWant[i] - parting);
+						if (by > most) most = by;
+					}
+					if (rowStuck[i]) continue;
+					const bound = mu * ((rowPush[i] > 0 ? rowPush[i] : 0) + pushed[i]);
+					if (!(bound > 0) && slid[i] === 0) continue;
+					let slip = rowT[at + 3] * v[b] + rowT[at + 4] * v[b + 1] + rowT[at + 5] * v[b + 2];
+					if (a >= 0) slip += rowT[at] * v[a] + rowT[at + 1] * v[a + 1] + rowT[at + 2] * v[a + 2];
+					next = slid[i] - slip * rowAlong[i];
+					if (next > bound) next = bound; else if (next < -bound) next = -bound;
+					more = next - slid[i];
+					if (more === 0) continue;
+					slid[i] = next;
+					v[b] += per[b] * rowT[at + 3] * more; v[b + 1] += per[b + 1] * rowT[at + 4] * more; v[b + 2] += per[b + 2] * rowT[at + 5] * more;
+					if (a >= 0) { v[a] += per[a] * rowT[at] * more; v[a + 1] += per[a + 1] * rowT[at + 1] * more; v[a + 2] += per[a + 2] * rowT[at + 2] * more; }
+				}
+				if (round === 0) first = most;
+				if (most < 1e-5) break;
+			}
+			if (first > 1e-3) s.settled += 1;
+			// Who slides on whom, for the next step: where the friction that was let slide has not had to push as hard as it may, it holds again.
+			const slides = s.slides;
+			for (let i = 0; i < rows; i += 1) {
+				rowPush[i] += pushed[i];
+				if (rowStuck[i]) continue;
+				rowSlide[i] = slid[i];
+				if (rowPush[i] > 0) slides[(rowA[i] + 4) * MOST_SOLIDS + rowB[i]] = Math.abs(slid[i]) >= 0.98 * mu * rowPush[i] ? 1 : 0;
+			}
+		}
+		for (let b = 0; b < many; b += 1) {
+			const k = 3 * b;
+			s.vx[b] = v[k]; s.vy[b] = v[k + 1]; s.spin[b] = v[k + 2];
+			force[k] = H * H * dot[k]; force[k + 1] = H * H * dot[k + 1]; force[k + 2] = H * H * dot[k + 2];
+		}
+	}
+
+	/**
+	 * The faces the blocks close hold what the liquid next to them does (see `extend`), for the particles at a
+	 * block to read. As at the wheel (`slideAlongWheel`), what crosses the block's side is taken out of them,
+	 * measured against the block's own movement there: the particles slide along a block and move with it.
+	 */
+	function slideAlongSolids() {
+		const s = solids, { shutAt, shutOf, shutX, shutY, shutBy } = s, u = U.value, v = V.value;
+		for (let m = 0; m < s.shut; m += 1) {
+			const f = shutAt[m], b = shutOf[m], spin = s.spin[b];
+			if (f < uFaces) {
+				const i = f % (N + 1), j = (f - i) / (N + 1), a = i > 0 ? i - 1 : 0, z = i < N ? i : N - 1;
+				const rx = i * H - s.x[b], ry = (j + 0.5) * H - s.y[b];
+				const into = (u[f] - s.vx[b] + spin * ry) * shutX[m] + (0.25 * (v[j * N + a] + v[j * N + z] + v[(j + 1) * N + a] + v[(j + 1) * N + z]) - s.vy[b] - spin * rx) * shutY[m];
+				shutBy[m] = into * shutX[m];
+			} else {
+				const k = f - uFaces, i = k % N, j = (k - i) / N, a = (j > 0 ? j - 1 : 0) * (N + 1) + i, z = (j < N ? j : N - 1) * (N + 1) + i;
+				const rx = (i + 0.5) * H - s.x[b], ry = j * H - s.y[b];
+				const into = (0.25 * (u[a] + u[a + 1] + u[z] + u[z + 1]) - s.vx[b] + spin * ry) * shutX[m] + (v[k] - s.vy[b] - spin * rx) * shutY[m];
+				shutBy[m] = into * shutY[m];
+			}
+		}
+		for (let m = 0; m < s.shut; m += 1) { const f = shutAt[m]; if (f < uFaces) u[f] -= shutBy[m]; else v[f - uFaces] -= shutBy[m]; }
+	}
+
+	/**
+	 * Moves the blocks by their speeds times `dt`; the turn is the wheel's rational rotation (`turnWheel`). A block
+	 * that the rows have not kept in the box is put back in it, and loses what speed took it out.
+	 */
+	function moveSolids(dt) {
+		const s = solids;
+		for (let b = 0; b < s.count; b += 1) {
+			if (s.fixed[b]) continue;
+			s.x[b] += s.vx[b] * dt; s.y[b] += s.vy[b] * dt;
+			const t = 0.5 * s.spin[b] * dt, scale = 1 / (1 + t * t);
+			const cos = ((1 - t * t) * s.cos[b] - 2 * t * s.sin[b]) * scale, sin = (2 * t * s.cos[b] + (1 - t * t) * s.sin[b]) * scale, length = Math.sqrt(cos * cos + sin * sin);
+			s.cos[b] = cos / length; s.sin[b] = sin / length; s.turned[b] += s.spin[b] * dt;
+			placeSolid(b);
+			let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+			for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) { if (s.atX[k] < x0) x0 = s.atX[k]; if (s.atX[k] > x1) x1 = s.atX[k]; if (s.atY[k] < y0) y0 = s.atY[k]; if (s.atY[k] > y1) y1 = s.atY[k]; }
+			let back = false;
+			if (x0 < 0) { s.x[b] -= x0; if (s.vx[b] < 0) s.vx[b] = 0; back = true; } else if (x1 > SIZE) { s.x[b] -= x1 - SIZE; if (s.vx[b] > 0) s.vx[b] = 0; back = true; }
+			if (y0 < 0) { s.y[b] -= y0; if (s.vy[b] < 0) s.vy[b] = 0; back = true; } else if (y1 > SIZE) { s.y[b] -= y1 - SIZE; if (s.vy[b] > 0) s.vy[b] = 0; back = true; }
+			if (back) placeSolid(b);
+		}
+	}
+
+	/**
+	 * Keeps the particles out of the blocks, as `keepOut` keeps them out of the wheel. A particle found in a
+	 * block is put back on the block's nearest side and loses what speed it had into that side, measured against
+	 * the block's movement there; after a step (`mode` 0) the block gains what the particle lost, each by what a
+	 * collision of the two would give. A drop that lies on a side in a cell the pressure does not hold loses its
+	 * speed into the side too, and the velocity field it carried (see `keepOut`). After the particles were
+	 * spread (`mode` 1) one closer to a block than half the rest distance is pushed off it. When blocks are set
+	 * (`mode` 2): out of them, and no more. Out of one block may be in the next: twice.
+	 */
+	function keepOutOfSolids(mode) {
+		const { x, y, vx, vy, cux, cuy, cvx, cvy, density } = particles;
+		const s = solids, many = s.count, n = particles.n, near2 = s.near2, struck = s.struck;
+		const rest = options.separation * SPACING, soft = mode === 1 ? 0.5 * rest : 0, strength = options.separationStrength;
+		const skin = mode === 0 ? Math.max(0.5 * rest, 0.25 * SPACING) : 0, fluid = cells.fluid;
+		const edge = 1e-6, top = SIZE - edge;
+		const close = s.close;
+		close.fill(0);
+		for (let b = 0; b < many; b += 1) {
+			if (mode !== 0) placeSolid(b);
+			const reach = s.radius[b] + (soft > skin ? soft : skin);
+			near2[b] = reach * reach;
+			const i0 = Math.max(0, Math.floor((s.x[b] - reach) * PER_H)), i1 = Math.min(N - 1, Math.floor((s.x[b] + reach) * PER_H)), j0 = Math.max(0, Math.floor((s.y[b] - reach) * PER_H)), j1 = Math.min(N - 1, Math.floor((s.y[b] + reach) * PER_H));
+			for (let j = j0; j <= j1; j += 1) close.fill(1, j * N + i0, j * N + i1 + 1);
+		}
+		if (mode === 0) struck.fill(0, 0, 3 * many);
+		for (let p = 0; p < n; p += 1) {
+			let px = x[p], py = y[p], moved = false;
+			if (close[Math.floor(py * PER_H) * N + Math.floor(px * PER_H)] === 0) continue;
+			for (let pass = 0; pass < 2; pass += 1) {
+				let again = false;
+				for (let b = 0; b < many; b += 1) {
+					const rx = px - s.x[b], ry = py - s.y[b];
+					if (rx * rx + ry * ry >= near2[b]) continue;
+					sideOf(b, px, py);
+					const d = facing.d;
+					let lying = false;
+					if (d >= 0) {
+						if (d < soft) { if (pass === 0) { const out = strength * (0.5 * rest - d); px += out * facing.x; py += out * facing.y; moved = true; } continue; }
+						if (!(d < skin) || pass > 0) continue;
+						const i = Math.floor(px * PER_H), j = Math.floor(py * PER_H);
+						if (fluid[(j > N - 1 ? N - 1 : j < 0 ? 0 : j) * N + (i > N - 1 ? N - 1 : i < 0 ? 0 : i)]) continue;
+						lying = true;
+					} else { px -= d * facing.x; py -= d * facing.y; moved = true; again = true; }
+					if (!lying) { px = px < edge ? edge : px > top ? top : px; py = py < edge ? edge : py > top ? top : py; }
+					else { cux[p] = 0; cuy[p] = 0; cvx[p] = 0; cvy[p] = 0; }
+					const wx = px - s.x[b], wy = py - s.y[b], gx = facing.x, gy = facing.y;
+					const into = (vx[p] - s.vx[b] + s.spin[b] * wy) * gx + (vy[p] - s.vy[b] - s.spin[b] * wx) * gy;
+					if (into >= 0) continue;
+					// The push that stops the particle against the side, shared with the block by their inertias.
+					const mass = density[p] * AREA, arm = wx * gy - wy * gx, free = mode === 0 && !s.fixed[b];
+					const push = free ? (-mass * into) / (1 + mass * (s.perMass[b] + arm * arm * s.perInertia[b])) : -mass * into;
+					vx[p] += (push / mass) * gx; vy[p] += (push / mass) * gy;
+					if (free) {
+						s.vx[b] -= push * s.perMass[b] * gx; s.vy[b] -= push * s.perMass[b] * gy; s.spin[b] -= push * arm * s.perInertia[b];
+						struck[3 * b] -= push * gx; struck[3 * b + 1] -= push * gy; struck[3 * b + 2] -= push * arm;
+					}
+				}
+				if (!again) break;
+			}
+			if (!moved) continue;
+			px = px < edge ? edge : px > top ? top : px; py = py < edge ? edge : py > top ? top : py;
+			if (mode === 1) {
+				// As in `shift`: the particle stays on its own velocity field.
+				const ax = px - x[p], ay = py - y[p];
+				vx[p] += cux[p] * ax + cuy[p] * ay; vy[p] += cvx[p] * ax + cvy[p] * ay;
+			}
+			x[p] = px; y[p] = py;
+		}
+	}
+
+	/** Whether a particle put at a place in the box would lie in a block or closer to it than particles settle. */
+	function atSolid(px, py) {
+		const s = solids;
+		for (let b = 0; b < s.count; b += 1) {
+			const rx = px - s.x[b], ry = py - s.y[b];
+			if (rx * rx + ry * ry >= (s.radius[b] + SPACING) ** 2) continue;
+			placeSolid(b);
+			sideOf(b, px, py);
+			if (facing.d < 0.4 * SPACING) return true;
+		}
+		return false;
+	}
+
+	/** The fastest any point of a block moves (m/s): a block's corners count as the particles do for the length of a step. */
+	function solidSpeed() {
+		const s = solids;
+		let fastest = 0;
+		for (let b = 0; b < s.count; b += 1) { const tip = Math.sqrt(s.vx[b] * s.vx[b] + s.vy[b] * s.vy[b]) + Math.abs(s.spin[b]) * s.radius[b]; if (tip > fastest) fastest = tip; }
+		return fastest;
+	}
+
+	/** No blocks, and nothing of them left on the grids: for a box that starts over (`shapeWall` has made the wall anew). */
+	function clearSolids() {
+		const s = solids;
+		s.on = false; s.count = 0; s.laid = 0; s.faces = 0; s.shut = 0; s.rows = 0; s.held = 0; s.stiff = false; s.i0 = 0; s.i1 = -1; s.j0 = 0; s.j1 = -1;
+		s.rounds = 0; s.settled = 0; s.spilt = 0; s.vented = 0; s.deepest = 0; s.deepestNow = 0; s.gx = 0; s.gy = 0;
+		s.closed.fill(0); s.first.fill(0); s.most.fill(-1); s.mostBy.fill(0); s.partBy.fill(0); s.partFirst.fill(0); s.shutMark.fill(0);
+		s.covered.fill(0); s.reach.fill(1); s.mark.fill(1); s.lifted.fill(0); s.sweptFrom.fill(0); s.faceFrom.fill(0);
+		s.force.fill(0); s.struck.fill(0); s.speed.fill(0); s.dot.fill(0); s.pulled.fill(0); s.fixed.fill(0); s.slides.fill(0);
+		s.friction = Math.max(0, Number(options.solidFriction) || 0); s.drag = Math.max(0, Number(options.solidDrag) || 0);
+	}
+
+	/**
+	 * Makes the block in place `b` from what was asked for (see the handle): its corners counter-clockwise about its
+	 * centre of mass, its sides, its mass and its moment of inertia per metre of depth, where it stands and how it moves.
+	 */
+	function makeSolid(b, spec) {
+		const s = solids, number = (value, otherwise) => (value === undefined || value === null ? otherwise : Number(value));
+		let points;
+		if (Array.isArray(spec.corners)) points = spec.corners.map((corner) => [Number(corner[0]), Number(corner[1])]);
+		else if (spec.shape === 'disc' || (spec.shape === undefined && spec.radius !== undefined)) {
+			// A disc is a regular polygon. Its corners come from the wheel's turns, which use square roots alone.
+			const sides = Math.round(number(spec.sides, 12)), turn = sides === 3 ? PADDLE_TURN[3] : PADDLE_TURN[sides];
+			if (!turn || sides < 3) throw new Error('a disc has 3, 4, 5, 6, 8, 10 or 12 sides');
+			const radius = number(spec.radius, 0.015);
+			points = [[radius, 0]];
+			for (let k = 1; k < sides; k += 1) points.push([points[k - 1][0] * turn[0] - points[k - 1][1] * turn[1], points[k - 1][0] * turn[1] + points[k - 1][1] * turn[0]]);
+		} else {
+			const w = 0.5 * number(spec.width, 0.03), h = 0.5 * number(spec.height, number(spec.width, 0.03));
+			points = [[-w, -h], [w, -h], [w, h], [-w, h]];
+		}
+		const n = points.length;
+		if (n < 3 || n > MOST_CORNERS) throw new Error(`a block has 3 to ${MOST_CORNERS} corners`);
+		let twice = 0, cx = 0, cy = 0, second = 0;
+		for (let k = 0; k < n; k += 1) {
+			const [ax, ay] = points[k], [bx, by] = points[(k + 1) % n], cross = ax * by - bx * ay;
+			twice += cross; cx += (ax + bx) * cross; cy += (ay + by) * cross;
+			second += cross * (ax * ax + ax * bx + bx * bx + ay * ay + ay * by + by * by);
+		}
+		if (!Number.isFinite(twice + cx + cy) || twice === 0) throw new Error('a block needs corners [x, y] in metres that span an area');
+		if (twice < 0) { points.reverse(); twice = -twice; cx = -cx; cy = -cy; second = -second; }
+		const area = 0.5 * twice;
+		cx /= 3 * twice; cy /= 3 * twice;
+		const base = b * MOST_CORNERS;
+		let radius = 0;
+		for (let k = 0; k < n; k += 1) { s.ownX[base + k] = points[k][0] - cx; s.ownY[base + k] = points[k][1] - cy; radius = Math.max(radius, Math.hypot(points[k][0] - cx, points[k][1] - cy)); }
+		let thin = Infinity;
+		for (let k = 0; k < n; k += 1) {
+			const ex = s.ownX[base + (k + 1) % n] - s.ownX[base + k], ey = s.ownY[base + (k + 1) % n] - s.ownY[base + k], length = Math.sqrt(ex * ex + ey * ey);
+			if (!(length > 1e-9)) throw new Error('a block\'s corners are all different');
+			s.sideX[base + k] = ey / length; s.sideY[base + k] = -ex / length; s.sideD[base + k] = (ey * s.ownX[base + k] - ex * s.ownY[base + k]) / length;
+			// Every other corner lies behind this side, and the block is as thick, seen from this side, as the furthest of them lies behind it.
+			let deep = 0;
+			for (let q = 0; q < n; q += 1) {
+				const behind = s.sideD[base + k] - (s.sideX[base + k] * s.ownX[base + q] + s.sideY[base + k] * s.ownY[base + q]);
+				if (behind < -1e-9) throw new Error('a block is convex: no corner points inward');
+				if (behind > deep) deep = behind;
+			}
+			if (deep < thin) thin = deep;
+		}
+		// Open shares alone hold the liquid back only where a wall is thicker than a cell is wide from corner to corner (see `wheel`).
+		if (thin < 1.5 * H) throw new Error(`a block is at least ${(1500 * H).toFixed(1)} mm thick every way`);
+		if (radius > 10 * H) throw new Error(`a block reaches at most ${(1000 * 10 * H).toFixed(0)} mm from its middle`);
+		s.n[b] = n; s.area[b] = area; s.radius[b] = radius;
+		s.fixed[b] = spec.fixed ? 1 : 0;
+		s.density[b] = Math.min(20000, Math.max(50, number(spec.density, 600)));
+		s.mass[b] = s.density[b] * area;
+		s.inertia[b] = s.density[b] * (second / 12 - area * (cx * cx + cy * cy));
+		s.perMass[b] = s.fixed[b] ? 0 : 1 / s.mass[b]; s.perInertia[b] = s.fixed[b] ? 0 : 1 / s.inertia[b];
+		let cos = 1, sin = 0;
+		if (Array.isArray(spec.direction)) {
+			const length = Math.sqrt(Number(spec.direction[0]) ** 2 + Number(spec.direction[1]) ** 2);
+			if (!(length > 0)) throw new Error('a block\'s direction is a vector [x, y] that is not zero');
+			cos = Number(spec.direction[0]) / length; sin = Number(spec.direction[1]) / length;
+		}
+		// `x`, `y` is where the corners were given from: the centre of mass lies where that puts it.
+		const px = number(spec.x, CENTRE), py = number(spec.y, CENTRE);
+		if (!Number.isFinite(px + py + s.mass[b] + s.inertia[b])) throw new Error('a block needs x and y in metres');
+		s.cos[b] = cos; s.sin[b] = sin; s.x[b] = px + cx * cos - cy * sin; s.y[b] = py + cx * sin + cy * cos;
+		s.vx[b] = s.fixed[b] ? 0 : number(spec.vx, 0); s.vy[b] = s.fixed[b] ? 0 : number(spec.vy, 0); s.spin[b] = s.fixed[b] ? 0 : number(spec.spin, 0); s.turned[b] = 0;
+		s.pulled[b] = 0;
+		for (let k = 0; k < 3; k += 1) { s.force[3 * b + k] = 0; s.struck[3 * b + k] = 0; }
+		// Within the box, by the film it keeps to the walls.
+		placeSolid(b);
+		let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+		for (let k = base; k < base + n; k += 1) { x0 = Math.min(x0, s.atX[k]); x1 = Math.max(x1, s.atX[k]); y0 = Math.min(y0, s.atY[k]); y1 = Math.max(y1, s.atY[k]); }
+		if (x1 - x0 > SIZE - 2 * SOLID_FILM || y1 - y0 > SIZE - 2 * SOLID_FILM) throw new Error('a block fits in the box');
+		if (x0 < SOLID_FILM) s.x[b] += SOLID_FILM - x0; else if (x1 > SIZE - SOLID_FILM) s.x[b] -= x1 - (SIZE - SOLID_FILM);
+		if (y0 < SOLID_FILM) s.y[b] += SOLID_FILM - y0; else if (y1 > SIZE - SOLID_FILM) s.y[b] -= y1 - (SIZE - SOLID_FILM);
+		placeSolid(b);
+	}
+
+	/** Copies block `from` into place `to` (for a block taken out of the middle of the list). */
+	function copySolid(from, to) {
+		const s = solids;
+		for (const key of ['n', 'fixed', 'x', 'y', 'cos', 'sin', 'vx', 'vy', 'spin', 'turned', 'mass', 'inertia', 'perMass', 'perInertia', 'density', 'area', 'radius', 'pullX', 'pullY', 'gripX', 'gripY', 'pulled']) s[key][to] = s[key][from];
+		for (const key of ['ownX', 'ownY', 'sideX', 'sideY', 'sideD', 'atX', 'atY', 'outX', 'outY', 'outD']) s[key].copyWithin(to * MOST_CORNERS, from * MOST_CORNERS, (from + 1) * MOST_CORNERS);
+		for (const key of ['force', 'struck']) s[key].copyWithin(3 * to, 3 * from, 3 * from + 3);
+	}
+
+	/** What blocks do not go together with yet. */
+	function solidsAlone() {
+		if (bag.on) throw new Error('blocks and a bag do not go together yet');
+		if (wheel.on) throw new Error('blocks and a wheel do not go together yet');
+		if (wall.round) throw new Error('blocks and the round wall do not go together yet');
+		if (options.atmosphere > 0) throw new Error('blocks and an atmosphere do not go together yet');
+	}
+
+	/** Puts one more block in the box (see the handle) and returns its place in the list. The particles it lies on make way at once. */
+	function addSolid(spec) {
+		const s = solids;
+		solidsAlone();
+		if (s.count >= MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks`);
+		if (spec === null || typeof spec !== 'object') throw new Error('a block is given as { shape, x, y, ... }');
+		raiseSolids();
+		makeSolid(s.count, spec);
+		s.count += 1; s.on = true;
+		keepOutOfSolids(2);
+		return s.count - 1;
+	}
+
+	/** Takes the block in a place out of the box; the blocks after it move up one place. */
+	function removeSolid(index) {
+		const s = solids, at = Math.round(Number(index));
+		if (!(at >= 0 && at < s.count)) throw new Error('no block in that place');
+		raiseSolids();
+		for (let b = at + 1; b < s.count; b += 1) copySolid(b, b - 1);
+		s.count -= 1; s.on = s.count > 0;
+		s.rows = 0; s.held = 0; s.slides.fill(0);
+	}
+
+	/** Takes every block out and puts these in (see the handle). */
+	function setSolids(list) {
+		const s = solids;
+		raiseSolids();
+		s.count = 0; s.on = false; s.rows = 0; s.held = 0; s.slides.fill(0);
+		if (list === null || list === undefined || list === false) return;
+		if (!Array.isArray(list)) throw new Error('blocks are given as a list');
+		if (list.length > MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks`);
+		if (list.length === 0) return;
+		solidsAlone();
+		for (const spec of list) {
+			if (spec === null || typeof spec !== 'object') throw new Error('a block is given as { shape, x, y, ... }');
+			makeSolid(s.count, spec);
+			s.count += 1;
+		}
+		s.on = true;
+		keepOutOfSolids(2);
+	}
+
+	/** Pulls a block by one of its points towards a place in the box, as a finger would (see the handle); `null` lets it go. */
+	function pullSolid(index, to) {
+		const s = solids, b = Math.round(Number(index));
+		if (!(b >= 0 && b < s.count)) throw new Error('no block in that place');
+		if (to === null || to === undefined || to === false) { s.pulled[b] = 0; return; }
+		const px = Number(to.x), py = Number(to.y);
+		if (!Number.isFinite(px + py)) throw new Error('a pull needs x and y in metres');
+		if (!s.pulled[b] || to.at !== undefined) {
+			// The point that is held: where the pull starts (`at`, in the box), or the block's middle.
+			const ax = to.at ? Number(to.at.x) - s.x[b] : 0, ay = to.at ? Number(to.at.y) - s.y[b] : 0;
+			s.gripX[b] = ax * s.cos[b] + ay * s.sin[b]; s.gripY[b] = ay * s.cos[b] - ax * s.sin[b];
+		}
+		s.pullX[b] = px; s.pullY[b] = py; s.pulled[b] = s.fixed[b] ? 0 : 1;
+	}
+
+	/** The blocks as they are (see the handle), or null if there are none. */
+	function readSolids() {
+		const s = solids;
+		if (!s.on) return null;
+		const blocks = [];
+		for (let b = 0; b < s.count; b += 1) {
+			placeSolid(b);
+			const base = b * MOST_CORNERS, corners = [];
+			for (let k = base; k < base + s.n[b]; k += 1) corners.push([s.atX[k], s.atY[k]]);
+			blocks.push({
+				x: s.x[b], y: s.y[b], cos: s.cos[b], sin: s.sin[b], vx: s.vx[b], vy: s.vy[b], spin: s.spin[b], turned: s.turned[b], corners,
+				fixed: s.fixed[b] === 1, pulled: s.pulled[b] === 1, density: s.density[b], area: s.area[b], mass: s.mass[b], inertia: s.inertia[b], radius: s.radius[b],
+				force: [s.force[3 * b], s.force[3 * b + 1], s.force[3 * b + 2]], struck: [s.struck[3 * b], s.struck[3 * b + 1], s.struck[3 * b + 2]]
+			});
+		}
+		const touching = [];
+		for (let i = 0; i < s.rows; i += 1) if (s.rowHeld[i]) touching.push({ a: s.rowA[i] < 0 ? -1 : s.rowA[i], wall: s.rowA[i] < 0 ? -1 - s.rowA[i] : -1, b: s.rowB[i], x: s.rowX[i], y: s.rowY[i], gap: s.rowGap[i], push: s.rowPush[i], slide: s.rowSlide[i], stuck: s.rowStuck[i] === 1 });
+		return { blocks, touching, rows: s.rows, held: s.held, rounds: s.rounds, settled: s.settled, spilt: s.spilt, vented: s.vented, deepest: s.deepest, deepestNow: s.deepestNow, film: SOLID_FILM, friction: s.friction, drag: s.drag };
 	}
 
 	/**
@@ -2732,6 +3972,7 @@ function build(memory = null) {
 		if (spec === null || spec === undefined || spec === false) { liftBag(); joinAround(); bag.on = false; bag.n = 0; bag.immersed = false; return; }
 		if (wall.round) throw new Error('a bag stands in the box, not in the round wall (stage 1)');
 		if (wheel.on) throw new Error('a bag and a wheel do not go together yet');
+		if (solids.on) throw new Error('a bag and blocks do not go together yet');
 		const number = (value, otherwise) => (value === undefined || value === null ? otherwise : Number(value));
 		const radius = Math.min(0.45 * SIZE, Math.max(3 * H, number(spec.radius, 0.03)));
 		const clear = radius + BAG_SKIN + 1e-4;
@@ -3289,7 +4530,7 @@ function build(memory = null) {
 		const inBag = ports.bag[m] === 1, skin = 0.5 * options.separation * SPACING + 1e-5;
 		// (In the liquid around a bag: outside the membrane by as much.)
 		const beside = bag.on && bag.immersed && !inBag;
-		const inside = (sx, sy) => (inBag ? depthInBag(sx, sy) >= skin : (wall.round ? (sx - CENTRE) ** 2 + (sy - CENTRE) ** 2 <= rim2 : sx >= 0.5 * SPACING && sx <= SIZE - 0.5 * SPACING && sy >= 0.5 * SPACING && sy <= SIZE - 0.5 * SPACING) && !(wheel.on && atWheel(sx, sy)) && !(beside && depthInBag(sx, sy) > -skin));
+		const inside = (sx, sy) => (inBag ? depthInBag(sx, sy) >= skin : (wall.round ? (sx - CENTRE) ** 2 + (sy - CENTRE) ** 2 <= rim2 : sx >= 0.5 * SPACING && sx <= SIZE - 0.5 * SPACING && sy >= 0.5 * SPACING && sy <= SIZE - 0.5 * SPACING) && !(wheel.on && atWheel(sx, sy)) && !(solids.on && atSolid(sx, sy)) && !(beside && depthInBag(sx, sy) > -skin));
 		/** The pipe's next particle, put at (sx, sy). */
 		const put = (sx, sy) => {
 			// (Record 49: air that comes next goes to the outlet's bubble first, and the place stays free for the liquid behind it.)
@@ -3526,6 +4767,8 @@ function build(memory = null) {
 	 */
 	function solve(tolerance) {
 		const { held, p, rhs, diagonal } = cells;
+		// (Liquid that blocks have shut in has its pressure counted from one of its cells: see `ventPockets`.)
+		if (solids.on) ventPockets();
 		const { slot, list, west, east, south, north, kw, ke, ks, kn, dg, b, x, r, z, d, q, factor, lw, ls } = system;
 		const mic = options.preconditioner === 'mic', uk = U.k, vk = V.k;
 		let count = 0;
@@ -3580,6 +4823,9 @@ function build(memory = null) {
 			const sweep = wheel.s;
 			for (let j = wheel.j0; j <= wheel.j1; j += 1) for (let i = wheel.i0; i <= wheel.i1; i += 1) { const c = j * N + i; if (held[c] && sweep[c] !== 0) { sweptSlot[swept] = slot[c]; sweptBy[swept] = sweep[c]; swept += 1; } }
 		}
+		// Blocks add `S give S^T` to the system (see `solids`): the places in the list of the cells they sweep.
+		const blocked = solids.on && solids.stiff;
+		if (blocked) { const { sweptCell: at, sweptSlot: to } = solids; for (let e = 0, end = solids.sweptFrom[solids.count]; e < end; e += 1) to[e] = held[at[e]] ? slot[at[e]] : count; }
 		// Bodies of gas (record 42). A sealed body is one more unknown, tied to each cell along it by the face between them:
 		// `diag p_b - sum k p_c = row`. Taken out, it leaves `- k k^T / diag` on those cells and `k row / diag` on their right-hand sides.
 		const gasEdges = bodies.edges, eSlot = bodies.edgeSlot, eBody = bodies.edgeBody, eK = bodies.edgeK, bDiag = bodies.diag, bRow = bodies.row, bDot = bodies.dot, bMany = bodies.count;
@@ -3621,6 +4867,7 @@ function build(memory = null) {
 			for (let m = 0; m < count; m += 1) norm += r[m] * r[m];
 		}
 		if (bagged) { bagTimes(x, r, -1); norm = 0; for (let m = 0; m < count; m += 1) norm += r[m] * r[m]; }
+		if (blocked) { solidsTimes(x, r, -1, count); norm = 0; for (let m = 0; m < count; m += 1) norm += r[m] * r[m]; }
 		if (gasEdges > 0) {
 			bDot.fill(0, 0, bMany + 1);
 			for (let e = 0; e < gasEdges; e += 1) bDot[eBody[e]] += eK[e] * x[eSlot[e]];
@@ -3653,6 +4900,7 @@ function build(memory = null) {
 					for (let e = 0; e < swept; e += 1) { const m = sweptSlot[e], more = sweptBy[e] * turning; q[m] += more; dq += d[m] * more; }
 				}
 				if (bagged) dq += bagTimes(d, q, 1);
+				if (blocked) dq += solidsTimes(d, q, 1, count);
 				if (gasEdges > 0) {
 					bDot.fill(0, 0, bMany + 1);
 					for (let e = 0; e < gasEdges; e += 1) bDot[eBody[e]] += eK[e] * d[eSlot[e]];
@@ -3714,6 +4962,9 @@ function build(memory = null) {
 		const { fluid, held, rhs, p } = cells;
 		// (A free wheel has changed its speed by `lift` since the right-hand side was made: what it sweeps out of a cell has changed with it.)
 		const lift = wheel.pull > 0 ? wheel.lift : 0, sweep = wheel.s;
+		// (So have blocks: `solidsFollow` reckons what they sweep now beyond what the right-hand side has.)
+		const blocked = solids.on && solids.stiff, lifted = solids.lifted;
+		if (blocked) solidsFollow();
 		let changed = 0;
 		for (let j = 0; j < N; j += 1) {
 			for (let i = 0; i < N; i += 1) {
@@ -3725,6 +4976,7 @@ function build(memory = null) {
 				if (j > 0 && held[c - N]) squeeze -= V.k[j * N + i] * p[c - N];
 				if (j < N - 1 && held[c + N]) squeeze -= V.k[(j + 1) * N + i] * p[c + N];
 				if (lift !== 0) squeeze += sweep[c] * lift;
+				if (blocked) squeeze += lifted[c];
 				if (squeeze < -0.5) { held[c] = 1; changed += 1; }
 			}
 		}
@@ -4794,6 +6046,7 @@ function build(memory = null) {
 			if (gassy) wheelAmongBodies();
 			for (let j = wheel.j0; j <= wheel.j1; j += 1) for (let i = wheel.i0; i <= wheel.i1; i += 1) { const c = j * N + i; if (fluid[c]) rhs[c] -= wheel.ahead * sweep[c]; }
 		}
+		if (solids.on) solidsAhead(dt);
 		if (bag.on) bagAhead(dt, false);
 		const before = stats.iterations;
 		if (releases) takeBack();
@@ -4811,6 +6064,8 @@ function build(memory = null) {
 			residual = solve(rough);
 		}
 		if (residual > options.tolerance) residual = solve(options.tolerance);
+		// The rows between blocks are settled with the pressure: where they change, it is solved again (see `reviseRows`).
+		if (solids.on) for (let round = 0; round < 3 && reviseRows(dt, round === 2); round += 1) if (solids.stiff) residual = solve(options.tolerance);
 		if (bag.on) {
 			// The nodes' velocities with this pressure; and once more, with the nodes that would pass the wall held to arrive on it
 			// and with the friction reckoned anew for the nodes that slid much faster than it was reckoned for.
@@ -4841,6 +6096,7 @@ function build(memory = null) {
 				wheel.speed = wheel.ahead + wheel.pull * sum;
 			}
 		}
+		if (solids.on) finishSolids(dt);
 		stats.maxIterations = Math.max(stats.maxIterations, stats.iterations - before);
 		stats.worstResidual = Math.max(stats.worstResidual, residual);
 		if (residual > options.tolerance) stats.unconverged += 1;
@@ -5521,6 +6777,7 @@ function build(memory = null) {
 		if (gas.steam) swell();
 		if (wall.round) mirrorFill(n, gx, gy);
 		if (wheel.on) { shapeWheel(); if (wheel.thin) forgetBehind(n); fillAtWheel(); }
+		if (solids.on) { solids.gx = gx; solids.gy = gy; laySolids(); fillAtSolids(); }
 		if (bag.on) { shapeBag(); fillInBag(); if (ports.count > 0) portsInBag(); }
 		if (several && gas.lone) {
 			// (Record 43, with an atmosphere: one liquid, and gas in it. Only what shares a cell with a gas is looked at for
@@ -5581,6 +6838,7 @@ function build(memory = null) {
 		if (wall.round) slideAlongWall();
 		else walls();
 		if (wheel.on) slideAlongWheel();
+		if (solids.on) slideAlongSolids();
 		if (bag.on) slideAlongBag();
 		now = performance.now(); spent.pressure += now - mark; mark = now;
 		if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, n)); wheel.wasY.set(particles.y.subarray(0, n)); }
@@ -5589,6 +6847,7 @@ function build(memory = null) {
 		else gather(0, n);
 		if (sky.set === 0) liftSky(dt, gx, gy);
 		if (wheel.on) { const cos = wheel.cos, sin = wheel.sin; turnWheel(dt); keepOut(dt, cos, sin, 0); }
+		if (solids.on) { moveSolids(dt); keepOutOfSolids(0); }
 		if (bag.on) { moveBag(dt); keepIn(false); }
 		if (ports.count > 0) {
 			for (let m = 0; m < ports.count; m += 1) if (ports.inlet[m] && pipes.flow[ports.pipe[m]] > 0) takeIn(m, dt);
@@ -6701,6 +7960,7 @@ function build(memory = null) {
 			// The tips of the wheel's paddles count as the particles do: neither moves further in a step than the pressure's reach.
 			let quickest = Math.sqrt(fastest);
 			if (wheel.on) { const tip = Math.abs(wheel.speed) * wheel.outer; if (tip > quickest) quickest = tip; }
+			if (solids.on) { const tip = solidSpeed(); if (tip > quickest) quickest = tip; }
 			if (bag.on) { const node = bagSpeed(); if (node > quickest) quickest = node; }
 			let dt = Math.min(remaining, MACRO / options.stepsAtLeast, (options.courant * H) / Math.max(quickest + Math.hypot(gx, gy) * MACRO, 1e-9));
 			// (A bag takes the steps it needs whatever `stepsAtMost` says. The cells its membrane cuts are laid out
@@ -6717,7 +7977,7 @@ function build(memory = null) {
 			if (steps > 5000) throw new Error(`failed at t=${time.toFixed(4)} (${steps} steps in one update)`);
 		}
 		updates += 1;
-		if (options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, particles.n)); wheel.wasY.set(particles.y.subarray(0, particles.n)); } separate(); if (wheel.on) keepOut(0, wheel.cos, wheel.sin, 1); if (bag.on) keepIn(true); spent.separate += performance.now() - before; }
+		if (options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, particles.n)); wheel.wasY.set(particles.y.subarray(0, particles.n)); } separate(); if (wheel.on) keepOut(0, wheel.cos, wheel.sin, 1); if (solids.on) keepOutOfSolids(1); if (bag.on) keepIn(true); spent.separate += performance.now() - before; }
 		if (bag.immersed && options.separation > 0 && updates % options.separationEvery === 0) { const before = performance.now(); use(1); separate(); keepAround(true); use(0); job[J_LAYER] = 0; spent.separate += performance.now() - before; }
 		// (Air that has come to lie under open space leaves: the box's own liquid, or the liquid around a bag. A bag keeps what it holds.)
 		// (Record 66: the room's temperature has been changed. And a sealed box's gas that warms as it is squeezed is followed from the start.)
@@ -6775,6 +8035,7 @@ function build(memory = null) {
 		solutes.live.length = 0;
 		shapeWall();
 		clearWheel();
+		clearSolids();
 		clearBag();
 		weeds.count = 0;
 		for (const group of [ports, pipes]) for (const value of Object.values(group)) if (ArrayBuffer.isView(value)) value.fill(0);
@@ -6824,7 +8085,7 @@ function build(memory = null) {
 			/** The particles as arrays of their number (`n`): positions, velocities, velocity gradients, liquid, density, viscosity. */
 			state,
 			/** The grids as the last step left them, for checks: faces, cells and the wall's shares. */
-			inner: { U, V, cells, wall, wheel, bag, outer },
+			inner: { U, V, cells, wall, wheel, bag, outer, solids },
 			/**
 			 * Helper threads (see `shareMemory`). `helpers` is how many have joined; `use(count, watch)` lets
 			 * that many work from the next step on, and tells all of them to keep watch between jobs
@@ -7129,6 +8390,29 @@ function build(memory = null) {
 					for (let s = 0; s < weeds.count; s += 1) { const base = s * WEED_NODES, end = base + weeds.nodes[s]; strands.push({ x: weeds.x.slice(base, end), y: weeds.y.slice(base, end), spacing: weeds.spacing[s] }); }
 					return strands;
 				}
+			},
+			/**
+			 * Solid blocks (record 69; see `solids` in `build`). `set([{ shape, x, y, ... }])` takes every block out and puts
+			 * these in; `add({ ... })` puts one more in and returns its place in the list; `remove(place)` takes one out
+			 * (those after it move up). A block is `shape: 'box'` with `width` and `height`, `shape: 'disc'` with `radius`
+			 * and `sides` (3, 4, 5, 6, 8, 10 or 12), or `corners: [[x, y], ...]` (3 to 12, convex, about `x`, `y`). Lengths
+			 * are in metres (y up). `direction: [x, y]` turns it, `density` is in kg/m^3 (600 unless said), `vx`, `vy`
+			 * (m/s) and `spin` (rad/s, counter-clockwise) set it moving, and `fixed: true` holds it fast. A block is at
+			 * least 7.5 mm thick every way and reaches at most 50 mm from its middle; a box holds twelve. The particles a
+			 * new block lies on make way at once. `pull(place, { x, y, at })` pulls a block towards a place as a finger
+			 * would, by the point of it that lies at `at` (its middle unless said) when the pull starts; `pull(place, null)`
+			 * lets it go. `read()` gives the blocks as they are (`blocks`: where, how they stand and move, their corners in
+			 * the box, the pressure's last push `force` and the particles' `struck`, per metre of depth), the rows that push
+			 * (`touching`) and counters for checks; null without blocks. `options.solidFriction` and `solidDrag` set the
+			 * friction between blocks and on the walls and the rate at which the liquid slows a wet block. Blocks do not go
+			 * together with the wheel, a bag, the round wall or an atmosphere yet.
+			 */
+			solids: {
+				set(list) { live(); setSolids(list); },
+				add(spec) { live(); return addSolid(spec); },
+				remove(place) { live(); removeSolid(place); },
+				pull(place, to) { live(); pullSolid(place, to); },
+				read() { live(); return readSolids(); }
 			},
 			/** The lab's measures of the current state. */
 			diagnostics() { live(); return diagnostics(); }
