@@ -253,12 +253,12 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const done = during.find((message) => message.type === 'bench' && message.done);
 	const parts = during.filter((message) => message.type === 'bench' && !message.done).map((message) => message.id);
 	const scenes = during.filter((message) => message.type === 'scene');
-	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag bubbles boil gas steam weed blocks' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012 4480 4480 4480 4480 4480 4480', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
-	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box box box box box box box');
-	check('measurement reports fourteen scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag bubbles boil gas steam weed blocks');
+	check('measurement announces its parts', parts.join(' ') === 'warm rest shake rotating hard round pump wheel bag bubbles boil gas steam weed blocks sand strand' && scenes.map((message) => message.particles).join(' ') === '4480 4480 4480 4480 4480 3499 4480 4480 1012 4480 4480 4480 4480 4480 4480 4480 4480', `${parts.join(' ')} | ${scenes.map((message) => message.particles).join(' ')}`);
+	check('the round scene is announced as round, the others as the box', scenes.map((message) => message.box.shape).join(' ') === 'box box box box box circle box box box box box box box box box box box');
+	check('measurement reports sixteen scenes', Boolean(done) && done.results.map((result) => result.id).join(' ') === 'rest shake rotating hard round pump wheel bag bubbles boil gas steam weed blocks sand strand');
 	if (done) {
-		const [rest, shake, rotating, hard, round, pump, wheel, bag, bubbles, boil, gas, steam, weed, blocks] = done.results;
-		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360 && bubbles.updates === 360 && boil.updates === 480 && gas.updates === 360 && steam.updates === 480 && weed.updates === 480 && blocks.updates === 480);
+		const [rest, shake, rotating, hard, round, pump, wheel, bag, bubbles, boil, gas, steam, weed, blocks, sand, strand] = done.results;
+		check('each scene covers its length', rest.updates === 360 && shake.updates === 480 && rotating.updates === 480 && hard.updates === 480 && round.updates === 360 && pump.updates === 360 && wheel.updates === 360 && bag.updates === 360 && bubbles.updates === 360 && boil.updates === 480 && gas.updates === 360 && steam.updates === 480 && weed.updates === 480 && blocks.updates === 480 && sand.updates === 480 && strand.updates === 480);
 		{
 			// Record 51: the last two scenes have an atmosphere, in a sealed box. Only the frames of the last tell of vapour, as mist by cell.
 			const gasAt = during.findIndex((message) => message.type === 'bench' && message.id === 'gas'), steamAt = during.findIndex((message) => message.type === 'bench' && message.id === 'steam');
@@ -275,11 +275,21 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 				`${reeds.length} frames with strands of ${reeds[0]?.weeds[0].x.length} nodes; ${weed.steps.toFixed(2)} steps an update beside ${shake.steps.toFixed(2)}`);
 		}
 		{
-			// Record 69: the last scene drops six blocks into the liquids and shakes them. Only its frames carry blocks: each its corners, x and y in turn, in the box.
-			const solid = during.filter((message) => message.type === 'frame' && message.blocks);
+			// Record 71: the scene of the strand hangs ten links by two pins in the liquids and shakes them. Its frames carry the links as blocks that are marked.
+			const from = during.findIndex((message) => message.type === 'bench' && message.id === 'strand');
+			const linked = during.filter((message, k) => message.type === 'frame' && message.blocks && k > from);
+			const inBox = (block) => block.corners instanceof Float32Array && block.corners.length === 8 && block.corners.every((value) => value > -1e-6 && value < 0.2 + 1e-6);
+			check('the scene of the strand shakes ten links', from > 0 && linked.length >= 5 && linked.every((message) => message.blocks.length === 10 && message.blocks.every((block) => block.link === true && block.density === 1100 && inBox(block))) && strand.steps < shake.steps + 1.5,
+				`${linked.length} frames with links; ${strand.steps.toFixed(2)} steps an update beside ${shake.steps.toFixed(2)}`);
+		}
+		{
+			// Record 69: the scene of the blocks drops six of them into the liquids and shakes them. Its frames carry blocks: each its corners, x and y in turn, in the box.
+			// (And the frames of the strand's scene, two scenes on: record 71.)
+			const strandAnnounced = during.findIndex((message) => message.type === 'bench' && message.id === 'strand');
+			const solid = during.filter((message, k) => message.type === 'frame' && message.blocks && k < strandAnnounced);
 			const firstSolid = during.findIndex((message) => message.type === 'frame' && message.blocks), announced = during.findIndex((message) => message.type === 'bench' && message.id === 'blocks');
 			const inBox = (block) => block.corners instanceof Float32Array && block.corners.length >= 6 && block.corners.length % 2 === 0 && block.corners.every((value) => value > -1e-6 && value < 0.2 + 1e-6);
-			check('the last scene shakes six blocks', solid.length >= 5 && firstSolid > announced && solid.every((message) => message.blocks.length === 6 && message.blocks.every(inBox)) && solid.at(-1).blocks.map((block) => block.density).join(' ') === '500 700 1200 2000 900 1600' && blocks.steps < shake.steps + 1.5,
+			check('the scene of the blocks shakes six of them', solid.length >= 5 && firstSolid > announced && solid.every((message) => message.blocks.length === 6 && message.blocks.every(inBox)) && solid.at(-1).blocks.map((block) => block.density).join(' ') === '500 700 1200 2000 900 1600' && blocks.steps < shake.steps + 1.5 && strandAnnounced > firstSolid,
 				`${solid.length} frames with blocks; ${blocks.steps.toFixed(2)} steps an update beside ${shake.steps.toFixed(2)}`);
 		}
 		// Record 29: the last scene is a bag of 45 mm on the floor, shaken as the box of `shake` is. Only its
@@ -384,11 +394,13 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	};
 	const { h, marks, done } = run(2);
 	const parts = marks.filter(({ message }) => !message.done).map(({ message }) => `${message.id}/${message.wait}`);
-	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'boil', 'gas', 'steam', 'weed', 'blocks'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
+	check('by the clock every scene runs sleeping, polling and choosing', parts.join(' ') === 'warm/none ' + ['rest', 'shake', 'rotating', 'hard', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'boil', 'gas', 'steam', 'weed', 'blocks', 'sand', 'strand'].flatMap((id) => ['rest', 'poll', 'auto'].map((wait) => `${id}/${wait}`)).join(' '), parts.join(' '));
 	check('and reports all three', Boolean(done) && done.paced === true && done.results.map((result) => `${result.id}/${result.wait}`).join(' ') === parts.slice(1).join(' '));
 	if (done) {
 		// At 2 ms a step the falling stream of the pump (up to five steps an update) is more than this device has time for.
-		check('a device with time to spare keeps the pace either way', done.results.every((result) => result.pace > (result.id === 'pump' ? 0.9 : 0.99) && result.pace <= 1 + 1e-9), done.results.map((result) => result.pace.toFixed(3)).join(' '));
+		// (And so is the water over the sand, in the updates in which it is thrown furthest: how many those are goes with the last bits of
+		// the shake's sine, which differ from one kind of processor to another. The scene kept 1.000 of the pace on one and 0.990 on another.)
+		check('a device with time to spare keeps the pace either way', done.results.every((result) => result.pace > (result.id === 'pump' ? 0.9 : result.id === 'sand' ? 0.97 : 0.99) && result.pace <= 1 + 1e-9), done.results.map((result) => result.pace.toFixed(3)).join(' '));
 		check('the cost is still steps times the cost of a step', done.results.every((result) => near(result.secondsPerSecond, (result.steps * 2 * 120) / 1000, 1e-9)));
 		check('each scene covers its length', done.results.every((result) => result.updates === (['rest', 'round', 'pump', 'wheel', 'bag', 'bubbles', 'gas'].includes(result.id) ? 360 : 480)));
 		// Between the announcements of two parts the engine waited the way the part asked.
@@ -1429,5 +1441,96 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	check('asked for none, they are gone', !last().blocks && h.simulation.solids.read() === null && !failed());
 }
 
+// 37. Sand (record 70): a scene of sand reaches the solver and comes to rest, every grain has its colour, a tap pours it, and what it
+// does not go together with (the round wall, a bag, an atmosphere) waits and fails nothing.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const scene = () => h.sent.findLast((message) => message.type === 'scene');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const sandOf = (message) => message.liquids.findIndex(({ name }) => name === 'sand');
+	h.receive({ type: 'scene', liquids: ['water', 'sand'], arrangement: 'layered', fill: 0.5 });
+	h.pass(300);
+	const told = scene(), sand = sandOf(told), grainsOf = Array.from(told.kind).filter((kind) => kind === sand).length;
+	check('a scene of water and sand holds both, half and half', sand >= 0 && told.liquids[sand].density === 1800 && grainsOf === told.kind.length / 2 && !failed(), `${grainsOf} of ${told.kind.length} particles are sand`);
+	const dye = last().dye;
+	let coloured = 0, bare = 0, tints = new Set();
+	if (dye) for (let p = 0; p < told.kind.length; p += 1) { if (told.kind[p] === sand) { if (dye[4 * p + 3] === 255 && dye[4 * p] > dye[4 * p + 2]) coloured += 1; tints.add(dye[4 * p]); } else if (dye[4 * p + 3] === 0) bare += 1; }
+	check('every grain has sand\'s colour, a little lighter or darker, and the water none', Boolean(dye) && dye.length === 4 * told.kind.length && coloured === grainsOf && bare === told.kind.length - grainsOf && tints.size > 8, `${coloured} grains coloured in ${tints.size} tints, ${bare} particles of water bare`);
+	const resting = h.simulation.grains.read();
+	check('the bed lies still under the water', resting !== null && resting.cells > 300 && resting.resting === resting.cells && resting.yielding === 0, JSON.stringify(resting));
+	// A scene of sand takes the box: asked for the round wall or a bag, it is the box without a bag all the same.
+	h.receive({ type: 'scene', liquids: ['sand'], arrangement: 'layered', fill: 0.4, shape: 'circle' });
+	h.pass(200);
+	check('a scene of sand asked for in the round wall is in the box', scene().box.shape === 'box' && sandOf(scene()) === 0 && !failed());
+	h.receive({ type: 'scene', liquids: ['water', 'sand'], arrangement: 'layered', fill: 0.4, bag: { x: 0.1, y: 0.1, radius: 0.04, immersed: true } });
+	h.pass(200);
+	check('and with a bag asked for it has none', !last().bag && h.simulation.bag.read() === null && !failed());
+	// A tap of sand over water: the grains come, sink and lie on the floor.
+	const tap = [{ flow: 0.001, capacity: 0, source: 'sand', paint: {}, inlets: [], outlets: [{ x: 0.1, y: 0.17, radius: 0.008 }] }];
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.4 });
+	h.receive({ type: 'pipes', pipes: tap });
+	h.pass(3000);
+	const poured = h.simulation.state, sandKind = h.simulation.kinds.findIndex(({ name }) => name === 'sand');
+	let grains = 0, low = 0;
+	for (let p = 0; p < poured.n; p += 1) if (poured.kind[p] === sandKind) { grains += 1; if (poured.y[p] < 0.03) low += 1; }
+	check('a tap pours sand into water, and it sinks to the floor', sandKind > 0 && grains > 200 && low > 0.6 * grains && Boolean(last().dye) && !failed(), `${grains} grains, ${low} of them within 30 mm of the floor`);
+	// Where the solver takes no sand, the tap waits and keeps its place among the pipes.
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.4, shape: 'circle' });
+	h.receive({ type: 'pipes', pipes: tap });
+	h.pass(1000);
+	const round = h.simulation.state;
+	check('in the round wall a tap of sand waits', h.simulation.kinds.every(({ name }) => name !== 'sand') && round.n === scene().kind.length && h.simulation.pipes.read().pipes.length === 1 && !failed(), `${round.n} particles`);
+}
+
+
+// 38. A strand (record 71): the strand the page asks for reaches the solver as links held together by joints, after the blocks. It
+// hangs, catches a block, a finger pulls a link, and where the solver takes no blocks the strand waits and fails nothing.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const middle = (block) => { let x = 0, y = 0; for (let k = 0; k < block.corners.length; k += 2) { x += block.corners[k]; y += block.corners[k + 1]; } return [x / (block.corners.length / 2), y / (block.corners.length / 2)]; };
+	const apart = () => Math.max(0, ...h.simulation.solids.read().joints.map((joint) => joint.off));
+	const three = { type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.7 };
+	// (The page's own: ten links hung by both ends, their pins at the top of a box that is 70% full.)
+	const hung = { points: Array.from({ length: 11 }, (_, k) => [0.045 + 0.011 * k, 0.14 - 0.034 * (1 - (k / 5 - 1) ** 2)]), pins: [true, true], density: 1100 };
+	const stone = [{ shape: 'box', width: 0.026, height: 0.026, x: 0.1, y: 0.165, density: 2000 }];
+	h.receive(three);
+	h.pass(100);
+	h.receive({ type: 'blocks', blocks: [], strand: hung });
+	const placed = last().blocks ?? [], told = h.simulation.solids.read();
+	check('the strand the page asks for is shown at once: ten links, held together by joints and by a pin at either end',
+		placed.length === 10 && placed.every((block) => block.link === true && block.corners.length === 8 && block.density === 1100) && told.joints.length === 11 && told.joints.filter((joint) => joint.a < 0).length === 2 && told.joints.filter((joint) => joint.sealed).length === 9 && !failed(),
+		`${placed.length} links, ${told.joints.length} joints`);
+	h.pass(4000);
+	const hanging = last().blocks, lowest = Math.min(...hanging.map((block) => middle(block)[1])), speed = Math.max(...h.simulation.solids.read().blocks.map((block) => Math.hypot(block.vx, block.vy)));
+	check('it hangs in the liquids by its two ends, and comes to rest', hanging.length === 10 && lowest > 0.095 && lowest < 0.115 && speed < 0.006 && apart() < 1e-5 && !failed(),
+		`lowest link at ${(lowest * 1000).toFixed(1)} mm, fastest ${(speed * 1000).toFixed(2)} mm/s, joints ${(apart() * 1e6).toFixed(2)} um apart`);
+	// With a block: the links come after it, and the strand catches what falls on it.
+	h.receive({ type: 'blocks', blocks: stone, strand: hung });
+	h.pass(5000);
+	const both = last().blocks, caught = middle(both[0]);
+	check('beside blocks the links come after them, and a stone that falls on the strand is caught by it', both.length === 11 && !both[0].link && both.slice(1).every((block) => block.link) && caught[1] > 0.085 && caught[1] < 0.14 && apart() < 1e-4 && !failed(),
+		`the stone lies at ${(caught[1] * 1000).toFixed(1)} mm, joints ${(apart() * 1000).toFixed(4)} mm apart`);
+	// A finger pulls a link as it pulls a block: the strand follows.
+	const from = middle(both[6]);
+	h.receive({ type: 'pull', block: 6, to: { x: from[0], y: from[1], at: { x: from[0], y: from[1] } } });
+	h.receive({ type: 'pull', block: 6, to: { x: from[0], y: from[1] + 0.03 } });
+	h.pass(1000);
+	const pulled = middle(last().blocks[6]);
+	check('a finger pulls a link, and the strand stays in one piece', pulled[1] > from[1] + 0.005 && last().blocks[6].pulled === true && apart() < 5e-4 && !failed(), `raised by ${((pulled[1] - from[1]) * 1000).toFixed(1)} mm, joints ${(apart() * 1000).toFixed(3)} mm apart`);
+	h.receive({ type: 'pull', block: 6, to: null });
+	// Where the solver takes no blocks (the round wall here), the strand waits; back in the box it is put again.
+	h.receive({ ...three, shape: 'circle' });
+	h.pass(200);
+	const round = !last().blocks && h.simulation.solids.read() === null && !failed();
+	h.receive(three);
+	h.pass(100);
+	check('in the round wall the strand waits, and is put again in the box', round && (last().blocks ?? []).length === 11 && !failed());
+	h.receive({ type: 'blocks', blocks: [], strand: null });
+	h.pass(50);
+	check('taken away, the frames tell of no blocks', !last().blocks && h.simulation.solids.read() === null && !failed());
+}
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);
 process.exit(failures === 0 ? 0 : 1);

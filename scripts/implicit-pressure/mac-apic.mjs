@@ -63,6 +63,8 @@ const LIQUIDS = {
 	// (`wisp`: with an atmosphere, the small particle its vapour goes on as where there is too little for a body of gas. Record 45.)
 	water: { density: 998.2, viscosity: 0, expansion: 0.0003, boil: 100, vapour: 'steam', latent: 540, wisp: 'steamWisp', dissolves: true },
 	syrup: { density: 1400, viscosity: 15, expansion: 0.0004, boil: 105, vapour: 'syrupSteam', latent: 540, wisp: 'syrupSteamWisp', dissolves: true },
+	// (`grains`: a kind that can come to rest. Wet sand as it lies in a bed: grains of 2,650 kg/m^3 with water between them. Record 70.)
+	sand: { density: 1800, viscosity: 0, grains: true },
 	// Gases (record 37): particles like a liquid's, a tenth as dense as water. Lighter still costs steps and buys nothing to see.
 	air: { density: 100, viscosity: 0, gas: true },
 	// (`liquid`: what the gas turns back into when it cools. Each liquid that boils has a vapour of its own, so that
@@ -253,6 +255,19 @@ function defaults() {
 		 */
 		atmosphere: 0,
 		sealed: false,
+		/**
+		 * Grains (record 70; see `grains` in `build`). `grainFriction`: the shear a cell of sand holds, as a share of the pressure on its
+		 * grains; `grainWall`: the same for the sand's rub on the box's walls; `grainCohesion`: a shear it holds whatever the
+		 * pressure (Pa; damp sand); `grainShare`: a cell is sand when this much of what fills it is grains; `grainStiffness`: how
+		 * fast the stress grows against what shearing is left (1: the finest shearing the grid can show is gone in one round);
+		 * `grainRounds`: how many times in an update's time.
+		 */
+		grainFriction: 0.6,
+		grainWall: 0.5,
+		grainCohesion: 0,
+		grainShare: 0.5,
+		grainStiffness: 1,
+		grainRounds: 8,
 		gasSeconds: 0.05,
 		gasParticle: 142,
 		airBubble: 64,
@@ -315,6 +330,12 @@ function defaults() {
 		/** Blocks (`solids` on the handle, record 69): the coefficient of their friction on one another and on the walls, and the rate at which the liquid slows a wet block that barely moves through it (1/s; see `solidsAhead`). */
 		solidFriction: 0.3,
 		solidDrag: 0.5,
+		/**
+		 * true: a block feels the liquid's pressure where its sides are, not where the middles of the cells they pass through are (see
+		 * `buoySolids`, record 71). false is the solver of record 69, whose lift on a block a cell and a half thick is a third too
+		 * small or too large by where on the grid the block lies.
+		 */
+		solidBuoyancy: true,
 	};
 }
 
@@ -1453,7 +1474,7 @@ function build(memory = null) {
 	 * moves: both fit what is here. Blocks do not go together with the wheel, a bag, the round wall or an
 	 * atmosphere yet. As at the wheel, nothing uses a sine or a cosine.
 	 */
-	const MOST_SOLIDS = 12, MOST_CORNERS = 12, MOST_ROWS = 96, MOST_DOF = 3 * MOST_SOLIDS, MOST_SWEPT = 4 * N * N, FACES = uFaces + vFaces, MOST_LAID = 2 * FACES;
+	const MOST_SOLIDS = 20, MOST_CORNERS = 12, MOST_ROWS = 128, MOST_JOINTS = 32, MOST_DOF = 3 * MOST_SOLIDS, MOST_SWEPT = 4 * N * N, FACES = uFaces + vFaces, MOST_LAID = 2 * FACES;
 	/** The film two blocks keep between them, how much closer than that they may come before they are pushed apart, how near a row is made, and the fastest they are pushed apart (m/s). */
 	const SOLID_FILM = 0.12 * H, SOLID_SLOP = 0.02 * H, SOLID_NEAR = 0.5 * H, SOLID_OUT = 0.25;
 	/** Two blocks no further apart than this beyond the film touch: only rows that touch are held with the pressure (see `holdRows`). */
@@ -1495,6 +1516,10 @@ function build(memory = null) {
 		/** What a unit of each of a block's speeds sweeps out of the cells along it, block by block; where those cells are in the solver's list; and what the blocks' change of speed since the right-hand side was made sweeps out of each cell. */
 		sweptFrom: new Int32Array(MOST_SOLIDS + 1), sweptCell: new Int32Array(MOST_SWEPT), sweptX: new Float64Array(MOST_SWEPT), sweptY: new Float64Array(MOST_SWEPT), sweptT: new Float64Array(MOST_SWEPT), sweptSlot: new Int32Array(MOST_SWEPT),
 		lifted: new Float64Array(N * N), stiff: false,
+		/** What the lines that joints cut a link along would add to what it sweeps out of each cell (`sweepOfCuts`), and the cells that have any. */
+		cutX: new Float64Array(N * N), cutY: new Float64Array(N * N), cutT: new Float64Array(N * N), cutCells: new Int32Array(64),
+		/** What the liquid's pressure does to each block beyond what the cells' pressures say (`buoySolids`): two forces and a torque, per metre of depth. */
+		buoy: new Float64Array(MOST_DOF), buoyant: true,
 		/** As the wheel's: how much of a quarter-cell sample the blocks cover, the share of each cell's view they leave open, and the marks and room `fillAtSolids` works with. */
 		covered: new Float64Array(FINER * FINER), reach: new Float64Array(N * N).fill(1), mark: new Uint8Array(N * N).fill(1), fillNext: new Float64Array(N * N), massNext: new Float64Array(N * N), lines: new Float64Array((FINER + 8) * N),
 		/** The cells a particle has to lie in to be anywhere near a block (`keepOutOfSolids`). */
@@ -1519,6 +1544,18 @@ function build(memory = null) {
 		rowWant: solidRow(), rowGap: solidRow(), rowX: solidRow(), rowY: solidRow(), rowPush: solidRow(), rowSlide: solidRow(), rowOver: solidRow(), rowAlong: solidRow(), rowHeld: new Uint8Array(MOST_ROWS), rowStuck: new Uint8Array(MOST_ROWS),
 		heldRow: new Int32Array(2 * MOST_ROWS), need: new Float64Array(2 * MOST_ROWS), mu: new Float64Array(2 * MOST_ROWS), lower: new Float64Array(4 * MOST_ROWS * MOST_ROWS), tie: new Float64Array(2 * MOST_ROWS * MOST_DOF), half: new Float64Array(2 * MOST_ROWS * MOST_DOF),
 		near2: solidOne(),
+		/**
+		 * Joints (record 71): pins that hold a point of one block on a point of another, or on a place in the box (`jointA` -1).
+		 * `jointAX`, `jointAY`: the point in the first block's own frame (in the box, for a pin to the box); `jointBX`, `jointBY`: in the
+		 * second's. `jointSeal`: the two are links of a strand, laid on the grid as one bent bar (see `cutAtJoints`). `jointBend`, `jointDamp`:
+		 * how hard the joint turns back to the angle it was made at (N m per radian, per metre of depth) and how it slows the turning
+		 * (N m s); `jointCos`, `jointSin`: that angle. `jointX`, `jointY`, `jointOff`: where the pin is, and how far its two points are apart.
+		 * `tied`: which blocks a joint holds together (they do not touch as others do); `cuts`: how many sides more a block is laid with.
+		 */
+		joints: 0, sealed: 0, jointA: new Int32Array(MOST_JOINTS), jointB: new Int32Array(MOST_JOINTS), jointAX: new Float64Array(MOST_JOINTS), jointAY: new Float64Array(MOST_JOINTS), jointBX: new Float64Array(MOST_JOINTS), jointBY: new Float64Array(MOST_JOINTS),
+		jointSeal: new Uint8Array(MOST_JOINTS), jointBend: new Float64Array(MOST_JOINTS), jointDamp: new Float64Array(MOST_JOINTS), jointCos: new Float64Array(MOST_JOINTS), jointSin: new Float64Array(MOST_JOINTS),
+		jointX: new Float64Array(MOST_JOINTS), jointY: new Float64Array(MOST_JOINTS), jointOff: new Float64Array(MOST_JOINTS),
+		tied: new Uint8Array(MOST_SOLIDS * MOST_SOLIDS), cuts: new Int32Array(MOST_SOLIDS), jointTurn: solidOne(), rowTied: new Uint8Array(MOST_ROWS),
 		/** Which blocks slid on which (or on which wall) when the last step ended: their friction starts the next step sliding (see `guessRows`). */
 		slides: new Uint8Array((MOST_SOLIDS + 4) * MOST_SOLIDS), pairPush: new Float64Array((MOST_SOLIDS + 4) * MOST_SOLIDS), pairSlide: new Float64Array((MOST_SOLIDS + 4) * MOST_SOLIDS),
 		/** For checks: the solves the rows asked for beyond the first, the steps in which the blocks settled something among themselves (see `finishSolids`), rows that found no room, cells let go to vent a pocket (`ventPockets`), and the deepest two blocks (or a block and a wall) have lain in one another (m). */
@@ -1535,6 +1572,84 @@ function build(memory = null) {
 			const nx = sideX[k] * cos - sideY[k] * sin, ny = sideX[k] * sin + sideY[k] * cos;
 			outX[k] = nx; outY[k] = ny; outD[k] = sideD[k] + nx * px + ny * py;
 		}
+	}
+
+	/**
+	 * The links of a strand overlap where a joint holds them: each reaches half its thickness past the pin. Laid as they are,
+	 * the two would count that part twice, in what they cover and in what they sweep. So each is laid only up to the line
+	 * through the pin that halves the angle between them: a side more, for the laying alone. The two parts meet along that
+	 * line without a gap, as a bar bent there does, and what a turn of one against the other moves across the line
+	 * cancels, half of it on either side of the pin.
+	 */
+	function cutAtJoints() {
+		const s = solids, { outX, outY, outD, cuts } = s;
+		cuts.fill(0, 0, s.count);
+		for (let j = 0; j < s.joints; j += 1) {
+			const a = s.jointA[j], b = s.jointB[j];
+			if (s.jointSeal[j] === 0 || a < 0) continue;
+			const px = s.x[b] + s.jointBX[j] * s.cos[b] - s.jointBY[j] * s.sin[b], py = s.y[b] + s.jointBX[j] * s.sin[b] + s.jointBY[j] * s.cos[b];
+			let ax = px - s.x[a], ay = py - s.y[a], bx = s.x[b] - px, by = s.y[b] - py;
+			const al = Math.sqrt(ax * ax + ay * ay), bl = Math.sqrt(bx * bx + by * by);
+			if (!(al > 0) || !(bl > 0)) continue;
+			ax /= al; ay /= al; bx /= bl; by /= bl;
+			let mx = ax + bx, my = ay + by, ml = Math.sqrt(mx * mx + my * my);
+			// (Folded flat on one another, the line is the first link's own end.)
+			if (ml < 1e-6) { mx = ax; my = ay; ml = 1; }
+			mx /= ml; my /= ml;
+			if (s.n[a] + cuts[a] < MOST_CORNERS) { const k = a * MOST_CORNERS + s.n[a] + cuts[a]; outX[k] = mx; outY[k] = my; outD[k] = mx * px + my * py; cuts[a] += 1; }
+			if (s.n[b] + cuts[b] < MOST_CORNERS) { const k = b * MOST_CORNERS + s.n[b] + cuts[b]; outX[k] = -mx; outY[k] = -my; outD[k] = -(mx * px + my * py); cuts[b] += 1; }
+		}
+	}
+
+	/**
+	 * The line a joint cuts a link along (`cutAtJoints`) is no side of it: the next link lies there, not liquid. What a block sweeps
+	 * out of a cell is reckoned from how much of the cell's faces it covers, which takes every edge of the laid shape for a side.
+	 * Left so, the pressure of the cells along the cut pushed the two links apart there, by a length of the cut that changed
+	 * with where on the grid it lay, off the pin: a torque on either link, one against the other, several times what a link
+	 * weighs in water. A chain under water never came to rest (its links turned to and fro, each against the next).
+	 *   So for every cell the cut passes through, what that piece of it adds is taken out again: into `cutX`, `cutY`, `cutT` goes the
+	 * piece's length times its normal, and times the turn about the block's middle. Returns how many cells were written (`cutCells`).
+	 */
+	function sweepOfCuts(b) {
+		const s = solids, { outX, outY, outD, cutX, cutY, cutT, cutCells } = s;
+		const base = b * MOST_CORNERS, own = base + s.n[b], last = own + s.cuts[b], cx = s.x[b], cy = s.y[b];
+		let count = 0;
+		for (let q = own; q < last; q += 1) {
+			// A point of the line, and the way along it; then the part of it within the block's other sides.
+			const nx = outX[q], ny = outY[q], px = nx * outD[q], py = ny * outD[q], ax = -ny, ay = nx;
+			let from = -Infinity, to = Infinity;
+			for (let k = base; k < last && to > from; k += 1) {
+				if (k === q) continue;
+				const across = outX[k] * ax + outY[k] * ay, rest = outD[k] - outX[k] * px - outY[k] * py;
+				if (across > 1e-12) { const t = rest / across; if (t < to) to = t; }
+				else if (across < -1e-12) { const t = rest / across; if (t > from) from = t; }
+				else if (rest < 0) to = from;
+			}
+			if (!(to > from) || !(to - from < SIZE)) continue;
+			for (let guard = 0; to - from > 1e-9 && guard < 4 * N; guard += 1) {
+				let until = to;
+				if (ax > 1e-12 || ax < -1e-12) {
+					const x = (px + from * ax) * PER_H;
+					let line = ax > 0 ? Math.floor(x + 1e-7) + 1 : Math.ceil(x - 1e-7) - 1, t = (line * H - px) / ax;
+					if (t <= from + 1e-9) { line += ax > 0 ? 1 : -1; t = (line * H - px) / ax; }
+					if (t < until) until = t;
+				}
+				if (ay > 1e-12 || ay < -1e-12) {
+					const y = (py + from * ay) * PER_H;
+					let line = ay > 0 ? Math.floor(y + 1e-7) + 1 : Math.ceil(y - 1e-7) - 1, t = (line * H - py) / ay;
+					if (t <= from + 1e-9) { line += ay > 0 ? 1 : -1; t = (line * H - py) / ay; }
+					if (t < until) until = t;
+				}
+				const middle = 0.5 * (from + until), mx = px + middle * ax, my = py + middle * ay, i = Math.floor(mx * PER_H), j = Math.floor(my * PER_H);
+				if (i >= 0 && i < N && j >= 0 && j < N && count < cutCells.length) {
+					const c = j * N + i, piece = until - from;
+					cutX[c] += nx * piece; cutY[c] += ny * piece; cutT[c] += piece * ((mx - cx) * ny - (my - cy) * nx);
+					cutCells[count] = c; count += 1;
+				}
+				from = until;
+			}
+		}
+		return count;
 	}
 
 	/** The side of a block nearest a point in the box: into `facing` go how far outside the block the point is (negative inside) and the outward normal there. */
@@ -1577,6 +1692,7 @@ function build(memory = null) {
 	function laySolids() {
 		raiseSolids();
 		const s = solids, many = s.count;
+		if (s.sealed > 0) { for (let b = 0; b < many; b += 1) placeSolid(b); cutAtJoints(); }
 		const { uOpen, vOpen, uPerOpen, vPerOpen, inside, room, uOwn, vOwn, roomOwn } = wall;
 		const { atX, atY, outX, outY, outD, faceFrom, faceAt, faceBy, faceFirst, closed, first, most, mostBy, partBy, partFirst, covered, reach } = s;
 		const { shutAt, shutOf, shutX, shutY, shutMark, sweptFrom, sweptCell, sweptX, sweptY, sweptT } = s;
@@ -1584,9 +1700,10 @@ function build(memory = null) {
 		let faces = 0, a0 = N, a1 = -1, b0 = N, b1 = -1;
 		for (let b = 0; b < many; b += 1) {
 			placeSolid(b);
-			const base = b * MOST_CORNERS, end = base + s.n[b];
+			// (`end`: the sides the block is laid with, those a joint cuts it by among them; its corners are its own.)
+			const base = b * MOST_CORNERS, end = base + s.n[b] + s.cuts[b];
 			let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
-			for (let k = base; k < end; k += 1) { if (atX[k] < x0) x0 = atX[k]; if (atX[k] > x1) x1 = atX[k]; if (atY[k] < y0) y0 = atY[k]; if (atY[k] > y1) y1 = atY[k]; }
+			for (let k = base, last = base + s.n[b]; k < last; k += 1) { if (atX[k] < x0) x0 = atX[k]; if (atX[k] > x1) x1 = atX[k]; if (atY[k] < y0) y0 = atY[k]; if (atY[k] > y1) y1 = atY[k]; }
 			const i0 = Math.max(0, Math.min(N - 1, Math.floor((x0 - quarter) * PER_H))), i1 = Math.min(N - 1, Math.max(0, Math.floor((x1 + quarter) * PER_H)));
 			const j0 = Math.max(0, Math.min(N - 1, Math.floor((y0 - quarter) * PER_H))), j1 = Math.min(N - 1, Math.max(0, Math.floor((y1 + quarter) * PER_H)));
 			s.laidI0[b] = i0; s.laidI1[b] = i1; s.laidJ0[b] = j0; s.laidJ1[b] = j1;
@@ -1654,7 +1771,7 @@ function build(memory = null) {
 		for (let b = 0; b < many; b += 1) {
 			sweptFrom[b] = swept;
 			if (s.fixed[b]) continue;
-			const cx = s.x[b], cy = s.y[b];
+			const cx = s.x[b], cy = s.y[b], cut = s.cuts[b] > 0 ? sweepOfCuts(b) : 0, { cutX, cutY, cutT } = s;
 			for (let e = faceFrom[b], end = faceFrom[b + 1]; e < end; e += 1) {
 				const f = faceAt[e];
 				let length = faceBy[e], moment = faceFirst[e];
@@ -1669,21 +1786,30 @@ function build(memory = null) {
 				for (let i = s.laidI0[b], i1 = s.laidI1[b]; i <= i1; i += 1) {
 					const west = j * (N + 1) + i, east = west + 1, south = uFaces + j * N + i, north = south + N;
 					const le = partBy[east], lw = partBy[west], ln = partBy[north], ls = partBy[south];
-					if (le === 0 && lw === 0 && ln === 0 && ls === 0) continue;
-					const sx = (le - lw) * PER_H * PER_H, sy = (ln - ls) * PER_H * PER_H;
-					const st = ((partFirst[west] - cy * lw) - (partFirst[east] - cy * le) + (partFirst[north] - cx * ln) - (partFirst[south] - cx * ls)) * PER_H * PER_H;
+					let sx = 0, sy = 0, st = 0;
+					if (cut > 0) {
+						// (With the lines the joints cut the link along taken out again: see `sweepOfCuts`.)
+						const c = j * N + i;
+						sx = (le - lw + cutX[c]) * PER_H * PER_H; sy = (ln - ls + cutY[c]) * PER_H * PER_H;
+						st = ((partFirst[west] - cy * lw) - (partFirst[east] - cy * le) + (partFirst[north] - cx * ln) - (partFirst[south] - cx * ls) + cutT[c]) * PER_H * PER_H;
+					} else {
+						if (le === 0 && lw === 0 && ln === 0 && ls === 0) continue;
+						sx = (le - lw) * PER_H * PER_H; sy = (ln - ls) * PER_H * PER_H;
+						st = ((partFirst[west] - cy * lw) - (partFirst[east] - cy * le) + (partFirst[north] - cx * ln) - (partFirst[south] - cx * ls)) * PER_H * PER_H;
+					}
 					if ((sx === 0 && sy === 0 && st === 0) || swept >= MOST_SWEPT) continue;
 					sweptCell[swept] = j * N + i; sweptX[swept] = sx; sweptY[swept] = sy; sweptT[swept] = st; swept += 1;
 				}
 			}
 			for (let e = faceFrom[b], end = faceFrom[b + 1]; e < end; e += 1) { partBy[faceAt[e]] = 0; partFirst[faceAt[e]] = 0; }
+			for (let e = 0; e < cut; e += 1) { const c = s.cutCells[e]; cutX[c] = 0; cutY[c] = 0; cutT[c] = 0; }
 		}
 		sweptFrom[many] = swept;
 		// How much of each quarter-cell sample the blocks cover, by how far the sample lies outside the block (half covered on its side).
 		// A cell whose middle lies well outside has no sample covered, one whose middle lies well inside has them all.
 		const well = (0.375 * Math.SQRT2 + 0.126) * H;
 		for (let b = 0; b < many; b += 1) {
-			const base = b * MOST_CORNERS, end = base + s.n[b];
+			const base = b * MOST_CORNERS, end = base + s.n[b] + s.cuts[b];
 			for (let j = s.laidJ0[b], j1 = s.laidJ1[b]; j <= j1; j += 1) {
 				for (let i = s.laidI0[b], i1 = s.laidI1[b]; i <= i1; i += 1) {
 					const mx = (i + 0.5) * H, my = (j + 0.5) * H;
@@ -1820,7 +1946,7 @@ function build(memory = null) {
 		s.rowA[i] = a; s.rowB[i] = b; s.rowGap[i] = gap; s.rowX[i] = px; s.rowY[i] = py;
 		// Apart, they may close the gap and no more. In one another, they part at a fifth of the depth a step, and no faster than SOLID_OUT.
 		s.rowWant[i] = gap > 0 ? -gap / dt : Math.min(SOLID_OUT, (0.2 * Math.max(0, -gap - SOLID_SLOP)) / dt);
-		s.rowPush[i] = 0; s.rowSlide[i] = 0; s.rowHeld[i] = 0; s.rowStuck[i] = 0;
+		s.rowPush[i] = 0; s.rowSlide[i] = 0; s.rowHeld[i] = 0; s.rowStuck[i] = 0; s.rowTied[i] = 0;
 		s.rows = i + 1;
 	}
 
@@ -1872,6 +1998,22 @@ function build(memory = null) {
 		const s = solids, many = s.count, { atX, atY, outX, outY, n: sides } = s;
 		s.rows = 0;
 		let deepest = 0;
+		// The joints first, so that they always find room: two rows each, along x and along y, that hold whichever way they are pushed.
+		// (A turn of a step leaves the pin's two points a little apart: `drawJoints` puts them together again when the blocks have moved.)
+		for (let j = 0; j < s.joints; j += 1) {
+			const a = s.jointA[j], b = s.jointB[j];
+			const bx = s.x[b] + s.jointBX[j] * s.cos[b] - s.jointBY[j] * s.sin[b], by = s.y[b] + s.jointBX[j] * s.sin[b] + s.jointBY[j] * s.cos[b];
+			const ax = a < 0 ? s.jointAX[j] : s.x[a] + s.jointAX[j] * s.cos[a] - s.jointAY[j] * s.sin[a], ay = a < 0 ? s.jointAY[j] : s.y[a] + s.jointAX[j] * s.sin[a] + s.jointAY[j] * s.cos[a];
+			const px = 0.5 * (ax + bx), py = 0.5 * (ay + by), ex = bx - ax, ey = by - ay;
+			s.jointX[j] = px; s.jointY[j] = py; s.jointOff[j] = Math.sqrt(ex * ex + ey * ey);
+			if (s.fixed[b] && (a < 0 || s.fixed[a])) continue;
+			for (let way = 0; way < 2; way += 1) {
+				const i = s.rows;
+				addRow(a < 0 ? -1 : a, b, way === 0 ? 1 : 0, way === 0 ? 0 : 1, px, py, 0, dt);
+				if (s.rows === i) continue;
+				s.rowTied[i] = 1; s.rowWant[i] = 0;
+			}
+		}
 		const fall = Math.sqrt(s.gx * s.gx + s.gy * s.gy) * dt;
 		for (let b = 0; b < many; b += 1) s.near2[b] = SOLID_NEAR + dt * (Math.sqrt(s.vx[b] * s.vx[b] + s.vy[b] * s.vy[b]) + Math.abs(s.spin[b]) * s.radius[b] + fall);
 		for (let b = 0; b < many; b += 1) {
@@ -1884,7 +2026,7 @@ function build(memory = null) {
 		}
 		for (let a = 0; a < many; a += 1) {
 			for (let b = a + 1; b < many; b += 1) {
-				if (s.fixed[a] && s.fixed[b]) continue;
+				if ((s.fixed[a] && s.fixed[b]) || s.tied[a * MOST_SOLIDS + b] !== 0) continue;
 				const near = s.near2[a] + s.near2[b] + SOLID_FILM, far = s.radius[a] + s.radius[b] + near;
 				const ox = s.x[b] - s.x[a], oy = s.y[b] - s.y[a];
 				if (ox * ox + oy * oy >= far * far) continue;
@@ -1943,7 +2085,7 @@ function build(memory = null) {
 	 */
 	function guessRows(dt) {
 		const s = solids, rows = s.rows, dof = 3 * s.count, mu = s.friction;
-		const { rowA, rowB, rowJ, rowT, rowWant, rowPush, rowSlide, rowOver, rowAlong, rowHeld, per, free, force, speed: v } = s;
+		const { rowA, rowB, rowJ, rowT, rowWant, rowPush, rowSlide, rowOver, rowAlong, rowHeld, rowTied, per, free, force, speed: v } = s;
 		if (rows === 0) return;
 		for (let k = 0; k < dof; k += 1) v[k] = free[k] + dt * per[k] * force[k];
 		for (let i = 0; i < rows; i += 1) {
@@ -1959,21 +2101,25 @@ function build(memory = null) {
 		for (let round = 0; round < 20; round += 1) {
 			for (let i = 0; i < rows; i += 1) {
 				const at = 6 * i, a = 3 * rowA[i], b = 3 * rowB[i];
-				let slip = rowT[at + 3] * v[b] + rowT[at + 4] * v[b + 1] + rowT[at + 5] * v[b + 2];
-				if (a >= 0) slip += rowT[at] * v[a] + rowT[at + 1] * v[a + 1] + rowT[at + 2] * v[a + 2];
-				const most = mu * rowPush[i];
-				let next = rowSlide[i] - slip * rowAlong[i];
-				if (next > most) next = most; else if (next < -most) next = -most;
-				let more = next - rowSlide[i];
-				rowSlide[i] = next;
-				if (more !== 0) {
-					v[b] += per[b] * rowT[at + 3] * more; v[b + 1] += per[b + 1] * rowT[at + 4] * more; v[b + 2] += per[b + 2] * rowT[at + 5] * more;
-					if (a >= 0) { v[a] += per[a] * rowT[at] * more; v[a + 1] += per[a + 1] * rowT[at + 1] * more; v[a + 2] += per[a + 2] * rowT[at + 2] * more; }
+				let next = 0, more = 0;
+				// (A joint's row has no friction, and holds whichever way it is pushed.)
+				if (rowTied[i] === 0) {
+					let slip = rowT[at + 3] * v[b] + rowT[at + 4] * v[b + 1] + rowT[at + 5] * v[b + 2];
+					if (a >= 0) slip += rowT[at] * v[a] + rowT[at + 1] * v[a + 1] + rowT[at + 2] * v[a + 2];
+					const most = mu * rowPush[i];
+					next = rowSlide[i] - slip * rowAlong[i];
+					if (next > most) next = most; else if (next < -most) next = -most;
+					more = next - rowSlide[i];
+					rowSlide[i] = next;
+					if (more !== 0) {
+						v[b] += per[b] * rowT[at + 3] * more; v[b + 1] += per[b + 1] * rowT[at + 4] * more; v[b + 2] += per[b + 2] * rowT[at + 5] * more;
+						if (a >= 0) { v[a] += per[a] * rowT[at] * more; v[a + 1] += per[a + 1] * rowT[at + 1] * more; v[a + 2] += per[a + 2] * rowT[at + 2] * more; }
+					}
 				}
 				let parting = rowJ[at + 3] * v[b] + rowJ[at + 4] * v[b + 1] + rowJ[at + 5] * v[b + 2];
 				if (a >= 0) parting += rowJ[at] * v[a] + rowJ[at + 1] * v[a + 1] + rowJ[at + 2] * v[a + 2];
 				next = rowPush[i] + (rowWant[i] - parting) * rowOver[i];
-				if (next < 0) next = 0;
+				if (next < 0 && rowTied[i] === 0) next = 0;
 				more = next - rowPush[i];
 				rowPush[i] = next;
 				if (more !== 0) {
@@ -1985,7 +2131,10 @@ function build(memory = null) {
 		const rowStuck = s.rowStuck;
 		const rowGap = s.rowGap;
 		const slides = s.slides;
-		for (let i = 0; i < rows; i += 1) { rowHeld[i] = rowPush[i] > 0 && rowGap[i] < SOLID_TOUCH ? 1 : 0; rowStuck[i] = rowHeld[i] && slides[(rowA[i] + 4) * MOST_SOLIDS + rowB[i]] === 0 ? 1 : 0; rowSlide[i] = 0; }
+		for (let i = 0; i < rows; i += 1) {
+			if (rowTied[i] !== 0) { rowHeld[i] = 1; rowStuck[i] = 0; rowSlide[i] = 0; continue; }
+			rowHeld[i] = rowPush[i] > 0 && rowGap[i] < SOLID_TOUCH ? 1 : 0; rowStuck[i] = rowHeld[i] && slides[(rowA[i] + 4) * MOST_SOLIDS + rowB[i]] === 0 ? 1 : 0; rowSlide[i] = 0;
+		}
 	}
 
 	/**
@@ -2117,6 +2266,74 @@ function build(memory = null) {
 	}
 
 	/**
+	 * The lift the grid misses (record 71). The pressure pushes a block through the cells its sides pass through, each with the one
+	 * pressure it has, which is the pressure at its middle. In liquid at rest the pressure grows with the depth, so a side that
+	 * lies below the middle of its cell is pushed too little and one above it too much: summed over the block, the lift is that
+	 * of as many rows of cells as the block's sides lie apart, not that of the block. For a block of many cells the difference is
+	 * small. A link of a strand is a cell and a half thick, and its lift was a third too small or too large by where on the grid
+	 * it lay (two thirds or four thirds of the weight of the liquid it displaces, lying level): more than what a link weighs in
+	 * water, so that a chain under water never came to rest, and a block as heavy as water hung on a line of the grid, trembling.
+	 *   So the rest is added here, as a force of the block's own like its weight: along every side, cell by cell, the pressure
+	 * that the liquid at rest has there beyond the cell's (its density times gravity times how far the place lies from the
+	 * middle of the cell, along gravity), summed with Simpson's rule, which is exact for it, torque included. With this a block
+	 * in liquid at rest is lifted by the weight of the liquid it displaces wherever it lies, and by nothing sideways. Where
+	 * the liquid ends inside a cell the pressure does not fall below nothing. The liquid is not pushed back by this part: at
+	 * rest its cells are in balance without it.
+	 *   Of a strand's links, the sides as they are laid: cut where a joint cuts them (`cutAtJoints`).
+	 */
+	function buoySolids() {
+		const s = solids, { atX, atY, outX, outY, outD, buoy } = s, fluid = cells.fluid, density = cells.density, p = cells.p, gx = s.gx, gy = s.gy;
+		for (let b = 0; b < s.count; b += 1) {
+			const at = 3 * b;
+			buoy[at] = 0; buoy[at + 1] = 0; buoy[at + 2] = 0;
+			if (s.fixed[b]) continue;
+			const base = b * MOST_CORNERS, sides = s.n[b], last = base + sides + s.cuts[b], cx = s.x[b], cy = s.y[b];
+			let fx = 0, fy = 0, turn = 0;
+			for (let k = 0; k < sides; k += 1) {
+				const x0 = atX[base + k], y0 = atY[base + k], next = base + (k + 1 === sides ? 0 : k + 1), dx = atX[next] - x0, dy = atY[next] - y0;
+				const length = Math.sqrt(dx * dx + dy * dy), nx = outX[base + k], ny = outY[base + k];
+				if (!(length > 0)) continue;
+				// The part of the side that the joints leave.
+				let from = 0, to = 1;
+				for (let q = base + sides; q < last && to > from; q += 1) {
+					const d0 = outX[q] * x0 + outY[q] * y0 - outD[q], d1 = d0 + outX[q] * dx + outY[q] * dy;
+					if (d0 > 0 && d1 > 0) to = from;
+					else if (d0 > 0) { const t = d0 / (d0 - d1); if (t > from) from = t; }
+					else if (d1 > 0) { const t = d0 / (d0 - d1); if (t < to) to = t; }
+				}
+				// From one line of the grid to the next.
+				for (let guard = 0; to - from > 1e-9 && guard < 4 * N; guard += 1) {
+					let until = to;
+					if (dx > 1e-12 || dx < -1e-12) {
+						const x = (x0 + from * dx) * PER_H;
+						let line = dx > 0 ? Math.floor(x + 1e-7) + 1 : Math.ceil(x - 1e-7) - 1, t = (line * H - x0) / dx;
+						if (t <= from + 1e-9) { line += dx > 0 ? 1 : -1; t = (line * H - x0) / dx; }
+						if (t < until) until = t;
+					}
+					if (dy > 1e-12 || dy < -1e-12) {
+						const y = (y0 + from * dy) * PER_H;
+						let line = dy > 0 ? Math.floor(y + 1e-7) + 1 : Math.ceil(y - 1e-7) - 1, t = (line * H - y0) / dy;
+						if (t <= from + 1e-9) { line += dy > 0 ? 1 : -1; t = (line * H - y0) / dy; }
+						if (t < until) until = t;
+					}
+					const middle = 0.5 * (from + until), mx = x0 + middle * dx, my = y0 + middle * dy, i = Math.floor(mx * PER_H), j = Math.floor(my * PER_H);
+					if (i >= 0 && i < N && j >= 0 && j < N && fluid[j * N + i]) {
+						const c = j * N + i, heavy = density[c], least = p[c] > 0 ? -p[c] : -Infinity, mid = (i + 0.5) * H, level = (j + 0.5) * H;
+						const ax = x0 + from * dx, ay = y0 + from * dy, bx = x0 + until * dx, by = y0 + until * dy;
+						let qa = heavy * (gx * (ax - mid) + gy * (ay - level)), qm = heavy * (gx * (mx - mid) + gy * (my - level)), qb = heavy * (gx * (bx - mid) + gy * (by - level));
+						if (qa < least) qa = least; if (qm < least) qm = least; if (qb < least) qb = least;
+						const piece = ((until - from) * length) / 6, push = -piece * (qa + 4 * qm + qb);
+						fx += push * nx; fy += push * ny;
+						turn -= piece * (qa * ((ax - cx) * ny - (ay - cy) * nx) + 4 * qm * ((mx - cx) * ny - (my - cy) * nx) + qb * ((bx - cx) * ny - (by - cy) * nx));
+					}
+					from = until;
+				}
+			}
+			buoy[at] = fx; buoy[at + 1] = fy; buoy[at + 2] = turn;
+		}
+	}
+
+	/**
 	 * What the blocks are about to do in this step, before the pressure is solved: the speeds gravity and a pull
 	 * leave them with, the rows, the guess at which of them push, and what follows from that for the system.
 	 */
@@ -2125,6 +2342,27 @@ function build(memory = null) {
 		const { per, free, sweptFrom, sweptCell } = s;
 		let stiff = false;
 		const u = U.value, v = V.value, uOpen = wall.uOpen, vOpen = wall.vOpen;
+		// A joint that turns back to the angle it was made at: a spring on the turn of one block against the other, and a brake on how
+		// fast it changes. No stiffer than a step can follow (a spring a step cannot follow swings up, not down).
+		// (In a chain every joint's spring pulls on two links, and the links between two joints are pulled twice: a quarter of what one
+		// joint alone could follow.)
+		const jointTurn = s.jointTurn, buoy = s.buoy;
+		jointTurn.fill(0, 0, many);
+		if (s.buoyant) buoySolids();
+		for (let j = 0; j < s.joints; j += 1) {
+			if (!(s.jointBend[j] > 0) && !(s.jointDamp[j] > 0)) continue;
+			const a = s.jointA[j], b = s.jointB[j], ca = a < 0 ? 1 : s.cos[a], sa = a < 0 ? 0 : s.sin[a];
+			const cosTurn = s.cos[b] * ca + s.sin[b] * sa, sinTurn = s.sin[b] * ca - s.cos[b] * sa;
+			const sinOff = sinTurn * s.jointCos[j] - cosTurn * s.jointSin[j], cosOff = cosTurn * s.jointCos[j] + sinTurn * s.jointSin[j];
+			const off = cosOff > 0 ? sinOff : sinOff < 0 ? -1 : 1;
+			let least = s.fixed[b] ? Infinity : s.inertia[b];
+			if (a >= 0 && !s.fixed[a] && s.inertia[a] < least) least = s.inertia[a];
+			if (!(least < Infinity)) continue;
+			const spring = Math.min(s.jointBend[j], (0.2 * least) / (dt * dt)), brake = Math.min(s.jointDamp[j], (0.25 * least) / dt);
+			const torque = -spring * off - brake * (s.spin[b] - (a < 0 ? 0 : s.spin[a]));
+			jointTurn[b] += torque;
+			if (a >= 0) jointTurn[a] -= torque;
+		}
 		for (let b = 0; b < many; b += 1) {
 			const k = 3 * b;
 			if (s.fixed[b]) { per[k] = 0; per[k + 1] = 0; per[k + 2] = 0; free[k] = 0; free[k + 1] = 0; free[k + 2] = 0; continue; }
@@ -2146,14 +2384,14 @@ function build(memory = null) {
 			const through = Math.sqrt((s.vx[b] - flowX) ** 2 + (s.vy[b] - flowY) ** 2), round = Math.abs(s.spin[b]) * s.radius[b];
 			const slowed = 1 + dt * s.drag * share * (1 + through / SOLID_DRAG_AT), spun = 1 + dt * s.drag * share * (1 + round / SOLID_DRAG_AT);
 			per[k] = s.perMass[b] / slowed; per[k + 1] = s.perMass[b] / slowed; per[k + 2] = s.perInertia[b] / spun;
-			let ax = s.gx, ay = s.gy, turn = 0;
+			let ax = s.gx + buoy[k] * s.perMass[b], ay = s.gy + buoy[k + 1] * s.perMass[b], turn = (jointTurn[b] + buoy[k + 2]) * s.perInertia[b];
 			if (s.pulled[b]) {
 				// A pull: a spring from the point of the block that is held to where it is pulled, as stiff as lets it follow a finger, and damped so that it does not swing.
 				const cos = s.cos[b], sin = s.sin[b], rx = s.gripX[b] * cos - s.gripY[b] * sin, ry = s.gripX[b] * sin + s.gripY[b] * cos;
 				let fx = 2500 * (s.pullX[b] - s.x[b] - rx) - 100 * (s.vx[b] - s.spin[b] * ry), fy = 2500 * (s.pullY[b] - s.y[b] - ry) - 100 * (s.vy[b] + s.spin[b] * rx);
 				const size = Math.sqrt(fx * fx + fy * fy), most = 100;
 				if (size > most) { fx *= most / size; fy *= most / size; }
-				ax += fx; ay += fy; turn = (rx * fy - ry * fx) * s.mass[b] * s.perInertia[b] - 10 * s.spin[b];
+				ax += fx; ay += fy; turn += (rx * fy - ry * fx) * s.mass[b] * s.perInertia[b] - 10 * s.spin[b];
 			}
 			free[k] = (s.vx[b] + dt * ax + (slowed - 1) * flowX) / slowed; free[k + 1] = (s.vy[b] + dt * ay + (slowed - 1) * flowY) / slowed; free[k + 2] = (s.spin[b] + dt * turn) / spun;
 		}
@@ -2241,11 +2479,13 @@ function build(memory = null) {
 		rowPushes(dt);
 		const mu = s.friction, { rowA, rowB, rowJ, rowGap, rowHeld, rowStuck, rowPush, rowSlide, speed, slides, pairPush, pairSlide } = s;
 		let changed = 0, largest = 0;
-		for (let i = 0; i < rows; i += 1) if (rowHeld[i] && rowPush[i] > largest) largest = rowPush[i];
+		for (let i = 0; i < rows; i += 1) if (rowHeld[i] && s.rowTied[i] === 0 && rowPush[i] > largest) largest = rowPush[i];
 		// A face that touches at two points holds by the friction of both together, however the two share it (that is not determined).
 		for (let i = 0; i < rows; i += 1) if (rowStuck[i]) { const pair = (rowA[i] + 4) * MOST_SOLIDS + rowB[i]; pairPush[pair] = 0; pairSlide[pair] = 0; }
 		for (let i = 0; i < rows; i += 1) if (rowStuck[i]) { const pair = (rowA[i] + 4) * MOST_SOLIDS + rowB[i]; if (rowPush[i] > 0) pairPush[pair] += rowPush[i]; pairSlide[pair] += rowSlide[i]; }
 		for (let i = 0; i < rows; i += 1) {
+			// (A joint's rows stay as they are: they hold whichever way they are pushed.)
+			if (s.rowTied[i] !== 0) continue;
 			if (rowHeld[i]) {
 				const pair = (rowA[i] + 4) * MOST_SOLIDS + rowB[i];
 				if (!last && rowPush[i] < -SOLID_PULLS * largest - 1e-12) { rowHeld[i] = 0; rowStuck[i] = 0; rowPush[i] = 0; rowSlide[i] = 0; changed += 1; }
@@ -2280,7 +2520,8 @@ function build(memory = null) {
 		const { rowA, rowB, rowJ, rowT, rowWant, rowOver, rowAlong, rowStuck, rowPush, rowSlide, per, speed: v, dot, force } = s;
 		if (rows > 0) {
 			rowPushes(dt);
-			for (let i = 0; i < rows; i += 1) if (rowPush[i] < 0) rowPush[i] = 0;
+			const rowTied = s.rowTied;
+			for (let i = 0; i < rows; i += 1) if (rowPush[i] < 0 && rowTied[i] === 0) rowPush[i] = 0;
 			const pushed = s.need, slid = s.mu;
 			pushed.fill(0, 0, rows); slid.fill(0, 0, rows);
 			let first = 0;
@@ -2293,7 +2534,7 @@ function build(memory = null) {
 					// (A held row's push may be taken back, down to none: the friction turns a block, and the row at its other end then has less to hold.)
 					const least = rowPush[i] > 0 ? -rowPush[i] : 0;
 					let next = pushed[i] + (rowWant[i] - parting) * rowOver[i];
-					if (next < least) next = least;
+					if (next < least && rowTied[i] === 0) next = least;
 					let more = next - pushed[i];
 					if (more !== 0) {
 						pushed[i] = next;
@@ -2302,7 +2543,7 @@ function build(memory = null) {
 						const by = Math.abs(rowWant[i] - parting);
 						if (by > most) most = by;
 					}
-					if (rowStuck[i]) continue;
+					if (rowStuck[i] || rowTied[i] !== 0) continue;
 					const bound = mu * ((rowPush[i] > 0 ? rowPush[i] : 0) + pushed[i]);
 					if (!(bound > 0) && slid[i] === 0) continue;
 					let slip = rowT[at + 3] * v[b] + rowT[at + 4] * v[b + 1] + rowT[at + 5] * v[b + 2];
@@ -2323,7 +2564,7 @@ function build(memory = null) {
 			const slides = s.slides;
 			for (let i = 0; i < rows; i += 1) {
 				rowPush[i] += pushed[i];
-				if (rowStuck[i]) continue;
+				if (rowStuck[i] || rowTied[i] !== 0) continue;
 				rowSlide[i] = slid[i];
 				if (rowPush[i] > 0) slides[(rowA[i] + 4) * MOST_SOLIDS + rowB[i]] = Math.abs(slid[i]) >= 0.98 * mu * rowPush[i] ? 1 : 0;
 			}
@@ -2360,6 +2601,66 @@ function build(memory = null) {
 	}
 
 	/**
+	 * Draws the two points of every pin together again. The rows hold a joint's two points at one speed, which keeps them together
+	 * to the first order of the step: a turn leaves them apart by half the turn squared times the arm (a quarter of a millimetre
+	 * a step for a link that whips round at 50 rad/s). Here the blocks are moved, not sped up, by what closes the gap, each by its
+	 * share of the inertia: rounds over the joints until none is more than a hundredth of a millimetre apart, twelve at most. (A speed
+	 * that closed the gap instead would stay with the blocks.)
+	 *   Nothing keeps two links of a strand from folding on one another (they do not touch as other blocks do). A stop on the bend
+	 * was tried twice and taken out again: as a spring it was more than a step could follow once it was stiff enough to carry a
+	 * heap of links, and as a turn back to the stop made here it fought the rows that carry the heap, which then never lay
+	 * still (190 mm/s, for good). A heap without a stop lies still, bent up to some 150 degrees.
+	 */
+	function drawJoints() {
+		const s = solids;
+		for (let round = 0; round < 12; round += 1) {
+			let apart = 0;
+			for (let j = 0; j < s.joints; j += 1) {
+				const a = s.jointA[j], b = s.jointB[j], freeA = a >= 0 && s.fixed[a] === 0, freeB = s.fixed[b] === 0;
+				if (!freeA && !freeB) continue;
+				const rbx = s.jointBX[j] * s.cos[b] - s.jointBY[j] * s.sin[b], rby = s.jointBX[j] * s.sin[b] + s.jointBY[j] * s.cos[b];
+				let rax = 0, ray = 0, ax = s.jointAX[j], ay = s.jointAY[j];
+				if (a >= 0) { rax = s.jointAX[j] * s.cos[a] - s.jointAY[j] * s.sin[a]; ray = s.jointAX[j] * s.sin[a] + s.jointAY[j] * s.cos[a]; ax = s.x[a] + rax; ay = s.y[a] + ray; }
+				const ex = s.x[b] + rbx - ax, ey = s.y[b] + rby - ay;
+				if (ex * ex + ey * ey > apart) apart = ex * ex + ey * ey;
+				if (ex * ex + ey * ey < 1e-20) continue;
+				const ma = freeA ? s.perMass[a] : 0, ia = freeA ? s.perInertia[a] : 0, mb = freeB ? s.perMass[b] : 0, ib = freeB ? s.perInertia[b] : 0;
+				const k11 = ma + mb + ia * ray * ray + ib * rby * rby, k12 = -ia * rax * ray - ib * rbx * rby, k22 = ma + mb + ia * rax * rax + ib * rbx * rbx, det = k11 * k22 - k12 * k12;
+				if (!(det > 0)) continue;
+				const px = -(k22 * ex - k12 * ey) / det, py = -(k11 * ey - k12 * ex) / det;
+				if (freeB) {
+					s.x[b] += mb * px; s.y[b] += mb * py;
+					const t = 0.5 * ib * (rbx * py - rby * px), scale = 1 / (1 + t * t), cos = ((1 - t * t) * s.cos[b] - 2 * t * s.sin[b]) * scale, sin = (2 * t * s.cos[b] + (1 - t * t) * s.sin[b]) * scale, length = Math.sqrt(cos * cos + sin * sin);
+					s.cos[b] = cos / length; s.sin[b] = sin / length;
+				}
+				if (freeA) {
+					s.x[a] -= ma * px; s.y[a] -= ma * py;
+					const t = -0.5 * ia * (rax * py - ray * px), scale = 1 / (1 + t * t), cos = ((1 - t * t) * s.cos[a] - 2 * t * s.sin[a]) * scale, sin = (2 * t * s.cos[a] + (1 - t * t) * s.sin[a]) * scale, length = Math.sqrt(cos * cos + sin * sin);
+					s.cos[a] = cos / length; s.sin[a] = sin / length;
+				}
+			}
+			// (Kept in the box as they go: a link that the wall stops takes the others with it, not the other way round.)
+			for (let b = 0; b < s.count; b += 1) {
+				if (s.fixed[b]) continue;
+				placeSolid(b);
+				let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+				for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) { if (s.atX[k] < x0) x0 = s.atX[k]; if (s.atX[k] > x1) x1 = s.atX[k]; if (s.atY[k] < y0) y0 = s.atY[k]; if (s.atY[k] > y1) y1 = s.atY[k]; }
+				if (x0 < 0) { s.x[b] -= x0; if (x0 * x0 > apart) apart = x0 * x0; } else if (x1 > SIZE) { s.x[b] -= x1 - SIZE; if ((x1 - SIZE) * (x1 - SIZE) > apart) apart = (x1 - SIZE) * (x1 - SIZE); }
+				if (y0 < 0) { s.y[b] -= y0; if (y0 * y0 > apart) apart = y0 * y0; } else if (y1 > SIZE) { s.y[b] -= y1 - SIZE; if ((y1 - SIZE) * (y1 - SIZE) > apart) apart = (y1 - SIZE) * (y1 - SIZE); }
+			}
+			if (apart < 1e-10) break;
+		}
+		for (let j = 0; j < s.joints; j += 1) {
+			const a = s.jointA[j], b = s.jointB[j];
+			const bx = s.x[b] + s.jointBX[j] * s.cos[b] - s.jointBY[j] * s.sin[b], by = s.y[b] + s.jointBX[j] * s.sin[b] + s.jointBY[j] * s.cos[b];
+			const ax = a < 0 ? s.jointAX[j] : s.x[a] + s.jointAX[j] * s.cos[a] - s.jointAY[j] * s.sin[a], ay = a < 0 ? s.jointAY[j] : s.y[a] + s.jointAX[j] * s.sin[a] + s.jointAY[j] * s.cos[a];
+			s.jointX[j] = 0.5 * (ax + bx); s.jointY[j] = 0.5 * (ay + by); s.jointOff[j] = Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+			if (s.fixed[b] === 0) placeSolid(b);
+			if (a >= 0 && s.fixed[a] === 0) placeSolid(a);
+		}
+	}
+
+	/**
 	 * Moves the blocks by their speeds times `dt`; the turn is the wheel's rational rotation (`turnWheel`). A block
 	 * that the rows have not kept in the box is put back in it, and loses what speed took it out.
 	 */
@@ -2371,6 +2672,11 @@ function build(memory = null) {
 			const t = 0.5 * s.spin[b] * dt, scale = 1 / (1 + t * t);
 			const cos = ((1 - t * t) * s.cos[b] - 2 * t * s.sin[b]) * scale, sin = (2 * t * s.cos[b] + (1 - t * t) * s.sin[b]) * scale, length = Math.sqrt(cos * cos + sin * sin);
 			s.cos[b] = cos / length; s.sin[b] = sin / length; s.turned[b] += s.spin[b] * dt;
+		}
+		// (Record 71: the joints' points are drawn together before the blocks are kept in the box, so that what that moves is kept in too.)
+		if (s.joints > 0) drawJoints();
+		for (let b = 0; b < s.count; b += 1) {
+			if (s.fixed[b]) continue;
 			placeSolid(b);
 			let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
 			for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) { if (s.atX[k] < x0) x0 = s.atX[k]; if (s.atX[k] > x1) x1 = s.atX[k]; if (s.atY[k] < y0) y0 = s.atY[k]; if (s.atY[k] > y1) y1 = s.atY[k]; }
@@ -2477,9 +2783,11 @@ function build(memory = null) {
 		const s = solids;
 		s.on = false; s.count = 0; s.laid = 0; s.faces = 0; s.shut = 0; s.rows = 0; s.held = 0; s.stiff = false; s.i0 = 0; s.i1 = -1; s.j0 = 0; s.j1 = -1;
 		s.rounds = 0; s.settled = 0; s.spilt = 0; s.vented = 0; s.deepest = 0; s.deepestNow = 0; s.gx = 0; s.gy = 0;
+		s.joints = 0; s.sealed = 0; s.tied.fill(0); s.cuts.fill(0);
 		s.closed.fill(0); s.first.fill(0); s.most.fill(-1); s.mostBy.fill(0); s.partBy.fill(0); s.partFirst.fill(0); s.shutMark.fill(0);
 		s.covered.fill(0); s.reach.fill(1); s.mark.fill(1); s.lifted.fill(0); s.sweptFrom.fill(0); s.faceFrom.fill(0);
-		s.force.fill(0); s.struck.fill(0); s.speed.fill(0); s.dot.fill(0); s.pulled.fill(0); s.fixed.fill(0); s.slides.fill(0);
+		s.force.fill(0); s.struck.fill(0); s.speed.fill(0); s.dot.fill(0); s.pulled.fill(0); s.fixed.fill(0); s.slides.fill(0); s.buoy.fill(0);
+		s.buoyant = options.solidBuoyancy !== false;
 		s.friction = Math.max(0, Number(options.solidFriction) || 0); s.drag = Math.max(0, Number(options.solidDrag) || 0);
 	}
 
@@ -2600,13 +2908,25 @@ function build(memory = null) {
 		for (let b = at + 1; b < s.count; b += 1) copySolid(b, b - 1);
 		s.count -= 1; s.on = s.count > 0;
 		s.rows = 0; s.held = 0; s.slides.fill(0);
+		// The joints that held the block go with it; the others follow their blocks to their new places.
+		let kept = 0;
+		for (let j = 0; j < s.joints; j += 1) {
+			if (s.jointA[j] === at || s.jointB[j] === at) continue;
+			for (const key of ['jointA', 'jointB', 'jointAX', 'jointAY', 'jointBX', 'jointBY', 'jointSeal', 'jointBend', 'jointDamp', 'jointCos', 'jointSin']) s[key][kept] = s[key][j];
+			if (s.jointA[kept] > at) s.jointA[kept] -= 1;
+			if (s.jointB[kept] > at) s.jointB[kept] -= 1;
+			kept += 1;
+		}
+		s.joints = kept;
+		tieSolids();
 	}
 
 	/** Takes every block out and puts these in (see the handle). */
-	function setSolids(list) {
+	function setSolids(list, joints) {
 		const s = solids;
 		raiseSolids();
 		s.count = 0; s.on = false; s.rows = 0; s.held = 0; s.slides.fill(0);
+		s.joints = 0; s.sealed = 0; s.tied.fill(0); s.cuts.fill(0);
 		if (list === null || list === undefined || list === false) return;
 		if (!Array.isArray(list)) throw new Error('blocks are given as a list');
 		if (list.length > MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks`);
@@ -2618,7 +2938,71 @@ function build(memory = null) {
 			s.count += 1;
 		}
 		s.on = true;
+		if (joints !== null && joints !== undefined) joinSolids(joints);
 		keepOutOfSolids(2);
+	}
+
+	/** Which blocks the joints hold together, and how many joints lay their two blocks as one bent bar. */
+	function tieSolids() {
+		const s = solids;
+		s.tied.fill(0); s.sealed = 0;
+		for (let j = 0; j < s.joints; j += 1) {
+			if (s.jointSeal[j] !== 0) s.sealed += 1;
+			if (s.jointA[j] >= 0) { s.tied[s.jointA[j] * MOST_SOLIDS + s.jointB[j]] = 1; s.tied[s.jointB[j] * MOST_SOLIDS + s.jointA[j]] = 1; }
+		}
+		if (s.sealed === 0) s.cuts.fill(0);
+	}
+
+	/** Adds joints between the blocks as they stand (see the handle): each holds the point of the two blocks that lies at `x`, `y` now. */
+	function joinSolids(list) {
+		const s = solids;
+		if (!Array.isArray(list)) throw new Error('joints are given as a list');
+		for (const spec of list) {
+			if (spec === null || typeof spec !== 'object') throw new Error('a joint is given as { a, b, x, y }');
+			if (s.joints >= MOST_JOINTS) throw new Error(`a box holds at most ${MOST_JOINTS} joints`);
+			const b = Math.round(Number(spec.b)), a = spec.a === null || spec.a === undefined ? -1 : Math.round(Number(spec.a));
+			const px = Number(spec.x), py = Number(spec.y);
+			if (!(b >= 0 && b < s.count) || !(a >= -1 && a < s.count) || a === b) throw new Error('a joint holds two blocks of the box together, or one to a place in it');
+			if (!Number.isFinite(px + py)) throw new Error('a joint needs x and y in metres');
+			const j = s.joints;
+			s.jointA[j] = a; s.jointB[j] = b;
+			const bx = px - s.x[b], by = py - s.y[b];
+			s.jointBX[j] = bx * s.cos[b] + by * s.sin[b]; s.jointBY[j] = by * s.cos[b] - bx * s.sin[b];
+			if (a < 0) { s.jointAX[j] = px; s.jointAY[j] = py; s.jointCos[j] = s.cos[b]; s.jointSin[j] = s.sin[b]; }
+			else {
+				const ax = px - s.x[a], ay = py - s.y[a];
+				s.jointAX[j] = ax * s.cos[a] + ay * s.sin[a]; s.jointAY[j] = ay * s.cos[a] - ax * s.sin[a];
+				s.jointCos[j] = s.cos[b] * s.cos[a] + s.sin[b] * s.sin[a]; s.jointSin[j] = s.sin[b] * s.cos[a] - s.cos[b] * s.sin[a];
+			}
+			s.jointSeal[j] = spec.seal && a >= 0 ? 1 : 0;
+			s.jointBend[j] = Math.max(0, Number(spec.bend) || 0); s.jointDamp[j] = Math.max(0, Number(spec.damp) || 0);
+			s.jointX[j] = px; s.jointY[j] = py; s.jointOff[j] = 0;
+			s.joints = j + 1;
+		}
+		tieSolids();
+	}
+
+	/**
+	 * A strand (record 71): what `set` takes for a soft line through the `points`, its pins. Every stretch between two pins is a link, a
+	 * box as thick as the strand that reaches half a thickness past either pin; joints hold the links together at the pins, sealed, and
+	 * turn back to the line as it was drawn by `bend`. `pins`: whether the first and the last point are held to the box. `first`: the
+	 * place the first link will have among the blocks.
+	 */
+	function strandOf(spec) {
+		if (spec === null || typeof spec !== 'object' || !Array.isArray(spec.points) || spec.points.length < 2) throw new Error('a strand is given as { points: [[x, y], ...] } with two points or more');
+		const thick = Math.max(1.5 * H, Number(spec.thickness) || 0), density = Number(spec.density) || 1100, first = Math.round(Number(spec.first) || 0);
+		const bend = Math.max(0, Number(spec.bend) || 0), damp = Math.max(0, Number(spec.damp) || 0), pins = Array.isArray(spec.pins) ? spec.pins : [true, true];
+		const blocks = [], joints = [], half = 0.5 * thick;
+		for (let k = 0; k + 1 < spec.points.length; k += 1) {
+			const [x0, y0] = spec.points[k].map(Number), [x1, y1] = spec.points[k + 1].map(Number), length = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2);
+			if (!(length > 0.5 * H)) throw new Error('a strand\'s points lie at least half a cell apart');
+			const reach = 0.5 * length + half;
+			blocks.push({ corners: [[-reach, -half], [reach, -half], [reach, half], [-reach, half]], x: 0.5 * (x0 + x1), y: 0.5 * (y0 + y1), direction: [x1 - x0, y1 - y0], density });
+			if (k > 0) joints.push({ a: first + k - 1, b: first + k, x: x0, y: y0, seal: true, bend, damp });
+		}
+		if (pins[0]) joints.push({ a: null, b: first, x: Number(spec.points[0][0]), y: Number(spec.points[0][1]) });
+		if (pins[1]) joints.push({ a: null, b: first + blocks.length - 1, x: Number(spec.points.at(-1)[0]), y: Number(spec.points.at(-1)[1]) });
+		return { blocks, joints };
 	}
 
 	/** Pulls a block by one of its points towards a place in the box, as a finger would (see the handle); `null` lets it go. */
@@ -2648,12 +3032,448 @@ function build(memory = null) {
 			blocks.push({
 				x: s.x[b], y: s.y[b], cos: s.cos[b], sin: s.sin[b], vx: s.vx[b], vy: s.vy[b], spin: s.spin[b], turned: s.turned[b], corners,
 				fixed: s.fixed[b] === 1, pulled: s.pulled[b] === 1, density: s.density[b], area: s.area[b], mass: s.mass[b], inertia: s.inertia[b], radius: s.radius[b],
-				force: [s.force[3 * b], s.force[3 * b + 1], s.force[3 * b + 2]], struck: [s.struck[3 * b], s.struck[3 * b + 1], s.struck[3 * b + 2]]
+				force: [s.force[3 * b], s.force[3 * b + 1], s.force[3 * b + 2]], buoyed: [s.buoy[3 * b], s.buoy[3 * b + 1], s.buoy[3 * b + 2]], struck: [s.struck[3 * b], s.struck[3 * b + 1], s.struck[3 * b + 2]]
 			});
 		}
 		const touching = [];
-		for (let i = 0; i < s.rows; i += 1) if (s.rowHeld[i]) touching.push({ a: s.rowA[i] < 0 ? -1 : s.rowA[i], wall: s.rowA[i] < 0 ? -1 - s.rowA[i] : -1, b: s.rowB[i], x: s.rowX[i], y: s.rowY[i], gap: s.rowGap[i], push: s.rowPush[i], slide: s.rowSlide[i], stuck: s.rowStuck[i] === 1 });
-		return { blocks, touching, rows: s.rows, held: s.held, rounds: s.rounds, settled: s.settled, spilt: s.spilt, vented: s.vented, deepest: s.deepest, deepestNow: s.deepestNow, film: SOLID_FILM, friction: s.friction, drag: s.drag };
+		for (let i = 0; i < s.rows; i += 1) if (s.rowHeld[i] && s.rowTied[i] === 0) touching.push({ a: s.rowA[i] < 0 ? -1 : s.rowA[i], wall: s.rowA[i] < 0 ? -1 - s.rowA[i] : -1, b: s.rowB[i], x: s.rowX[i], y: s.rowY[i], gap: s.rowGap[i], push: s.rowPush[i], slide: s.rowSlide[i], stuck: s.rowStuck[i] === 1 });
+		const joints = [];
+		for (let j = 0; j < s.joints; j += 1) joints.push({ a: s.jointA[j], b: s.jointB[j], x: s.jointX[j], y: s.jointY[j], off: s.jointOff[j], sealed: s.jointSeal[j] === 1 });
+		return { blocks, touching, joints, rows: s.rows, held: s.held, rounds: s.rounds, settled: s.settled, spilt: s.spilt, vented: s.vented, deepest: s.deepest, deepestNow: s.deepestNow, film: SOLID_FILM, friction: s.friction, drag: s.drag };
+	}
+
+	/**
+	 * Grains (ledger record 70): a kind that can come to rest. Sand is a liquid to everything above: it has particles, a
+	 * density and a pressure, and the pressure keeps it from being squeezed. What makes it sand is a shear stress that it
+	 * carries on top of that, as much as friction allows: the pressure on it (less the pressure of the liquid in its
+	 * pores) times `options.grainFriction`. Raising a liquid's viscosity does not do this (record 35-4): a viscous stress
+	 * answers how fast the liquid is sheared, and falls to nothing as the pile slows; a pile needs a stress that stays
+	 * while nothing moves.
+	 *   The stress lives on the grid, where the viscous stress does: half the difference of the two normal stresses in
+	 * the cells (`a`), the shear at the cells' corners (`b`), walls included, where the sand rubs on the box. It is found
+	 * the way the pressure's partner would be in a solve for both (Uzawa's iteration), a little in every step and kept
+	 * from step to step: after the pressure, wherever the sand would still be sheared the stress grows against that
+	 * shearing (`grainStiffness`), and is then cut back to what friction allows. A pile that the stress holds within
+	 * that limit everywhere is at rest for good, with a slope; where the limit is reached the sand gives way and flows,
+	 * rubbed by exactly that much.
+	 *   Until the stress has found the balance, the sand it holds within the limit would creep with what is left of the
+	 * shearing. It does not: cells of sand that have not given way are joined into groups through their faces, and a
+	 * group moves as one stiff piece, or not at all when it sticks to the box (Zhu and Bridson 2005 join cells this way,
+	 * but by a test of one step, which finds every pile at rest; the stress kept from step to step is what tells a pile
+	 * that holds from one that is about to slide). The grains of a group that lies still are not pushed about by the
+	 * spacing of the particles (`separate`), and its cells ask for no change of their filling.
+	 *   Sand and a liquid share one velocity: the sand sinks through water grain by grain (the slip, `driftSeconds`) and
+	 * lies under it as a bed that the water does not seep through. Not with the round wall, a bag or an atmosphere.
+	 */
+	const grainKind = new Uint8Array(MOST_KINDS);
+	/** A round that changes no stress by this much (Pa) is the last of its step. */
+	const GRAIN_QUIET = 0.05;
+	const grainCells = () => new Float64Array(N * N), grainCorners = () => new Float64Array((N + 1) * (N + 1));
+	const grains = {
+		on: false,
+		/** Per cell: the grains' share of what fills it; whether it is a cell of sand; the pressure of the liquid in its pores (Pa), the level that liquid stands at and its density; the most shear the cell holds (Pa). */
+		amount: grainCells(), share: grainCells(), sand: new Uint8Array(N * N), pore: grainCells(), head: grainCells(), thin: grainCells(), limit: grainCells(),
+		/** Per cell: half the difference of its normal stresses (Pa), that before the round, whether it gave way. */
+		a: grainCells(), aWas: grainCells(), yields: new Uint8Array(N * N),
+		/** Per corner of the grid: the shear stress (Pa), that before the round and the most it holds; whether the corner carries one (1: among the cells, three of the four around it sand; 2: on a wall, between two); whether it was cut back in the last round (on a wall: slides there). */
+		b: grainCorners(), bWas: grainCorners(), hold: grainCorners(), live: new Uint8Array((N + 1) * (N + 1)), slides: new Uint8Array((N + 1) * (N + 1)),
+		/** The groups of cells that have not given way: each cell's group (from 1), the cells in the order they were found, and whether a cell's group lies still. */
+		group: new Int32Array(N * N), found: new Int32Array(N * N), still: new Uint8Array(N * N),
+		/** The cells of sand lie within these columns and rows. */
+		i0: 0, i1: -1, j0: 0, j1: -1,
+		/** Counts of the last step: cells of sand, those that gave way, groups, cells in groups that lie still, groups that move as a piece. */
+		cells: 0, yielding: 0, groups: 0, resting: 0, moving: 0, rounds: 0
+	};
+
+	/** The grains' share of what fills each cell, as the particles lie (the weights of `scatter`). */
+	function weighGrains() {
+		const { x, y, kind } = particles, n = particles.n, amount = grains.amount, share = grains.share, fill = cells.fill, part = 1 / PER_CELL;
+		amount.fill(0);
+		for (let p = 0; p < n; p += 1) {
+			if (grainKind[kind[p]] === 0) continue;
+			const hx = x[p] * PER_H - 0.5, hy = y[p] * PER_H - 0.5, hi = Math.floor(hx), hj = Math.floor(hy), tx = hx - hi, ty = hy - hj;
+			const c0 = hi < 0 ? 0 : hi, c1 = hi + 1 > N - 1 ? N - 1 : hi + 1, r0 = (hj < 0 ? 0 : hj) * N, r1 = (hj + 1 > N - 1 ? N - 1 : hj + 1) * N;
+			amount[r0 + c0] += (1 - tx) * (1 - ty) * part; amount[r0 + c1] += tx * (1 - ty) * part;
+			amount[r1 + c0] += (1 - tx) * ty * part; amount[r1 + c1] += tx * ty * part;
+		}
+		for (let c = 0; c < N * N; c += 1) share[c] = fill[c] > 0 ? amount[c] / fill[c] : 0;
+	}
+
+	/**
+	 * Sand that lay still in the last step asks for no change of its filling: its grains are where they came to rest,
+	 * not where a liquid's would be spread, and a pull towards an even filling would stir the pile for ever.
+	 */
+	function easeGrains() {
+		const { fill, mass } = cells, { still, share } = grains, least = options.grainShare;
+		for (let j = grains.j0; j <= grains.j1; j += 1) {
+			for (let i = grains.i0; i <= grains.i1; i += 1) {
+				const c = j * N + i;
+				if (still[c] === 0 || share[c] < least || !(fill[c] > 0.9)) continue;
+				mass[c] /= fill[c]; fill[c] = 1;
+			}
+		}
+	}
+
+	/** Which cells are sand in this step, and which corners carry a shear stress; what no longer does lets its stress go. */
+	function markGrains() {
+		const g = grains, { sand, share, a, b, live, still } = g, fluid = cells.fluid, least = options.grainShare, W = N + 1;
+		let i0 = N, i1 = -1, j0 = N, j1 = -1, count = 0;
+		for (let j = 0; j < N; j += 1) {
+			for (let i = 0; i < N; i += 1) {
+				const c = j * N + i;
+				if (fluid[c] !== 0 && share[c] >= least) {
+					sand[c] = 1; count += 1;
+					if (i < i0) i0 = i; if (i > i1) i1 = i; if (j < j0) j0 = j; if (j > j1) j1 = j;
+				} else { sand[c] = 0; a[c] = 0; still[c] = 0; }
+			}
+		}
+		g.cells = count; g.i0 = i0; g.i1 = i1; g.j0 = j0; g.j1 = j1;
+		for (let j = 0; j <= N; j += 1) {
+			for (let i = 0; i <= N; i += 1) {
+				const k = j * W + i;
+				let kind = 0;
+				// (Among the cells: three of the four around it are sand. The corner at the foot of a step in a heap's slope lies in the sand, and
+				// carries the shear that keeps the step from spreading; left without, every step gave way and the slope crept.)
+				if (i > 0 && i < N && j > 0 && j < N) { if (sand[(j - 1) * N + i - 1] + sand[(j - 1) * N + i] + sand[j * N + i - 1] + sand[j * N + i] >= 3) kind = 1; }
+				else if (j === 0 && i > 0 && i < N) { if (sand[i - 1] && sand[i]) kind = 2; }
+				else if (j === N && i > 0 && i < N) { if (sand[(N - 1) * N + i - 1] && sand[(N - 1) * N + i]) kind = 2; }
+				else if (i === 0 && j > 0 && j < N) { if (sand[(j - 1) * N] && sand[j * N]) kind = 2; }
+				else if (i === N && j > 0 && j < N) { if (sand[(j - 1) * N + N - 1] && sand[j * N + N - 1]) kind = 2; }
+				live[k] = kind;
+				if (kind === 0) b[k] = 0;
+			}
+		}
+	}
+
+	/**
+	 * What the stress does to the faces' velocities in a step: `whole`, the stress as it stands (at the start of the
+	 * step, with gravity); otherwise only what a round has just changed of it (after the pressure).
+	 */
+	function grainsToFaces(dt, whole) {
+		const g = grains, { sand, a, aWas, b, bWas } = g, u = U.value, v = V.value, W = N + 1;
+		const uOpen = wall.uOpen, vOpen = wall.vOpen;
+		const i0 = Math.max(1, g.i0), i1 = Math.min(N - 1, g.i1 + 1), j0 = Math.max(1, g.j0), j1 = Math.min(N - 1, g.j1 + 1);
+		for (let j = g.j0; j <= g.j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const k = j * W + i, left = j * N + i - 1, right = left + 1;
+				if ((sand[left] === 0 && sand[right] === 0) || !(U.volume[k] > 0) || !(uOpen[k] > 0)) continue;
+				const pull = whole ? a[right] - a[left] + b[k + W] - b[k] : a[right] - aWas[right] - a[left] + aWas[left] + b[k + W] - bWas[k + W] - b[k] + bWas[k];
+				if (pull !== 0) u[k] += (dt * pull * U.volume[k]) / (U.mass[k] * H);
+			}
+		}
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = g.i0; i <= g.i1; i += 1) {
+				const k = j * N + i, below = k - N, corner = j * W + i;
+				if ((sand[below] === 0 && sand[k] === 0) || !(V.volume[k] > 0) || !(vOpen[k] > 0)) continue;
+				const pull = whole ? a[below] - a[k] + b[corner + 1] - b[corner] : a[below] - aWas[below] - a[k] + aWas[k] + b[corner + 1] - bWas[corner + 1] - b[corner] + bWas[corner];
+				if (pull !== 0) v[k] += (dt * pull * V.volume[k]) / (V.mass[k] * H);
+			}
+		}
+	}
+
+	/**
+	 * The pressure of the liquid in the sand's pores: friction comes from what presses grain on grain, and under water
+	 * that is the pressure less the water's. The water in the pores stands as high as the liquid that touches the sand
+	 * stands: every cell of liquid beside the sand gives a level (the liquid's surface above it, or what the liquids
+	 * above it weigh as much of its own kind), the levels are passed on through the sand from cell to cell, the highest winning, and a cell's
+	 * pores carry the weight of that liquid from the level down to the cell. Looked up straight above the cell only, a
+	 * bank of sand beside water counted as dry: the water's pressure on its face held it up, and it stood as a cliff.
+	 */
+	function porePressure(gx, gy) {
+		const g = grains, { sand, pore, head, thin } = g, { fluid, density, distance } = cells;
+		const pull = Math.sqrt(gx * gx + gy * gy);
+		const { i0, i1, j0, j1 } = g;
+		for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; pore[c] = 0; head[c] = -Infinity; thin[c] = 0; }
+		if (!(pull > 0)) return;
+		const ux = (-gx / pull) * H, uy = (-gy / pull) * H;
+		let wet = false;
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const c = j * N + i;
+				if (sand[c] === 0) continue;
+				for (let side = 0; side < 4; side += 1) {
+					const oi = side === 0 ? i - 1 : side === 1 ? i + 1 : i, oj = side === 2 ? j - 1 : side === 3 ? j + 1 : j;
+					if (oi < 0 || oi >= N || oj < 0 || oj >= N) continue;
+					const o = oj * N + oi;
+					if (fluid[o] === 0 || sand[o] !== 0 || !(density[o] > 0)) continue;
+					// The liquid's own weight above that cell, up to its surface: not its pressure, which also carries what the flow
+					// presses with (where a slide of sand met the water, that pressure stood for a level far above the surface, and
+					// with it the whole bank counted as afloat and ran out flat).
+					let weight = 0, at = o, px = oi + 0.5, py = oj + 0.5;
+					for (let far = 0; far < 2 * N; far += 1) {
+						px -= gx / pull; py -= gy / pull;
+						const next = px < 0 || py < 0 || px >= N || py >= N ? -1 : Math.floor(py) * N + Math.floor(px);
+						if (next < 0 || fluid[next] === 0) { weight += density[at] * Math.min(1, Math.max(0, -distance[at])); break; }
+						if (sand[next] !== 0) { weight += density[at]; continue; }
+						weight += 0.5 * (density[at] + density[next]); at = next;
+					}
+					const level = (weight * H) / density[o] + (oi + 0.5) * ux + (oj + 0.5) * uy;
+					if (level > head[c]) { head[c] = level; thin[c] = density[o]; wet = true; }
+				}
+			}
+		}
+		if (!wet) return;
+		for (let pass = 0; pass < 2; pass += 1) {
+			for (let j = j0; j <= j1; j += 1) {
+				for (let i = i0; i <= i1; i += 1) {
+					const c = j * N + i;
+					if (sand[c] === 0) continue;
+					if (i > i0 && sand[c - 1] !== 0 && head[c - 1] > head[c]) { head[c] = head[c - 1]; thin[c] = thin[c - 1]; }
+					if (j > j0 && sand[c - N] !== 0 && head[c - N] > head[c]) { head[c] = head[c - N]; thin[c] = thin[c - N]; }
+				}
+			}
+			for (let j = j1; j >= j0; j -= 1) {
+				for (let i = i1; i >= i0; i -= 1) {
+					const c = j * N + i;
+					if (sand[c] === 0) continue;
+					if (i < i1 && sand[c + 1] !== 0 && head[c + 1] > head[c]) { head[c] = head[c + 1]; thin[c] = thin[c + 1]; }
+					if (j < j1 && sand[c + N] !== 0 && head[c + N] > head[c]) { head[c] = head[c + N]; thin[c] = thin[c + N]; }
+				}
+			}
+		}
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const c = j * N + i;
+				if (sand[c] === 0 || head[c] === -Infinity) continue;
+				const under = head[c] - ((i + 0.5) * ux + (j + 0.5) * uy);
+				if (under > 0) pore[c] = thin[c] * pull * under;
+			}
+		}
+	}
+
+	/** After the pressure: the stress grows against what shearing is left, is cut back to what friction allows, and the sand that it holds is made to move in stiff pieces. */
+	function settleGrains(dt, gx, gy) {
+		const g = grains, { sand, limit, pore, a, aWas, hold, yields, b, bWas, live, slides, group, found, still } = g;
+		const { p, fluid, density } = cells, u = U.value, v = V.value, W = N + 1;
+		g.yielding = 0; g.groups = 0; g.resting = 0; g.moving = 0;
+		if (g.cells === 0) return;
+		const { i0, i1, j0, j1 } = g;
+		const mu = options.grainFriction, sticks = options.grainCohesion, wallMu = options.grainWall;
+		// (A corner's stress answers the mean of the four cells around it; on a wall, of the two.)
+		const stiff = (options.grainStiffness * H * H) / (4 * dt), perTwoH = 1 / (2 * H);
+		porePressure(gx, gy);
+		for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; limit[c] = sand[c] !== 0 ? mu * Math.max(0, p[c] - pore[c]) + sticks : 0; }
+		const n0 = j0, n1 = j1 + 1, m0 = i0, m1 = i1 + 1;
+		// (So many rounds in an update's time, shared out over its steps; and no more once a round changes nothing: a heap at rest takes one.)
+		const rounds = Math.max(2, Math.min(options.grainRounds, Math.round((options.grainRounds * dt) / MACRO)));
+		g.rounds = 0;
+		for (let round = 0; round < rounds; round += 1) {
+			let changed = 0;
+			for (let j = j0; j <= j1; j += 1) {
+				for (let i = i0; i <= i1; i += 1) {
+					const c = j * N + i;
+					aWas[c] = a[c];
+					if (sand[c] === 0) continue;
+					const k = j * W + i;
+					a[c] += stiff * density[c] * (u[k + 1] - u[k] - v[c + N] + v[c]) * perTwoH;
+				}
+			}
+			for (let j = n0; j <= n1; j += 1) {
+				for (let i = m0; i <= m1; i += 1) {
+					const k = j * W + i;
+					bWas[k] = b[k];
+					if (live[k] === 0) continue;
+					if (live[k] === 1) {
+						const c = j * N + i, among = sand[c - N - 1] + sand[c - N] + sand[c - 1] + sand[c];
+						const heavy = (sand[c - N - 1] * density[c - N - 1] + sand[c - N] * density[c - N] + sand[c - 1] * density[c - 1] + sand[c] * density[c]) / among;
+						b[k] += stiff * heavy * (u[k] - u[k - W] + v[j * N + i] - v[j * N + i - 1]) * perTwoH;
+					} else if (j === 0) b[k] += stiff * 0.5 * (density[i - 1] + density[i]) * 2 * u[i] * perTwoH;
+					else if (j === N) b[k] -= stiff * 0.5 * (density[(N - 1) * N + i - 1] + density[(N - 1) * N + i]) * 2 * u[(N - 1) * W + i] * perTwoH;
+					else if (i === 0) b[k] += stiff * 0.5 * (density[(j - 1) * N] + density[j * N]) * 2 * v[j * N] * perTwoH;
+					else b[k] -= stiff * 0.5 * (density[(j - 1) * N + N - 1] + density[j * N + N - 1]) * 2 * v[j * N + N - 1] * perTwoH;
+				}
+			}
+			// Cut back to what friction allows, each stress where it lives. A corner holds what the mean pressure of the cells around
+			// it gives, against its own shear and the mean of those cells' stress. A cell holds the more of what its own pressure
+			// gives and what its corners hold on the mean: at the top of a heap the cell's centre lies at the surface, where the
+			// pressure is nothing, while its lower corners lie half a cell down and carry the shear that keeps the slope; measured
+			// by its own pressure alone such a cell gave way at every slope, and the heap crept flat.
+			for (let j = n0; j <= n1; j += 1) {
+				for (let i = m0; i <= m1; i += 1) {
+					const k = j * W + i;
+					slides[k] = 0; hold[k] = 0;
+					if (live[k] === 0) continue;
+					if (live[k] === 1) {
+						const c = j * N + i;
+						const most = 0.25 * (limit[c - N - 1] + limit[c - N] + limit[c - 1] + limit[c]), normal = 0.25 * (a[c - N - 1] + a[c - N] + a[c - 1] + a[c]);
+						const size2 = b[k] * b[k] + normal * normal;
+						hold[k] = most;
+						if (size2 > most * most) { b[k] *= most > 0 ? most / Math.sqrt(size2) : 0; slides[k] = 1; }
+						continue;
+					}
+					// On a wall: the two cells that touch it there, and no more than the wall's own friction holds.
+					const one = j === 0 ? i - 1 : j === N ? (N - 1) * N + i - 1 : i === 0 ? (j - 1) * N : (j - 1) * N + N - 1;
+					const two = j === 0 || j === N ? one + 1 : one + N;
+					const most = wallMu * 0.5 * (Math.max(0, p[one] - pore[one]) + Math.max(0, p[two] - pore[two])) + sticks;
+					hold[k] = 0.5 * (limit[one] + limit[two]);
+					if (b[k] > most) { b[k] = most; slides[k] = 1; } else if (b[k] < -most) { b[k] = -most; slides[k] = 1; }
+				}
+			}
+			for (let j = j0; j <= j1; j += 1) {
+				for (let i = i0; i <= i1; i += 1) {
+					const c = j * N + i;
+					yields[c] = 0;
+					if (sand[c] === 0) continue;
+					const k = j * W + i, shear = 0.25 * (b[k] + b[k + 1] + b[k + W] + b[k + W + 1]);
+					const size2 = a[c] * a[c] + shear * shear, most = Math.max(limit[c], 0.25 * (hold[k] + hold[k + 1] + hold[k + W] + hold[k + W + 1]));
+					if (size2 > most * most) { a[c] *= most > 0 ? most / Math.sqrt(size2) : 0; yields[c] = 1; }
+					// (A cell with a corner among the cells that slides is sheared there.)
+					else if ((live[k] === 1 && slides[k] !== 0) || (live[k + 1] === 1 && slides[k + 1] !== 0) || (live[k + W] === 1 && slides[k + W] !== 0) || (live[k + W + 1] === 1 && slides[k + W + 1] !== 0)) yields[c] = 1;
+				}
+			}
+			for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i, by = a[c] - aWas[c]; if (by > changed) changed = by; else if (-by > changed) changed = -by; }
+			for (let j = n0; j <= n1; j += 1) for (let i = m0; i <= m1; i += 1) { const k = j * W + i, by = b[k] - bWas[k]; if (by > changed) changed = by; else if (-by > changed) changed = -by; }
+			g.rounds += 1;
+			if (changed < GRAIN_QUIET) break;
+			grainsToFaces(dt, false);
+		}
+		// Groups of cells that have not given way, joined through their faces.
+		let groups = 0, yielding = 0;
+		for (let j = j0; j <= j1; j += 1) for (let i = i0; i <= i1; i += 1) { const c = j * N + i; group[c] = 0; still[c] = 0; if (yields[c] !== 0) yielding += 1; }
+		g.yielding = yielding;
+		const uOpen = wall.uOpen, vOpen = wall.vOpen;
+		for (let j = j0; j <= j1; j += 1) {
+			for (let i = i0; i <= i1; i += 1) {
+				const first = j * N + i;
+				if (sand[first] === 0 || yields[first] !== 0 || group[first] !== 0) continue;
+				groups += 1;
+				let head = 0, tail = 0, sticking = false;
+				found[tail++] = first; group[first] = groups;
+				while (head < tail) {
+					const c = found[head++], ci = c % N, cj = (c - ci) / N, k = cj * W + ci;
+					// (It sticks to the box where a corner on a wall carries less than the wall's friction would hold.)
+					if (!sticking) {
+						if (cj === 0 && ((live[ci] === 2 && slides[ci] === 0) || (live[ci + 1] === 2 && slides[ci + 1] === 0))) sticking = true;
+						else if (cj === N - 1 && ((live[N * W + ci] === 2 && slides[N * W + ci] === 0) || (live[N * W + ci + 1] === 2 && slides[N * W + ci + 1] === 0))) sticking = true;
+						else if (ci === 0 && ((live[cj * W] === 2 && slides[cj * W] === 0) || (live[(cj + 1) * W] === 2 && slides[(cj + 1) * W] === 0))) sticking = true;
+						else if (ci === N - 1 && ((live[cj * W + N] === 2 && slides[cj * W + N] === 0) || (live[(cj + 1) * W + N] === 2 && slides[(cj + 1) * W + N] === 0))) sticking = true;
+					}
+					if (ci > 0 && uOpen[k] > 0) { const o = c - 1; if (sand[o] !== 0 && yields[o] === 0 && group[o] === 0) { group[o] = groups; found[tail++] = o; } }
+					if (ci < N - 1 && uOpen[k + 1] > 0) { const o = c + 1; if (sand[o] !== 0 && yields[o] === 0 && group[o] === 0) { group[o] = groups; found[tail++] = o; } }
+					if (cj > 0 && vOpen[c] > 0) { const o = c - N; if (sand[o] !== 0 && yields[o] === 0 && group[o] === 0) { group[o] = groups; found[tail++] = o; } }
+					if (cj < N - 1 && vOpen[c + N] > 0) { const o = c + N; if (sand[o] !== 0 && yields[o] === 0 && group[o] === 0) { group[o] = groups; found[tail++] = o; } }
+				}
+				// A face is the group's own where the cell beyond it is the group's too, or holds no liquid: the faces towards a liquid
+				// and towards sand that flows keep what the pressure gave them, so that what lies there is not squeezed.
+				const mine = (c, o) => group[o] === groups || fluid[o] === 0;
+				if (sticking) {
+					for (let at = 0; at < tail; at += 1) {
+						const c = found[at], ci = c % N, cj = (c - ci) / N, k = cj * W + ci;
+						still[c] = 1;
+						if (ci > 0 && mine(c, c - 1)) u[k] = 0;
+						if (ci < N - 1 && mine(c, c + 1)) u[k + 1] = 0;
+						if (cj > 0 && mine(c, c - N)) v[c] = 0;
+						if (cj < N - 1 && mine(c, c + N)) v[c + N] = 0;
+					}
+					g.resting += tail;
+					continue;
+				}
+				// A piece that sticks to nothing keeps its momentum and its turning, and loses the rest of its motion: the least squares fit
+				// of a stiff motion to its faces, each weighed by the mass it carries.
+				let m = 0, mx = 0, my = 0;
+				for (let at = 0; at < tail; at += 1) { const c = found[at], ci = c % N, cj = (c - ci) / N; m += density[c]; mx += density[c] * (ci + 0.5); my += density[c] * (cj + 0.5); }
+				const cx = (mx / m) * H, cy = (my / m) * H;
+				// Unknowns: the piece's velocity (X, Y) and its rate of turning T. A face of u at (x, y) reads X - T (y - cy); one of v, Y + T (x - cx).
+				let sXX = 0, sXT = 0, sYY = 0, sYT = 0, sTT = 0, rX = 0, rY = 0, rT = 0;
+				for (let at = 0; at < tail; at += 1) {
+					const c = found[at], ci = c % N, cj = (c - ci) / N, k = cj * W + ci, weight = 0.5 * density[c];
+					for (let side = 0; side < 2; side += 1) {
+						const i = ci + side, o = side === 0 ? c - 1 : c + 1;
+						if (i > 0 && i < N && !mine(c, o)) continue;
+						const arm = -((cj + 0.5) * H - cy), value = i === 0 || i === N ? 0 : u[k + side];
+						sXX += weight; sXT += weight * arm; sTT += weight * arm * arm; rX += weight * value; rT += weight * arm * value;
+					}
+					for (let side = 0; side < 2; side += 1) {
+						const j2 = cj + side, o = side === 0 ? c - N : c + N;
+						if (j2 > 0 && j2 < N && !mine(c, o)) continue;
+						const arm = (ci + 0.5) * H - cx, value = j2 === 0 || j2 === N ? 0 : v[c + side * N];
+						sYY += weight; sYT += weight * arm; sTT += weight * arm * arm; rY += weight * value; rT += weight * arm * value;
+					}
+				}
+				// [sXX 0 sXT; 0 sYY sYT; sXT sYT sTT] [X Y T] = [rX rY rT]
+				let X = 0, Y = 0, T = 0;
+				if (sXX > 0 && sYY > 0) {
+					const lower = sTT - (sXT * sXT) / sXX - (sYT * sYT) / sYY;
+					T = lower > 1e-12 * sTT && tail > 1 ? (rT - (sXT * rX) / sXX - (sYT * rY) / sYY) / lower : 0;
+					X = (rX - sXT * T) / sXX; Y = (rY - sYT * T) / sYY;
+				}
+				for (let at = 0; at < tail; at += 1) {
+					const c = found[at], ci = c % N, cj = (c - ci) / N, k = cj * W + ci;
+					const ux = X - T * ((cj + 0.5) * H - cy), uy0 = (ci + 0.5) * H - cx;
+					if (ci > 0 && mine(c, c - 1)) u[k] = ux;
+					if (ci < N - 1 && mine(c, c + 1)) u[k + 1] = ux;
+					if (cj > 0 && mine(c, c - N)) v[c] = Y + T * uy0;
+					if (cj < N - 1 && mine(c, c + N)) v[c + N] = Y + T * uy0;
+				}
+				g.moving += 1;
+			}
+		}
+		g.groups = groups;
+		rubLooseGrains(dt, gx, gy);
+		// The loose grains on top of sand that lies still lie still with it. They are in cells too thinly filled to be liquid,
+		// where nothing but gravity would move them: without this a pile sheds its skin down its slope, slowly, until it is flat.
+		const amount = g.amount, share = g.share, least = options.grainShare;
+		const a0 = Math.max(0, i0 - 1), a1 = Math.min(N - 1, i1 + 1), b0 = Math.max(0, j0 - 1), b1 = Math.min(N - 1, j1 + 1);
+		for (let j = b0; j <= b1; j += 1) {
+			for (let i = a0; i <= a1; i += 1) {
+				const c = j * N + i;
+				if (fluid[c] !== 0 || !(amount[c] > 0) || share[c] < least) continue;
+				if (!((i > 0 && still[c - 1] === 1) || (i < N - 1 && still[c + 1] === 1) || (j > 0 && still[c - N] === 1) || (j < N - 1 && still[c + N] === 1))) continue;
+				const k = j * W + i;
+				still[c] = 2;
+				if (i > 0 && (fluid[c - 1] === 0 || still[c - 1] === 1)) u[k] = 0;
+				if (i < N - 1 && (fluid[c + 1] === 0 || still[c + 1] === 1)) u[k + 1] = 0;
+				if (j > 0 && (fluid[c - N] === 0 || still[c - N] === 1)) v[c] = 0;
+				if (j < N - 1 && (fluid[c + N] === 0 || still[c + N] === 1)) v[c + N] = 0;
+			}
+		}
+	}
+
+	/**
+	 * Grains too thinly spread to be liquid (the front of a slide, a few grains deep) rub on the wall they lie on: gravity
+	 * presses them on it, and the wall's friction takes that much of their speed along it in a step. Without this the front
+	 * of a falling column ran over the floor as on ice, to the far wall, and lay there as a shelf.
+	 */
+	function rubLooseGrains(dt, gx, gy) {
+		const { amount } = grains, fluid = cells.fluid, u = U.value, v = V.value, W = N + 1, mu = options.grainWall;
+		const loose = (c) => fluid[c] === 0 && amount[c] > 0, dry = (c) => fluid[c] === 0;
+		const rub = (field, k, most) => { const value = field[k]; field[k] = value > most ? value - most : value < -most ? value + most : 0; };
+		const floor = mu * Math.max(0, -gy) * dt, lid = mu * Math.max(0, gy) * dt, west = mu * Math.max(0, -gx) * dt, east = mu * Math.max(0, gx) * dt;
+		for (let i = 1; i < N; i += 1) {
+			if (floor > 0 && dry(i - 1) && dry(i) && (loose(i - 1) || loose(i))) rub(u, i, floor);
+			const top = (N - 1) * N + i;
+			if (lid > 0 && dry(top - 1) && dry(top) && (loose(top - 1) || loose(top))) rub(u, (N - 1) * W + i, lid);
+		}
+		for (let j = 1; j < N; j += 1) {
+			const left = j * N, right = j * N + N - 1;
+			if (west > 0 && dry(left - N) && dry(left) && (loose(left - N) || loose(left))) rub(v, left, west);
+			if (east > 0 && dry(right - N) && dry(right) && (loose(right - N) || loose(right))) rub(v, right, east);
+		}
+	}
+
+	/** The grains of a group that lies still stay where they came to rest: the spacing of the particles does not move them. */
+	function holdGrains() {
+		const { x, y, kind } = particles, n = particles.n, { shiftX, shiftY } = pairs, still = grains.still;
+		for (let p = 0; p < n; p += 1) {
+			if (grainKind[kind[p]] === 0) continue;
+			const c = Math.min(N - 1, Math.floor(y[p] * PER_H)) * N + Math.min(N - 1, Math.floor(x[p] * PER_H));
+			if (still[c] !== 0) { shiftX[p] = 0; shiftY[p] = 0; }
+		}
+	}
+
+	function clearGrains() {
+		const g = grains;
+		for (const value of Object.values(g)) if (ArrayBuffer.isView(value)) value.fill(0);
+		g.on = false; g.i0 = 0; g.i1 = -1; g.j0 = 0; g.j1 = -1; g.cells = 0; g.yielding = 0; g.groups = 0; g.resting = 0; g.moving = 0;
+		grainKind.fill(0);
+	}
+
+	function readGrains() {
+		const g = grains;
+		if (!g.on) return null;
+		let most = 0;
+		for (let c = 0; c < N * N; c += 1) { const size = Math.abs(g.a[c]); if (size > most) most = size; }
+		return { cells: g.cells, yielding: g.yielding, groups: g.groups, resting: g.resting, moving: g.moving, rounds: g.rounds, stress: most, friction: options.grainFriction, wall: options.grainWall };
 	}
 
 	/**
@@ -3969,6 +4789,7 @@ function build(memory = null) {
 	function setBag(spec) {
 		// (Pipes are set after the bag and taken out before it: the ports of a bag's pipes lie in the bag.)
 		if (ports.count > 0) throw new Error('take the pipes out before a bag is put in or taken out (pipes.set([]))');
+		if (grains.on && spec) throw new Error('sand does not go with the round wall, a bag or an atmosphere');
 		if (spec === null || spec === undefined || spec === false) { liftBag(); joinAround(); bag.on = false; bag.n = 0; bag.immersed = false; return; }
 		if (wall.round) throw new Error('a bag stands in the box, not in the round wall (stage 1)');
 		if (wheel.on) throw new Error('a bag and a wheel do not go together yet');
@@ -6774,6 +7595,7 @@ function build(memory = null) {
 		if (helped) together(1, PARTS);
 		else if (options.pieces) for (let part = 0; part < PARTS; part += 1) piece(1, part);
 		else scatter();
+		if (grains.on) weighGrains();
 		if (gas.steam) swell();
 		if (wall.round) mirrorFill(n, gx, gy);
 		if (wheel.on) { shapeWheel(); if (wheel.thin) forgetBehind(n); fillAtWheel(); }
@@ -6803,6 +7625,7 @@ function build(memory = null) {
 				}
 			}
 		}
+		if (grains.on) easeGrains();
 		const sharp = options.surface === 'sharp';
 		for (let c = 0; c < N * N; c += 1) {
 			cells.density[c] = cells.fill[c] > 0 ? cells.mass[c] / cells.fill[c] : LIQUIDS.water.density;
@@ -6820,6 +7643,8 @@ function build(memory = null) {
 		else sky.set = -1;
 		for (let k = 0; k < uValue.length; k += 1) uValue[k] = uVolume[k] > 0 ? uValue[k] / uMass[k] + dt * gx : 0;
 		for (let k = 0; k < vValue.length; k += 1) vValue[k] = vVolume[k] > 0 ? vValue[k] / vMass[k] + dt * gy : 0;
+		// (Record 70: which cells are sand, and what the stress they carry does to them in this step.)
+		if (grains.on) { markGrains(); grainsToFaces(dt, true); }
 		// The round wall is not the grid's edge. Its faces are left alone until the pressure has been
 		// solved: set to zero only where the circle touches the edge, they pulled on a viscous liquid
 		// there and nowhere else along the wall, which kept syrup at rest turning.
@@ -6831,6 +7656,7 @@ function build(memory = null) {
 		if (!wall.round) walls();
 		now = performance.now(); spent.viscosity += now - mark; mark = now;
 		project(dt);
+		if (grains.on) settleGrains(dt, gx, gy);
 		extend(U);
 		if (bag.on) nearBag(U);
 		extend(V);
@@ -6916,9 +7742,9 @@ function build(memory = null) {
 		// The rest is each particle's own business (it reads its neighbours and writes itself), so helpers share it.
 		job[J_N] = n; job[J_REST] = options.separation; job[J_STRENGTH] = options.separationStrength; job[J_ROUND] = wall.round ? 1 : 0; job[J_LAYER] = inHand;
 		const helped = memory !== null && Atomics.load(ctl, ACTIVE) > 0;
-		if (helped) { together(3, STRETCHES); together(4, STRETCHES); }
-		else if (options.pieces) { for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(3, stretch); for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(4, stretch); }
-		else { settle(0, n); shift(0, n); }
+		if (helped) { together(3, STRETCHES); if (grains.on) holdGrains(); together(4, STRETCHES); }
+		else if (options.pieces) { for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(3, stretch); if (grains.on) holdGrains(); for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(4, stretch); }
+		else { settle(0, n); if (grains.on) holdGrains(); shift(0, n); }
 	}
 
 	/**
@@ -7105,8 +7931,13 @@ function build(memory = null) {
 	/** Which of the box's kinds are gases. */
 	function markGases() {
 		gasKind.fill(0); gas.any = false; gas.steam = false; gas.airKind = -1;
+		grainKind.fill(0); grains.on = false;
 		kinds.forEach((entry, index) => {
 			const of = LIQUIDS[entry.name] ?? {};
+			if (of.grains) {
+				if (wall.round || options.atmosphere > 0 || bag.on) throw new Error('sand does not go with the round wall, a bag or an atmosphere');
+				grainKind[index] = 1; grains.on = true;
+			}
 			if (entry.name === 'air') gas.airKind = index;
 			if (of.gas) { gasKind[index] = 1; gas.any = true; if (of.liquid) gas.steam = true; }
 			byKind.density[index] = entry.density;
@@ -8036,6 +8867,7 @@ function build(memory = null) {
 		shapeWall();
 		clearWheel();
 		clearSolids();
+		clearGrains();
 		clearBag();
 		weeds.count = 0;
 		for (const group of [ports, pipes]) for (const value of Object.values(group)) if (ArrayBuffer.isView(value)) value.fill(0);
@@ -8085,7 +8917,7 @@ function build(memory = null) {
 			/** The particles as arrays of their number (`n`): positions, velocities, velocity gradients, liquid, density, viscosity. */
 			state,
 			/** The grids as the last step left them, for checks: faces, cells and the wall's shares. */
-			inner: { U, V, cells, wall, wheel, bag, outer, solids },
+			inner: { U, V, cells, wall, wheel, bag, outer, solids, grains },
 			/**
 			 * Helper threads (see `shareMemory`). `helpers` is how many have joined; `use(count, watch)` lets
 			 * that many work from the next step on, and tells all of them to keep watch between jobs
@@ -8408,12 +9240,20 @@ function build(memory = null) {
 			 * together with the wheel, a bag, the round wall or an atmosphere yet.
 			 */
 			solids: {
-				set(list) { live(); setSolids(list); },
+				set(list, joints) { live(); setSolids(list, joints); },
+				join(list) { live(); joinSolids(list); },
+				strand(spec) { return strandOf(spec); },
 				add(spec) { live(); return addSolid(spec); },
 				remove(place) { live(); removeSolid(place); },
 				pull(place, to) { live(); pullSolid(place, to); },
 				read() { live(); return readSolids(); }
 			},
+			/**
+			 * Grains (record 70; see `grains` in `build`): sand is one of the liquids (`liquids: ['sand']`, a pipe's `source`). `read()` gives the
+			 * counts of the last step: cells of sand, those that gave way, the groups of cells that held, the cells in groups that
+			 * lie still and the groups that move as a piece, and the largest stress (Pa); null while the box holds no sand.
+			 */
+			grains: { read() { live(); return readGrains(); } },
 			/** The lab's measures of the current state. */
 			diagnostics() { live(); return diagnostics(); }
 		};
