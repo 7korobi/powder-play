@@ -1979,6 +1979,8 @@ uniform float u_dyed;
 uniform sampler2D u_walls;
 uniform float u_walled;
 uniform vec3 u_inside;
+// (Record 76.) 1 where the third colour is that of grains, which do not shine.
+uniform float u_dull;
 // (Record 65.) The box's light by cell of the solver's grid: what shines there (two liquids that meet; a point that warms),
 // then the same spread around. In a darkened box (u_dark) the rest is hardly seen, and the warm points glow as well.
 uniform sampler2D u_light;
@@ -2045,6 +2047,12 @@ void main() {
 	float rim = (1.0 - smoothstep(0.0, 2.5, insidePixels)) * surfaceCoverage;
 	float spray = max(dropletCoverage - surfaceCoverage, 0.0);
 	color = mix(color, vec3(0.72, 0.88, 1.0), clamp(0.45 * rim + 0.35 * spray, 0.0, 1.0));
+	// (Record 76.) The light the surface throws back, as a bubble's ring shows it: a pale line just inside the surface wherever gas
+	// lies beyond it — the surface on top, a hollow in the liquid, the edge of spray. Not along a paddle, a membrane or a block
+	// (u_walls), and not on grains. As wide on any screen: counted in the pixels of a picture 620 across, where it was drawn.
+	float fine = max(1.0, float(textureSize(u_density, 0).x) / 620.0);
+	float glint = (1.0 - smoothstep(0.6, 2.0, abs(insidePixels / fine - 1.2))) * surfaceCoverage * (1.0 - clamp(4.0 * wall.r, 0.0, 1.0)) * (1.0 - u_dull * blend.z);
+	color = mix(color, vec3(0.88, 0.95, 1.0), 0.45 * glint);
 	o_color = vec4(lighted(mix(background, color, coverage), rim * coverage), 1.0);
 }`;
 // The particle view: every particle as a dot in its liquid's colour.
@@ -2215,6 +2223,8 @@ function createRenderer(canvas) {
 	const WALLS_ACROSS = 128, wallsSheet = Object.assign(document.createElement('canvas'), { width: WALLS_ACROSS, height: WALLS_ACROSS });
 	const pen = wallsSheet.getContext('2d'), walls = gl.createTexture();
 	let walled = false, inside = [0, 0, 0];
+	/** 1 where the third colour is that of grains (record 76). */
+	let dull = 0;
 	gl.bindTexture(gl.TEXTURE_2D, walls);
 	for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
 	gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
@@ -2248,7 +2258,7 @@ function createRenderer(canvas) {
 			gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 		},
 		/** The colour of the third channel: syrup's, or sand's where a scene holds sand and no syrup (record 70). */
-		setThird(color) { colors.set(color, 6); dotColors.set(color, 6); },
+		setThird(color, grains = false) { colors.set(color, 6); dotColors.set(color, 6); dull = grains ? 1 : 0; },
 		setScene(channelOfParticle, dimensions) {
 			count = channelOfParticle.length;
 			box = dimensions;
@@ -2401,6 +2411,7 @@ function createRenderer(canvas) {
 				gl.uniform1i(gl.getUniformLocation(composite, 'u_walls'), 3);
 				gl.uniform1f(gl.getUniformLocation(composite, 'u_walled'), walled ? 1 : 0);
 				gl.uniform3fv(gl.getUniformLocation(composite, 'u_inside'), inside);
+				gl.uniform1f(gl.getUniformLocation(composite, 'u_dull'), dull);
 				gl.activeTexture(gl.TEXTURE4);
 				gl.bindTexture(gl.TEXTURE_2D, light);
 				gl.uniform1i(gl.getUniformLocation(composite, 'u_light'), 4);
@@ -2598,7 +2609,7 @@ const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
  * of the page's version. (A version published again with nothing but a comment changed keeps its
  * number, so the artifact's own count of publications runs one ahead since the twelfth.)
  */
-const REVISION = '記録71・第35版';
+const REVISION = '記録77・第38版';
 const play = { paused: false, speed: 1, awake: 'auto' };
 const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null, felt: null };
 const view = { mode: 'liquid', scale: 1, heat: true };
@@ -2795,7 +2806,7 @@ function showCount() {
 /** The colour channel of each of the engine's liquids: 0 to 2 for the page's three (sand shares the third), 3 for a gas, 4 for a vapour (a gas that takes several particles' room). */
 const channelsOf = (liquids) => liquids.map(({ name, size }) => { const index = GRAINS.some(({ id }) => id === name) ? 2 : LIQUIDS.findIndex(({ id }) => id === name); return index < 0 ? (size > 1 ? 4 : 3) : index; });
 /** The third channel's colour for the scene on screen (record 70): without this the syrup's colour showed as a rim where sand meets water. */
-const paintThird = () => { if (renderer && shown) renderer.setThird((shown.liquids.some(({ name }) => name === 'sand') && !shown.liquids.some(({ name }) => name === 'syrup') ? GRAINS[0] : LIQUIDS[2]).color); };
+const paintThird = () => { if (!renderer || !shown) return; const sandy = shown.liquids.some(({ name }) => name === 'sand') && !shown.liquids.some(({ name }) => name === 'syrup'); renderer.setThird((sandy ? GRAINS[0] : LIQUIDS[2]).color, sandy); };
 /** How many particles of each gas there are, by the gas's name. */
 function gasesAmong(kinds, liquids) {
 	const counts = {};

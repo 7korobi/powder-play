@@ -65,6 +65,8 @@ const LIQUIDS = {
 	syrup: { density: 1400, viscosity: 15, expansion: 0.0004, boil: 105, vapour: 'syrupSteam', latent: 540, wisp: 'syrupSteamWisp', dissolves: true },
 	// (`grains`: a kind that can come to rest. Wet sand as it lies in a bed: grains of 2,650 kg/m^3 with water between them. Record 70.)
 	sand: { density: 1800, viscosity: 0, grains: true },
+	// (Record 77: grains as light as ice. Bound into a lump they float as a solid; how water turns into them is not here yet.)
+	ice: { density: 917, viscosity: 0, grains: true },
 	// Gases (record 37): particles like a liquid's, a tenth as dense as water. Lighter still costs steps and buys nothing to see.
 	air: { density: 100, viscosity: 0, gas: true },
 	// (`liquid`: what the gas turns back into when it cools. Each liquid that boils has a vapour of its own, so that
@@ -260,7 +262,9 @@ function defaults() {
 		 * grains; `grainWall`: the same for the sand's rub on the box's walls; `grainCohesion`: a shear it holds whatever the
 		 * pressure (Pa; damp sand); `grainShare`: a cell is sand when this much of what fills it is grains; `grainStiffness`: how
 		 * fast the stress grows against what shearing is left (1: the finest shearing the grid can show is gone in one round);
-		 * `grainRounds`: how many times in an update's time.
+		 * `grainRounds`: how many times in an update's time. `grainSliver`: while there is sand, a last bit of an update
+		 * shorter than a tenth of the step is taken along with that step (record 73; see `update`); `false` is the
+		 * solver of record 72 and before, where a slide of sand that reached the far wall could be thrown to the lid.
 		 */
 		grainFriction: 0.6,
 		grainWall: 0.5,
@@ -268,6 +272,7 @@ function defaults() {
 		grainShare: 0.5,
 		grainStiffness: 1,
 		grainRounds: 8,
+		grainSliver: true,
 		gasSeconds: 0.05,
 		gasParticle: 142,
 		airBubble: 64,
@@ -291,6 +296,14 @@ function defaults() {
 		separationEvery: 1,
 		/** 1 keeps each particle's velocity gradient (APIC); 0 drops it (PIC, strongly damped). */
 		affine: 1,
+		/**
+		 * A drop (a particle in a cell too thinly filled for the pressure to hold: spray, a grain alone, what is left on the
+		 * floor of a drained box) keeps no velocity gradient, and lying on the outer wall it loses its speed into the wall, as
+		 * it does on the wheel and on a block (record 73; see `gather`). A few grains alone rub on the wall they lie on though no
+		 * cell holds enough sand to be sand (`settleGrains`). `false` is the solver of record 72 and before, where a few
+		 * particles alone on a bare floor stored speed without end until an update gave up.
+		 */
+		dropsRest: true,
 		/** false: a liquid cannot pull, so it lets go of walls and of itself; true: plain incompressibility, with suction. */
 		tension: false,
 		/**
@@ -349,7 +362,7 @@ function build(memory = null) {
 	const kinds = [];
 	// What the loops over the particles need to know of the step in hand (see `scatter`): where every thread can read it.
 	const job = memory ? new Float64Array(memory, 512, 16) : new Float64Array(16);
-	const J_N = 0, J_SEVERAL = 1, J_DT = 2, J_GX = 3, J_GY = 4, J_DRIFT = 5, J_REACH = 6, J_AFFINE = 7, J_ROUND = 8, J_REST = 9, J_STRENGTH = 10, J_LAYER = 11, J_LIGHT = 12, J_LIGHTEN = 13;
+	const J_N = 0, J_SEVERAL = 1, J_DT = 2, J_GX = 3, J_GY = 4, J_DRIFT = 5, J_REACH = 6, J_AFFINE = 7, J_ROUND = 8, J_REST = 9, J_STRENGTH = 10, J_LAYER = 11, J_LIGHT = 12, J_LIGHTEN = 13, J_DROPS = 14;
 	// The first kilobyte of shared memory is the threads' own (see `crew`); the arrays follow, each on a multiple of 64 bytes.
 	let taken = 1024;
 	const take = (Type, length) => {
@@ -1562,6 +1575,24 @@ function build(memory = null) {
 		rounds: 0, settled: 0, spilt: 0, vented: 0, deepest: 0, deepestNow: 0
 	};
 	const apart = { d: 0, k: 0 }, nearest = { d: 0, ax: 0, ay: 0, bx: 0, by: 0 };
+	/**
+	 * Lumps (ledger record 77): grains that hold together and move as one thing — ice, a crystal, sand that has set.
+	 * A lump is a block: the convex shape around its grains, with their mass, solved with the pressure as every block is
+	 * (floating, sinking, lying on the floor and on one another come with that). Its grains are taken out of the box's
+	 * particles and kept here, each with the lump it belongs to and its place in the lump's own frame; they are put where
+	 * the lump's movement puts them, to the bit, so a lump neither loses its shape nor sheds a grain. The loops over the
+	 * particles never see them, and a box without a lump computes what it did.
+	 *   (Sand's own "stiff pieces", record 70, do not serve for this: they are fitted after a pressure that took the
+	 * piece for liquid. A square of bound grains as light as ice drifted and turned on the water at 24 to 137 mm/s
+	 * without end, shed grains, and came apart when the box was shaken. Record 75.)
+	 *   The handle shows the bound grains after the box's own (`state.bound` of them, `state.lumps` saying whose). The box's
+	 * particles and the bound grains together are `CAPACITY` at most, and a tap and the boiling count both as what is in the box.
+	 */
+	const MOST_BOUND = CAPACITY;
+	/** Grains are bound as one lump where the convex shape around their middles is at most this many times the room they take: a bent or hollow shape would hold liquid. */
+	const LUMP_HOLLOW = 1.2;
+	const bound = { n: 0, lump: new Int16Array(MOST_BOUND), ownX: new Float64Array(MOST_BOUND), ownY: new Float64Array(MOST_BOUND), of: new Int32Array(MOST_SOLIDS) };
+	for (const name of particleArrays) bound[name] = new particles[name].constructor(MOST_BOUND);
 
 	/** Where a block's corners and sides are in the box, from where it stands. */
 	function placeSolid(b) {
@@ -2789,6 +2820,7 @@ function build(memory = null) {
 		s.force.fill(0); s.struck.fill(0); s.speed.fill(0); s.dot.fill(0); s.pulled.fill(0); s.fixed.fill(0); s.slides.fill(0); s.buoy.fill(0);
 		s.buoyant = options.solidBuoyancy !== false;
 		s.friction = Math.max(0, Number(options.solidFriction) || 0); s.drag = Math.max(0, Number(options.solidDrag) || 0);
+		bound.n = 0; bound.of.fill(0);
 	}
 
 	/**
@@ -2877,6 +2909,7 @@ function build(memory = null) {
 		for (const key of ['n', 'fixed', 'x', 'y', 'cos', 'sin', 'vx', 'vy', 'spin', 'turned', 'mass', 'inertia', 'perMass', 'perInertia', 'density', 'area', 'radius', 'pullX', 'pullY', 'gripX', 'gripY', 'pulled']) s[key][to] = s[key][from];
 		for (const key of ['ownX', 'ownY', 'sideX', 'sideY', 'sideD', 'atX', 'atY', 'outX', 'outY', 'outD']) s[key].copyWithin(to * MOST_CORNERS, from * MOST_CORNERS, (from + 1) * MOST_CORNERS);
 		for (const key of ['force', 'struck']) s[key].copyWithin(3 * to, 3 * from, 3 * from + 3);
+		bound.of[to] = bound.of[from];
 	}
 
 	/** What blocks do not go together with yet. */
@@ -2895,6 +2928,7 @@ function build(memory = null) {
 		if (spec === null || typeof spec !== 'object') throw new Error('a block is given as { shape, x, y, ... }');
 		raiseSolids();
 		makeSolid(s.count, spec);
+		bound.of[s.count] = 0;
 		s.count += 1; s.on = true;
 		keepOutOfSolids(2);
 		return s.count - 1;
@@ -2904,9 +2938,12 @@ function build(memory = null) {
 	function removeSolid(index) {
 		const s = solids, at = Math.round(Number(index));
 		if (!(at >= 0 && at < s.count)) throw new Error('no block in that place');
+		// (A lump's grains are the box's again, where they lie; the grains of the lumps after it follow those to their new places.)
+		if (bound.of[at] > 0) freeBound(at);
+		for (let q = 0; q < bound.n; q += 1) if (bound.lump[q] > at) bound.lump[q] -= 1;
 		raiseSolids();
 		for (let b = at + 1; b < s.count; b += 1) copySolid(b, b - 1);
-		s.count -= 1; s.on = s.count > 0;
+		s.count -= 1; s.on = s.count > 0; bound.of[s.count] = 0;
 		s.rows = 0; s.held = 0; s.slides.fill(0);
 		// The joints that held the block go with it; the others follow their blocks to their new places.
 		let kept = 0;
@@ -2921,24 +2958,42 @@ function build(memory = null) {
 		tieSolids();
 	}
 
-	/** Takes every block out and puts these in (see the handle). */
+	/** Moves a lump (see `bound`) from one place among the blocks to another, its grains with it. */
+	function moveLump(from, to) {
+		copySolid(from, to); bound.of[from] = 0;
+		for (let q = 0; q < bound.n; q += 1) if (bound.lump[q] === from) bound.lump[q] = to;
+	}
+
+	/**
+	 * Takes every block out and puts these in (see the handle). The lumps stay (record 77): they were not put in, they
+	 * are grains of the box that hold together. They come after the new blocks, in the order they had.
+	 */
 	function setSolids(list, joints) {
 		const s = solids;
+		let lumps = 0;
+		for (let b = 0; b < s.count; b += 1) if (bound.of[b] > 0) lumps += 1;
+		if (lumps > 0 && Array.isArray(list) && list.length + lumps > MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks, its ${lumps} lumps among them`);
 		raiseSolids();
+		// (The lumps wait in the last places meanwhile, the last of them first: no place is taken that still holds one.)
+		for (let b = s.count - 1, to = MOST_SOLIDS - 1; b >= 0 && lumps > 0; b -= 1) if (bound.of[b] > 0) { if (to !== b) moveLump(b, to); to -= 1; }
 		s.count = 0; s.on = false; s.rows = 0; s.held = 0; s.slides.fill(0);
 		s.joints = 0; s.sealed = 0; s.tied.fill(0); s.cuts.fill(0);
-		if (list === null || list === undefined || list === false) return;
-		if (!Array.isArray(list)) throw new Error('blocks are given as a list');
-		if (list.length > MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks`);
-		if (list.length === 0) return;
-		solidsAlone();
-		for (const spec of list) {
-			if (spec === null || typeof spec !== 'object') throw new Error('a block is given as { shape, x, y, ... }');
-			makeSolid(s.count, spec);
-			s.count += 1;
+		try {
+			if (list === null || list === undefined || list === false) return;
+			if (!Array.isArray(list)) throw new Error('blocks are given as a list');
+			if (list.length > MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks`);
+			if (list.length === 0) return;
+			solidsAlone();
+			for (const spec of list) {
+				if (spec === null || typeof spec !== 'object') throw new Error('a block is given as { shape, x, y, ... }');
+				makeSolid(s.count, spec);
+				s.count += 1;
+			}
+			s.on = true;
+			if (joints !== null && joints !== undefined) joinSolids(joints);
+		} finally {
+			for (let from = MOST_SOLIDS - lumps; from < MOST_SOLIDS; from += 1) { if (from !== s.count) moveLump(from, s.count); s.count += 1; s.on = true; }
 		}
-		s.on = true;
-		if (joints !== null && joints !== undefined) joinSolids(joints);
 		keepOutOfSolids(2);
 	}
 
@@ -3021,6 +3076,123 @@ function build(memory = null) {
 	}
 
 	/** The blocks as they are (see the handle), or null if there are none. */
+	/** The corners of the convex shape around some points, counter-clockwise (Andrew's chain: no angle is taken). */
+	function hullOf(points) {
+		const sorted = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]), hull = [];
+		const turn = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+		for (const p of sorted) { while (hull.length >= 2 && turn(hull[hull.length - 2], hull[hull.length - 1], p) <= 0) hull.pop(); hull.push(p); }
+		const lower = hull.length + 1;
+		for (let k = sorted.length - 2; k >= 0; k -= 1) { const p = sorted[k]; while (hull.length >= lower && turn(hull[hull.length - 2], hull[hull.length - 1], p) <= 0) hull.pop(); hull.push(p); }
+		hull.pop();
+		return hull;
+	}
+
+	/** Puts the bound grains where their lumps are, moving as the lumps move. */
+	function carryBound() {
+		const s = solids, { lump, ownX, ownY, x, y, vx, vy } = bound;
+		for (let q = 0; q < bound.n; q += 1) {
+			const b = lump[q], rx = ownX[q] * s.cos[b] - ownY[q] * s.sin[b], ry = ownX[q] * s.sin[b] + ownY[q] * s.cos[b];
+			x[q] = s.x[b] + rx; y[q] = s.y[b] + ry; vx[q] = s.vx[b] - s.spin[b] * ry; vy[q] = s.vy[b] + s.spin[b] * rx;
+		}
+		moves += 1;
+	}
+
+	/**
+	 * Binds particles of the box into a lump (see `bound`): the block around them, as heavy as they are and moving as
+	 * they do on the whole. `list` holds their places among the box's particles. The shape is the convex one around the
+	 * grains, with twelve corners at most, and takes the room the grains took (so a lump is as dense as its grains, and
+	 * the liquid around it keeps its level); grains that lie as a bent or hollow shape are refused. What a block must
+	 * be, a lump must be (7.5 mm thick every way, 50 mm from its middle at most). Returns the block's place.
+	 */
+	function bindGrains(list, spec = {}) {
+		const s = solids;
+		solidsAlone();
+		if (s.count >= MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks`);
+		if (!Array.isArray(list) && !ArrayBuffer.isView(list)) throw new Error('a lump is made of the particles in a list of their places');
+		const chosen = Array.from(new Set(Array.from(list, Number))).sort((a, b) => b - a);
+		if (chosen.length < 3 || chosen.some((p) => !(Number.isInteger(p) && p >= 0 && p < particles.n))) throw new Error('a lump is made of three or more of the box\'s particles');
+		const { x, y, vx, vy, density } = particles;
+		if (chosen.some((p) => density[p] < GAS_BELOW)) throw new Error('a lump is made of grains or of liquid, not of gas');
+		const around = hullOf(chosen.map((p) => [x[p], y[p]]));
+		if (around.length < 3) throw new Error('a lump\'s grains span an area');
+		// The shape: the convex one around the grains' middles, made wider by as much as gives it the room the grains take
+		// (a grain's radius where they lie in rows), with twelve corners at most: the corner that takes least with it goes.
+		// The room is met to the last digits, so a lump is as dense as its grains and the liquid around it keeps its level.
+		const areaOf = (corners) => { let twice = 0; for (let k = 0; k < corners.length; k += 1) { const [ax, ay] = corners[k], [bx, by] = corners[(k + 1) % corners.length]; twice += ax * by - bx * ay; } return 0.5 * twice; };
+		const widened = (r) => {
+			const d = r * Math.SQRT1_2, wide = [];
+			for (const [px, py] of around) wide.push([px + r, py], [px - r, py], [px, py + r], [px, py - r], [px + d, py + d], [px - d, py + d], [px + d, py - d], [px - d, py - d]);
+			const corners = r > 0 ? hullOf(wide) : around.slice();
+			const cut = (k) => { const a = corners[(k + corners.length - 1) % corners.length], b = corners[k], c = corners[(k + 1) % corners.length]; return Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])); };
+			while (corners.length > MOST_CORNERS) { let least = 0; for (let k = 1; k < corners.length; k += 1) if (cut(k) < cut(least)) least = k; corners.splice(least, 1); }
+			return corners;
+		};
+		const room = chosen.length * AREA;
+		if (areaOf(around) > LUMP_HOLLOW * room) throw new Error('a lump\'s grains fill the convex shape around them');
+		let corners = widened(0);
+		if (areaOf(corners) < room) {
+			let narrow = 0, wider = 2 * SPACING;
+			for (let pass = 0; pass < 48; pass += 1) { const r = 0.5 * (narrow + wider); if (areaOf(widened(r)) < room) narrow = r; else wider = r; }
+			corners = widened(0.5 * (narrow + wider));
+		} else {
+			// (Grains that lie a little thinner than a box's do at rest: the shape is drawn in about its middle, to their room.)
+			let twice = 0, cx = 0, cy = 0;
+			for (let k = 0; k < corners.length; k += 1) { const [ax, ay] = corners[k], [bx, by] = corners[(k + 1) % corners.length], cross = ax * by - bx * ay; twice += cross; cx += (ax + bx) * cross; cy += (ay + by) * cross; }
+			cx /= 3 * twice; cy /= 3 * twice;
+			const scale = Math.sqrt(room / (0.5 * twice));
+			corners = corners.map(([px, py]) => [cx + (px - cx) * scale, cy + (py - cy) * scale]);
+		}
+		const area = areaOf(corners);
+		// As heavy as its grains, moving as they do on the whole.
+		let mass = 0, px = 0, py = 0;
+		for (const p of chosen) { const m = density[p] * AREA; mass += m; px += m * vx[p]; py += m * vy[p]; }
+		const ux = px / mass, uy = py / mass;
+		const b = s.count;
+		raiseSolids();
+		makeSolid(b, { corners, x: 0, y: 0, density: mass / area, fixed: Boolean(spec.fixed), vx: ux, vy: uy });
+		// It turns as fast as gives it the grains' turning about its middle.
+		if (!s.fixed[b]) { let turning = 0; for (const p of chosen) { const rx = x[p] - s.x[b], ry = y[p] - s.y[b]; turning += density[p] * AREA * (rx * (vy[p] - uy) - ry * (vx[p] - ux)); } s.spin[b] = turning * s.perInertia[b]; }
+		// The grains leave the box's particles, the last of them first (so that the places of the rest still hold).
+		for (const p of chosen) {
+			const q = bound.n;
+			for (const name of particleArrays) bound[name][q] = particles[name][p];
+			bound.lump[q] = b; bound.ownX[q] = x[p] - s.x[b]; bound.ownY[q] = y[p] - s.y[b];
+			bound.n += 1;
+			drop(particles, p);
+		}
+		bound.of[b] = chosen.length;
+		s.count += 1; s.on = true;
+		keepOutOfSolids(2);
+		carryBound();
+		exchanges += 1;
+		return b;
+	}
+
+	/** Gives a lump's grains back to the box's particles, where they lie and moving as the lump moves there. */
+	function freeBound(b) {
+		if (particles.n + bound.of[b] > CAPACITY) throw new Error('the box has no room for a lump\'s grains');
+		carryBound();
+		for (let q = bound.n - 1; q >= 0; q -= 1) {
+			if (bound.lump[q] !== b) continue;
+			const p = particles.n;
+			for (const name of particleArrays) particles[name][p] = bound[name][q];
+			particles.cux[p] = 0; particles.cuy[p] = 0; particles.cvx[p] = 0; particles.cvy[p] = 0;
+			particles.n += 1;
+			const last = bound.n - 1;
+			if (q !== last) { for (const name of particleArrays) bound[name][q] = bound[name][last]; bound.lump[q] = bound.lump[last]; bound.ownX[q] = bound.ownX[last]; bound.ownY[q] = bound.ownY[last]; }
+			bound.n = last;
+		}
+		bound.of[b] = 0;
+		exchanges += 1; moves += 1;
+	}
+
+	/** Lets a lump go: its grains are loose again, and its block is taken out. */
+	function looseGrains(place) {
+		const at = Math.round(Number(place));
+		if (!(at >= 0 && at < solids.count) || bound.of[at] === 0) throw new Error('no lump in that place');
+		removeSolid(at);
+	}
+
 	function readSolids() {
 		const s = solids;
 		if (!s.on) return null;
@@ -3031,7 +3203,7 @@ function build(memory = null) {
 			for (let k = base; k < base + s.n[b]; k += 1) corners.push([s.atX[k], s.atY[k]]);
 			blocks.push({
 				x: s.x[b], y: s.y[b], cos: s.cos[b], sin: s.sin[b], vx: s.vx[b], vy: s.vy[b], spin: s.spin[b], turned: s.turned[b], corners,
-				fixed: s.fixed[b] === 1, pulled: s.pulled[b] === 1, density: s.density[b], area: s.area[b], mass: s.mass[b], inertia: s.inertia[b], radius: s.radius[b],
+				fixed: s.fixed[b] === 1, pulled: s.pulled[b] === 1, density: s.density[b], area: s.area[b], mass: s.mass[b], inertia: s.inertia[b], radius: s.radius[b], grains: bound.of[b],
 				force: [s.force[3 * b], s.force[3 * b + 1], s.force[3 * b + 2]], buoyed: [s.buoy[3 * b], s.buoy[3 * b + 1], s.buoy[3 * b + 2]], struck: [s.struck[3 * b], s.struck[3 * b + 1], s.struck[3 * b + 2]]
 			});
 		}
@@ -3246,7 +3418,8 @@ function build(memory = null) {
 		const g = grains, { sand, limit, pore, a, aWas, hold, yields, b, bWas, live, slides, group, found, still } = g;
 		const { p, fluid, density } = cells, u = U.value, v = V.value, W = N + 1;
 		g.yielding = 0; g.groups = 0; g.resting = 0; g.moving = 0;
-		if (g.cells === 0) return;
+		// (No cell holds enough sand to be sand: the few grains there are rub on the wall they lie on all the same. Record 73.)
+		if (g.cells === 0) { if (options.dropsRest) rubLooseGrains(dt, gx, gy); return; }
 		const { i0, i1, j0, j1 } = g;
 		const mu = options.grainFriction, sticks = options.grainCohesion, wallMu = options.grainWall;
 		// (A corner's stress answers the mean of the four cells around it; on a wall, of the two.)
@@ -5112,7 +5285,7 @@ function build(memory = null) {
 	 * stops while what is in the box and in the pipe covers FULL_SHARE of the box.
 	 */
 	function feedSources() {
-		const full = Math.floor((FULL_SHARE * (wall.round ? Math.PI * RADIUS * RADIUS : SIZE * SIZE)) / AREA), inBox = particles.n + (bag.immersed ? outer.particles.n : 0);
+		const full = Math.floor((FULL_SHARE * (wall.round ? Math.PI * RADIUS * RADIUS : SIZE * SIZE)) / AREA), inBox = particles.n + bound.n + (bag.immersed ? outer.particles.n : 0);
 		for (let pipe = 0; pipe < pipes.count; pipe += 1) {
 			const kind = pipes.source[pipe] - 1;
 			if (kind < 0 || !(pipes.flow[pipe] > 0)) continue;
@@ -5294,7 +5467,7 @@ function build(memory = null) {
 		// (Record 49, with an atmosphere: air is not put into the box as particles. The outlet gathers it for a bubble, a body of
 		// gas (`giveAir`), and holds no more of it than AIR_HELD bubbles' worth: with that much waiting for a body, the pipe waits.)
 		const airKind = options.airBubble > 0 && options.atmosphere > 0 && !bag.on ? gas.airKind : -1, quantum = options.atmosphere * AREA, holdsMost = AIR_HELD * options.airBubble * quantum;
-		let aired = 0, wanted = Math.min(Math.floor(ports.owed[m] / AREA + 1e-9), pipes.length[pipe], airKind >= 0 ? LET_OUT : CAPACITY - particles.n, LET_OUT);
+		let aired = 0, wanted = Math.min(Math.floor(ports.owed[m] / AREA + 1e-9), pipes.length[pipe], airKind >= 0 ? LET_OUT : CAPACITY - particles.n - bound.n, LET_OUT);
 		/** Takes the air at the pipe's head, as long as that is what comes next: into what the outlet has gathered. False: the outlet holds all it may. */
 		const gather = () => {
 			while (wanted > 0 && pipes.length[pipe] > 0 && pipes.queue[pipe * CAPACITY + pipes.head[pipe]] === airKind) {
@@ -5305,7 +5478,7 @@ function build(memory = null) {
 			}
 			return true;
 		};
-		if (airKind >= 0 && wanted > 0) { if (!gather()) wanted = 0; if (wanted > CAPACITY - particles.n) wanted = Math.max(0, CAPACITY - particles.n); }
+		if (airKind >= 0 && wanted > 0) { if (!gather()) wanted = 0; if (wanted > CAPACITY - particles.n - bound.n) wanted = Math.max(0, CAPACITY - particles.n - bound.n); }
 		if (wanted <= 0) { if (aired > 0) { exchanges += 1; ports.owed[m] -= aired * AREA; } return; }
 		const s = particles, px = ports.x[m], py = ports.y[m], radius = ports.radius[m];
 		// The particles around the disc, sorted into squares of one spacing.
@@ -6069,7 +6242,7 @@ function build(memory = null) {
 			if (!(q > 0)) continue;
 			sum += q;
 			// (Room is kept for what the pipes let out in a step.)
-			const most = Math.floor(q / quantum + 1e-9), free = CAPACITY - s.n - LET_OUT, many = cellsOf === 0 ? 0 : most < free ? most : free > 0 ? free : 0;
+			const most = Math.floor(q / quantum + 1e-9), free = CAPACITY - s.n - bound.n - LET_OUT, many = cellsOf === 0 ? 0 : most < free ? most : free > 0 ? free : 0;
 			let placed = 0;
 			if (many > 0) {
 				const wisp = kindOf(LIQUIDS[kinds[k].name].wisp);
@@ -6114,7 +6287,7 @@ function build(memory = null) {
 	/** Puts a particle of the liquid `k`, at its boiling point, into the cell `c`: `under` the wall above, half a spacing from it and at rest, or anywhere in the cell, moving as the liquid there does. */
 	function addLiquid(k, c, under) {
 		const s = particles;
-		if (s.n >= CAPACITY - LET_OUT) return false;
+		if (s.n + bound.n >= CAPACITY - LET_OUT) return false;
 		const turn = (bodies.turn += 1), i = c % N, j = (c - i) / N, low = 0.5 * SPACING, high = SIZE - 0.5 * SPACING, rim = RADIUS - 0.5 * SPACING;
 		let sx = (i + ((0.5 + turn * 0.7548776662466927) % 1)) * H, sy = (j + ((0.5 + turn * 0.5698402909980532) % 1)) * H;
 		if (under) {
@@ -6448,7 +6621,7 @@ function build(memory = null) {
 		// (Record 46: as warm as the body was.)
 		const warm = bodies.amountWas[a] > 0 ? bodies.warmthWas[a] / bodies.amountWas[a] : 0;
 		// (Room is kept for what the pipes let out in a step.)
-		const most = Math.floor(total / quantum + 1e-9), free = CAPACITY - s.n - LET_OUT, many = most < free ? most : free > 0 ? free : 0;
+		const most = Math.floor(total / quantum + 1e-9), free = CAPACITY - s.n - bound.n - LET_OUT, many = most < free ? most : free > 0 ? free : 0;
 		let placed = 0;
 		if (many > 0) {
 			const air = kindOf('air'), low = 0.5 * SPACING, high = SIZE - 0.5 * SPACING, rim = RADIUS - 0.5 * SPACING;
@@ -7129,6 +7302,20 @@ function build(memory = null) {
 	 * Grid to particles `from` to `to`: each takes its velocity and the velocity's gradient from the grid,
 	 * moves with the velocity half a step ahead, and slips if it is a drop the grid cannot see. A
 	 * particle reads the grid and writes nothing but itself, so any thread may take any stretch.
+	 *   A drop — a particle in a cell too thinly filled for the pressure to hold (`cells.fluid` 0): spray, a grain
+	 * alone, what is left of a drained box — keeps no gradient (`dropsRest`; record 73). The gradient of a particle
+	 * that is alone on its faces is not a field's: it is the particle's own momentum set against whatever the faces
+	 * next to it hold. Beside a face that stands still (a wall, sand at rest, or a face that merely stood still once)
+	 * it settles into "nothing at that face, ever faster away from it": the far face is given H / y times the
+	 * particle's speed (y: how far the particle is from the still face), the particle reads its own speed back from
+	 * it, and gravity adds y / H of g dt to that at every step, without end, while the particle stays where it is,
+	 * moved by the grid half a step ahead of it, which is the still face. The speed it stored made steps (an update
+	 * took 12 of them over a drained floor, 26 while a box of sand was turned), `shift` multiplied it (it adds
+	 * gradient times push) until an update gave up after two to five seconds, and neighbours were thrown about.
+	 * Without the gradient the same particle falls as a body does, and beside a still face its speed stays within
+	 * a / (1 - a) of g dt (a: its height in the cell).
+	 *   Such a drop that lies on the outer wall (closer than its own radius) also loses its speed into the wall, as
+	 * a drop on the wheel and on a block does (`keepOut`, `keepOutOfSolids`). A gas is not a drop.
 	 */
 	function gather(from, to) {
 		const dt = job[J_DT], gx = job[J_GX], gy = job[J_GY], several = job[J_SEVERAL] !== 0;
@@ -7142,6 +7329,7 @@ function build(memory = null) {
 		const aheadX = slip > 0 ? (job[J_REACH] * SPACING * gx) / pull : 0, aheadY = slip > 0 ? (job[J_REACH] * SPACING * gy) / pull : 0;
 		const affine = job[J_AFFINE] / H, half = 0.5 * dt, top = SIZE - edge;
 		const round = job[J_ROUND] !== 0, rim = RADIUS - edge, rim2 = rim * rim;
+		const drops = job[J_DROPS] !== 0, fluid = cells.fluid, lying = 0.5 * SPACING, far = SIZE - lying, lying2 = (RADIUS - lying) * (RADIUS - lying);
 		for (let p = from; p < to; p += 1) {
 			// Grid to particle: velocity and its gradient where the particle is ...
 			const px = x[p] * PER_H, py = y[p] * PER_H;
@@ -7156,6 +7344,17 @@ function build(memory = null) {
 			const vp = (1 - ay) * (v00 + tx * (v10 - v00)) + ay * (v01 + tx * (v11 - v01));
 			cvx[p] = affine * ((1 - ay) * (v10 - v00) + ay * (v11 - v01)); cvy[p] = affine * ((1 - tx) * (v01 - v00) + tx * (v11 - v10));
 			vx[p] = up; vy[p] = vp;
+			if (drops && fluid[(vj > N - 1 ? N - 1 : vj) * N + (ui > N - 1 ? N - 1 : ui)] === 0 && !(density[p] < light)) {
+				// A drop: no gradient, and no speed into the outer wall it lies on.
+				cux[p] = 0; cuy[p] = 0; cvx[p] = 0; cvy[p] = 0;
+				if (round) {
+					const ox = x[p] - CENTRE, oy = y[p] - CENTRE, o2 = ox * ox + oy * oy;
+					if (o2 > lying2) { const out = up * ox + vp * oy; if (out > 0) { vx[p] = up - (out * ox) / o2; vy[p] = vp - (out * oy) / o2; } }
+				} else {
+					if ((x[p] < lying && up < 0) || (x[p] > far && up > 0)) vx[p] = 0;
+					if ((y[p] < lying && vp < 0) || (y[p] > far && vp > 0)) vy[p] = 0;
+				}
+			}
 			// ... then move it with the velocity half a step ahead.
 			let mx = x[p] + half * up, my = y[p] + half * vp;
 			if (round) {
@@ -7496,7 +7695,7 @@ function build(memory = null) {
 			cells.fill.fill(0); cells.mass.fill(0); cells.viscosity.fill(0); cells.count.fill(0); cells.fluid.fill(0);
 			if (several) { fine.fill.fill(0); fine.mass.fill(0); cells.kinds.fill(0); }
 			job[J_N] = particles.n; job[J_LAYER] = which; job[J_SEVERAL] = several ? 1 : 0; job[J_DT] = dt; job[J_GX] = gx; job[J_GY] = gy;
-			job[J_DRIFT] = options.driftSeconds; job[J_REACH] = options.driftReach; job[J_LIGHT] = gas.any ? GAS_BELOW : 0; job[J_LIGHTEN] = options.gasRise; if (options.air) faceUp(gx, gy); job[J_AFFINE] = options.affine; job[J_ROUND] = 0;
+			job[J_DRIFT] = options.driftSeconds; job[J_REACH] = options.driftReach; job[J_LIGHT] = gas.any ? GAS_BELOW : 0; job[J_LIGHTEN] = options.gasRise; if (options.air) faceUp(gx, gy); job[J_AFFINE] = options.affine; job[J_DROPS] = options.dropsRest ? 1 : 0; job[J_ROUND] = 0;
 			if (helped) together(1, PARTS);
 			else if (options.pieces) for (let part = 0; part < PARTS; part += 1) piece(1, part);
 			else scatter();
@@ -7589,7 +7788,7 @@ function build(memory = null) {
 		const cellKinds = cells.kinds, mixed = cells.mixed;
 		const uValue = U.value, uMass = U.mass, uVolume = U.volume, vValue = V.value, vMass = V.mass, vVolume = V.volume;
 		job[J_N] = n; job[J_SEVERAL] = several ? 1 : 0; job[J_DT] = dt; job[J_GX] = gx; job[J_GY] = gy;
-		job[J_DRIFT] = options.driftSeconds; job[J_REACH] = options.driftReach; job[J_LIGHT] = gas.any ? GAS_BELOW : 0; job[J_LIGHTEN] = options.gasRise; if (options.air) faceUp(gx, gy); job[J_AFFINE] = options.affine; job[J_ROUND] = wall.round ? 1 : 0;
+		job[J_DRIFT] = options.driftSeconds; job[J_REACH] = options.driftReach; job[J_LIGHT] = gas.any ? GAS_BELOW : 0; job[J_LIGHTEN] = options.gasRise; if (options.air) faceUp(gx, gy); job[J_AFFINE] = options.affine; job[J_DROPS] = options.dropsRest ? 1 : 0; job[J_ROUND] = wall.round ? 1 : 0;
 		// With helpers at work the two loops over the particles are shared out; `pieces` does the same on this thread alone, for the checks.
 		const helped = memory !== null && Atomics.load(ctl, ACTIVE) > 0;
 		if (helped) together(1, PARTS);
@@ -7673,7 +7872,7 @@ function build(memory = null) {
 		else gather(0, n);
 		if (sky.set === 0) liftSky(dt, gx, gy);
 		if (wheel.on) { const cos = wheel.cos, sin = wheel.sin; turnWheel(dt); keepOut(dt, cos, sin, 0); }
-		if (solids.on) { moveSolids(dt); keepOutOfSolids(0); }
+		if (solids.on) { moveSolids(dt); if (bound.n > 0) carryBound(); keepOutOfSolids(0); }
 		if (bag.on) { moveBag(dt); keepIn(false); }
 		if (ports.count > 0) {
 			for (let m = 0; m < ports.count; m += 1) if (ports.inlet[m] && pipes.flow[ports.pipe[m]] > 0) takeIn(m, dt);
@@ -8448,7 +8647,7 @@ function build(memory = null) {
 		// takes (BAG_LONGEST, BAG_MOST), and with liquid around it the two together what a tank may fill them to (BOX_MOST).
 		let spare = 0;
 		if (options.boiling) {
-			if (!bag.on) spare = (BOX_FULL * (wall.round ? Math.PI * RADIUS * RADIUS : SIZE * SIZE)) / AREA - own;
+			if (!bag.on) spare = (BOX_FULL * (wall.round ? Math.PI * RADIUS * RADIUS : SIZE * SIZE)) / AREA - own - bound.n;
 			else if (inHand === 1) spare = (BOX_MOST - bagArea) / AREA - own;
 			else {
 				const stretch = bagAround > 0 ? (0.9 * BAG_LONGEST * bag.n) / bagAround : 0;
@@ -8802,6 +9001,16 @@ function build(memory = null) {
 			else if (options.stepsAtMost > 0 && !bag.on && steps >= options.stepsAtMost - 1) { dt = remaining; stats.clipped += 1; }
 			// (With a bag, a last bit of the update shorter than a tenth of this step is taken along: on its own it costs a whole step.)
 			else if (bag.on && remaining - dt < 0.1 * dt) dt = remaining;
+			// (So it is while there is sand, and there it is no matter of cost. The stress that sand keeps from step to step
+			// was cut to what friction allowed in the step it was found in, a share of that step's pressure; and part of a
+			// step's pressure is a push — what it takes to stop what runs into a wall, or to take out what the particles'
+			// velocities do not agree on, within the step — which is the greater the shorter the step. After a sliver of a
+			// step the stress stands sized by that push, and the next step puts it on the faces for its whole length
+			// (`grainsToFaces`): after a last step of 0.02 ms, 400 times what friction ever held. A slide of sand that had just
+			// reached the far wall was thrown to the lid, up to 590 grains at up to 60 m/s: in 8 of 12 boxes of sand that were
+			// turned on their side or further and set level again, and with water over the sand an update gave up. With slivers
+			// of less than a thirtieth of a step taken along none was thrown; a tenth leaves room. Record 73.)
+			else if (grains.cells > 0 && options.grainSliver && remaining - dt < 0.1 * dt) dt = remaining;
 			step(dt, gx, gy);
 			lastGx = gx; lastGy = gy;
 			remaining -= dt; time += dt; steps += 1;
@@ -8889,12 +9098,15 @@ function build(memory = null) {
 		// those of the liquid around it. Each array is copied when it is next read after a particle has moved.
 		const joined = {}, joinedAt = {}, shown = {};
 		const view = (name) => {
-			const others = outer.particles.n;
+			// (Record 77: the grains that lumps hold come last. A bag's liquid and lumps do not go together.)
+			const others = outer.particles.n + bound.n;
 			if (others > 0) {
-				const mine = particles.n;
+				const mine = particles.n, around = outer.particles.n;
 				if (joinedAt[name] !== moves) {
 					joined[name] ??= new particles[name].constructor(CAPACITY);
-					joined[name].set(particles[name].subarray(0, mine)); joined[name].set(outer.particles[name].subarray(0, others), mine);
+					joined[name].set(particles[name].subarray(0, mine));
+					if (around > 0) joined[name].set(outer.particles[name].subarray(0, around), mine);
+					if (bound.n > 0) joined[name].set(bound[name].subarray(0, bound.n), mine + around);
 					joinedAt[name] = moves;
 				}
 				if (shown[name]?.length !== mine + others) shown[name] = joined[name].subarray(0, mine + others);
@@ -8904,9 +9116,12 @@ function build(memory = null) {
 			return views[name];
 		};
 		const state = {
-			get n() { return particles.n + outer.particles.n; },
+			get n() { return particles.n + outer.particles.n + bound.n; },
 			/** How many of them, the last ones, are the liquid around a bag. */
 			get around() { return outer.particles.n; },
+			/** How many of them, the last ones, are grains that lumps hold, and the block each of those belongs to (record 77). */
+			get bound() { return bound.n; },
+			get lumps() { return bound.lump.subarray(0, bound.n); },
 			/** Goes up whenever a pipe has taken particles out or put some in: the arrays then hold other particles than before. */
 			get exchanges() { return exchanges; }
 		};
@@ -9245,6 +9460,15 @@ function build(memory = null) {
 				strand(spec) { return strandOf(spec); },
 				add(spec) { live(); return addSolid(spec); },
 				remove(place) { live(); removeSolid(place); },
+				/**
+				 * Lumps (record 77): `bind(list, { fixed })` makes one block of the particles whose places `list` holds — the convex
+				 * shape around them, as heavy as they are — and returns its place among the blocks; the grains go where it goes.
+				 * `loose(place)` lets it go again: the grains are loose where they lie, the block is taken out (`remove` does the
+				 * same). `set` leaves the lumps in the box, after the blocks it puts in. `read().blocks[k].grains` says how many
+				 * grains a block holds (0: a block that was put in as one).
+				 */
+				bind(list, spec) { live(); return bindGrains(list, spec); },
+				loose(place) { live(); looseGrains(place); },
 				pull(place, to) { live(); pullSolid(place, to); },
 				read() { live(); return readSolids(); }
 			},
