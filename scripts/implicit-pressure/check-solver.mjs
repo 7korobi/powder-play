@@ -7,12 +7,16 @@
 // temperature of records 42 to 46; for the bubbles of blown air of record 49; for the box's own temperature of record 50;
 // and for the vapour by cell that the page draws as mist (record 51); and for what is dissolved in the liquids
 // (record 59): dyes, acid and base, sugar; and for the faucets, drains and outlets that shoot up of record 62; and
-// for what a mouth does to a bag in the liquid that lies over it (record 63).
+// for what a mouth does to a bag in the liquid that lies over it (record 63); and for water that comes to rest (record 81).
 // Run it after changing the solver:
 //
 //   node scripts/implicit-pressure/check-solver.mjs
 //
 // (check-viewer.mjs checks the page's engine on top of it; compare-solvers.mjs times two versions.)
+// (check-matter.mjs checks what holds together: lumps of grains, freezing and melting, and lumps that join, part and
+// break — records 77 to 80. Its checks up to record 79 were in this file, which then ran more than two minutes.)
+// (check-liquid.mjs checks the liquids themselves: stirred liquids that come back to layers, and the two things record 83 put right.)
+// (check-bag.mjs checks several bags in one box, which lie against one another: record 85.)
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
 
@@ -2081,15 +2085,16 @@ for (const gas of [0, 101325]) {
 		const fresh = (options = {}) => solver.createSimulation(options);
 		const wooden = box(0.1, 0.17, 0.03, 0.03, 500);
 		const withWheel = refused(() => { const s = fresh(); s.wheel.set({ x: 0.1, y: 0.1 }); s.solids.set([wooden]); }), wheelAfter = refused(() => { const s = fresh(); s.solids.set([wooden]); s.wheel.set({ x: 0.1, y: 0.1 }); });
-		const withBag = refused(() => { const s = fresh({ fill: 0 }); s.bag.set({ x: 0.1, y: 0.1, radius: 0.05 }); s.solids.set([wooden]); }), bagAfter = refused(() => { const s = fresh(); s.solids.set([wooden]); s.bag.set({ x: 0.1, y: 0.1, radius: 0.05 }); });
-		const round = refused(() => fresh({ shape: 'circle' }).solids.set([wooden])), gassy = refused(() => fresh({ atmosphere: 101325 }).solids.set([wooden]));
+		// (Record 86: blocks go beside a bag now. check-bag.mjs, section 29, has what was said here of a bag.)
+		// (Record 87: and under an atmosphere. check-gas.mjs, section 30, has what was said here of that.)
+		const round = refused(() => fresh({ shape: 'circle' }).solids.set([wooden]));
 		const thin = refused(() => fresh().solids.set([box(0.1, 0.17, 0.04, 0.006, 500)])), dented = refused(() => fresh().solids.set([{ corners: [[0, 0], [0.03, 0], [0.01, 0.01], [0, 0.03]], x: 0.1, y: 0.15 }]));
 		const many = refused(() => fresh().solids.set(Array.from({ length: 21 }, (_, k) => box(0.02 + 0.008 * k, 0.17, 0.012, 0.012, 500)))), wide = refused(() => fresh().solids.set([box(0.1, 0.1, 0.12, 0.03, 500)]));
 		const s = fresh();
 		s.solids.set([{ corners: [[0.03, 0], [0, 0.03], [0, 0]], x: 0.1, y: 0.15 }, box(0.001, 0.001, 0.02, 0.02, 500)]);
 		const [turned, corner] = s.solids.read().blocks;
-		check('blocks say what they do not go together with, and what a block may not be', withWheel && wheelAfter && withBag && bagAfter && round && gassy && thin && dented && many && wide,
-			[withWheel, wheelAfter, withBag, bagAfter, round, gassy, thin, dented, many, wide].map(Number).join(''));
+		check('blocks say what they do not go together with, and what a block may not be', withWheel && wheelAfter && round && thin && dented && many && wide,
+			[withWheel, wheelAfter, round, thin, dented, many, wide].map(Number).join(''));
 		check('corners given clockwise are turned, and a block put past a wall lies in the box', Math.abs(turned.area - 0.00045) < 1e-12 && Math.abs(turned.x - 0.11) < 1e-12 && Math.abs(turned.y - 0.16) < 1e-12 && within(corner) && Math.min(...corner.corners.map(([x]) => x)) > 0.0005);
 	}
 	// A wooden block floats, a heavy one sinks and lies on the floor, and the pressure reaches under it: it carries what the water it displaces weighs.
@@ -2353,10 +2358,11 @@ for (const gas of [0, 101325]) {
 			&& loose.blocks.length === 5 && loose.joints.length === 5 && loose.joints[0].a === 3 && loose.joints[0].b === 4 && loose.joints.at(-1).a === null && loose.joints.at(-1).b === 3
 			&& read.blocks.length === 8 && read.joints.length === 9 && read.joints.filter((joint) => joint.sealed).length === 7 && apart(read) < 1e-12,
 			`${made.blocks.length} links, ${made.joints.length} joints; laid ${read.blocks.length} and ${read.joints.length}, apart ${apart(read).toExponential(1)} m`);
+		// (Record 80: a box holds 48 joints, where it held 32. One more than it holds is refused.)
 		check('what is no strand and no joint is refused',
 			refused(() => s.solids.strand({ points: [[0.1, 0.1]] })) && refused(() => s.solids.strand({ points: [[0.1, 0.1], [0.101, 0.1]] }))
 			&& refused(() => s.solids.set(made.blocks, [{ a: 0, b: 0, x: 0.1, y: 0.1 }])) && refused(() => s.solids.set(made.blocks, [{ a: 0, b: 8, x: 0.1, y: 0.1 }])) && refused(() => s.solids.set(made.blocks, [{ a: 0, b: 1 }]))
-			&& refused(() => s.solids.set(made.blocks, Array.from({ length: 33 }, () => ({ a: 0, b: 1, x: 0.1, y: 0.1 })))));
+			&& refused(() => s.solids.set(made.blocks, Array.from({ length: 49 }, () => ({ a: 0, b: 1, x: 0.1, y: 0.1 })))));
 	}
 	// The lift on a thin block: that of the water it displaces, wherever on the grid it lies. (It is held by two pins, so that the pressure's force on it can be read.)
 	{
@@ -2552,146 +2558,85 @@ for (const gas of [0, 101325]) {
 		check('a slide of sand that reaches the far wall is not thrown', worst < 3 && thrown === 0 && steps <= 4, `the fastest grain of three boxes at ${worst.toFixed(2)} m/s, at most ${steps} steps an update`);
 	}
 }
-// 21. Lumps (record 77): grains that hold together and move as one thing — ice, a crystal, sand that has set. A lump is a block: the
-// convex shape around its grains, as heavy as they are and taking their room. The grains leave the box's particles and go where the lump goes. (The stiff
-// pieces of sand do not make a solid that floats: such a square drifted and turned without end and shed its grains. Record 75.)
+
+// 25. Water comes to rest (record 81). Water has no viscosity here, and nothing took its motion away: a box of water alone that was
+// shaken moved on, and then swayed by a millimetre for ever (record 22-2). Three options, each off as it was (the checks above hold
+// the box to that): `paneFriction`, the liquid rubs on the panes of a thin tank; `surfaceLeast`, a cell that has just become liquid
+// has the surface where it is; `solidsSkin`, after the particles were spread they are no longer pushed off a block's sides.
 {
 	const run = (simulation, updates, pull = down) => { let most = 0; for (let update = 0; update < updates; update += 1) most = Math.max(most, simulation.update(pull)); return most; };
-	const refused = (act) => { try { act(); return false; } catch { return true; } };
-	const three = () => solver.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6 });
-	/** The places of the box's own particles in a square. */
-	const squareOf = (simulation, x, y, side) => { const s = simulation.state, list = []; for (let p = 0; p < s.n - s.bound; p += 1) if (Math.abs(s.x[p] - x) < 0.5 * side && Math.abs(s.y[p] - y) < 0.5 * side) list.push(p); return list; };
-	/** Makes the particles of a square as dense as asked. (Before any lump is bound: after that the handle shows copies.) */
-	const dense = (simulation, x, y, side, density) => { for (const p of squareOf(simulation, x, y, side)) simulation.state.density[p] = density; };
-	/** How far the bound grains are from their places in their lumps (`own`: as `ownPlaces` found them), and how deep a grain lies outside its lump's shape. */
-	const ownPlaces = (simulation) => { const s = simulation.state, blocks = simulation.solids.read().blocks, from = s.n - s.bound, own = []; for (let q = 0; q < s.bound; q += 1) { const b = blocks[s.lumps[q]], rx = s.x[from + q] - b.x, ry = s.y[from + q] - b.y; own.push([rx * b.cos + ry * b.sin, -rx * b.sin + ry * b.cos]); } return own; };
-	const behind = (corners, x, y) => { let least = Infinity; for (let k = 0; k < corners.length; k += 1) { const [ax, ay] = corners[k], [bx, by] = corners[(k + 1) % corners.length], ex = bx - ax, ey = by - ay; least = Math.min(least, ((x - ax) * -ey + (y - ay) * ex) / Math.hypot(ex, ey)); } return least; };
-	const carried = (simulation, own) => {
-		const s = simulation.state, blocks = simulation.solids.read().blocks, from = s.n - s.bound; let off = 0, out = 0, wet = 0;
-		for (let q = 0; q < s.bound; q += 1) { const b = blocks[s.lumps[q]]; off = Math.max(off, Math.hypot(s.x[from + q] - (b.x + own[q][0] * b.cos - own[q][1] * b.sin), s.y[from + q] - (b.y + own[q][0] * b.sin + own[q][1] * b.cos))); if (behind(b.corners, s.x[from + q], s.y[from + q]) < 0) out += 1; }
-		for (const b of blocks) if (b.grains > 0) for (let p = 0; p < from; p += 1) wet = Math.max(wet, behind(b.corners, s.x[p], s.y[p]));
-		return { off, out, wet };
-	};
-	const moving = (simulation) => { const s = simulation.state; let mass = 0, px = 0, py = 0, fastest = 0; for (let p = 0; p < s.n; p += 1) { const m = s.density[p] * AREA; mass += m; px += m * s.vx[p]; py += m * s.vy[p]; fastest = Math.max(fastest, Math.hypot(s.vx[p], s.vy[p])); } return { mass, px, py, fastest }; };
-	/** The fastest a block went, and turned, in a second at rest. */
-	const settled = (simulation, place) => { let speed = 0, spin = 0; for (let update = 0; update < 120; update += 1) { simulation.update(down); const b = simulation.solids.read().blocks[place]; speed = Math.max(speed, Math.hypot(b.vx, b.vy)); spin = Math.max(spin, Math.abs(b.spin)); } return { speed, spin }; };
+	const CALM = { paneFriction: 0.5, surfaceLeast: 0.000001, solidsSkin: false };
+	const mean = (simulation, key, from = 0, to = simulation.state.n) => { const values = simulation.state[key]; let sum = 0; for (let p = from; p < to; p += 1) sum += values[p]; return sum / (to - from); };
+	const speed = (simulation, from = 0, to = simulation.state.n) => { const { vx, vy } = simulation.state; let sum = 0; for (let p = from; p < to; p += 1) sum += vx[p] ** 2 + vy[p] ** 2; return Math.sqrt(sum / (to - from)); };
+	/** Half of how far the liquid's middle swings from side to side in the next second, and its speed on the average of that second. */
+	/** Where the particles are and how they move after some updates, to tell whether two boxes computed the same. */
+	const after = (options, pull, updates) => { const simulation = solver.createSimulation(options); run(simulation, updates, pull); const s = simulation.state; return [s.x, s.y, s.vx, s.vy].map((values) => Float64Array.from(values.subarray(0, s.n))); };
+	const alike = (one, other) => one.every((values, k) => values.length === other[k].length && values.every((value, p) => value === other[k][p]));
+	const swing = (simulation) => { let low = Infinity, high = -Infinity, fast = 0; for (let update = 0; update < 120; update += 1) { simulation.update(down); const x = mean(simulation, 'x'); if (x < low) low = x; if (x > high) high = x; fast += speed(simulation) / 120; } return { sway: 0.5 * (high - low), speed: fast }; };
 	{
-		const ice = solver.createSimulation({ liquids: ['water', 'ice'], fill: 0.5 }).kinds.find(({ name }) => name === 'ice');
-		check('there are grains as light as ice', ice?.density === 917, `${ice?.density} kg/m^3`);
+		// The surface starts tilted by 2.5 mm at the walls, and the water sways. As it was, the sway holds at a millimetre: the correction of
+		// the volume feeds it what it loses. Rubbing on the panes at 0.5 a second takes it away in twenty seconds.
+		const tilted = (options) => { const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.5, tilt: 0.0025, ...options }); run(simulation, 19 * 120); return { ...swing(simulation), unconverged: simulation.stats.unconverged }; };
+		const free = tilted({}), rubbed = tilted({ paneFriction: 0.5 });
+		check('water alone sways on for ever as it was; rubbing on the panes, it has stopped after twenty seconds', free.sway > 0.0007 && rubbed.sway < 0.00005 && rubbed.speed < 0.0005 && rubbed.unconverged === 0, `in the twentieth second the middle swings ${(free.sway * 1000).toFixed(2)} mm to each side as it was, ${(rubbed.sway * 1000).toFixed(3)} mm with the panes (${(rubbed.speed * 1000).toFixed(2)} mm/s)`);
 	}
 	{
-		// Binding: the grains leave the box's particles, and the block has their mass and their momentum.
-		const simulation = three();
-		run(simulation, 60, shake(0.3, 2));
-		dense(simulation, 0.1, 0.07, 0.03, 917);
-		const s = simulation.state, list = squareOf(simulation, 0.1, 0.07, 0.03), all = s.n, before = moving(simulation);
-		let mass = 0, px = 0, py = 0; const were = list.map((p) => [s.x[p], s.y[p], s.kind[p], s.warmth[p]]);
-		for (const p of list) { const m = s.density[p] * AREA; mass += m; px += m * s.vx[p]; py += m * s.vy[p]; }
-		const place = simulation.solids.bind(list), b = simulation.solids.read().blocks[place], from = s.n - s.bound;
-		let found = 0; for (let q = 0; q < s.bound; q += 1) if (were.some(([x, y, kind, warmth]) => x === s.x[from + q] && y === s.y[from + q] && kind === s.kind[from + q] && warmth === s.warmth[from + q])) found += 1;
-		check('binding takes the grains out of the box\'s particles and shows them after those', place === 0 && s.n === all && s.bound === list.length && b.grains === list.length && s.lumps.length === list.length && s.lumps.every((lump) => lump === 0) && found === list.length, `${list.length} of ${all} bound, ${found} where they were, as they were`);
-		check('a lump is as heavy as its grains and moves as they did on the whole', Math.abs(b.mass - mass) < 1e-9 * mass && Math.abs(b.mass * b.vx - px) < 1e-9 * mass && Math.abs(b.mass * b.vy - py) < 1e-9 * mass && Math.abs(moving(simulation).mass - before.mass) < 1e-9 * before.mass, `${(b.mass * 1000).toFixed(3)} g per mm of depth, (${(b.vx * 1000).toFixed(1)}, ${(b.vy * 1000).toFixed(1)}) mm/s`);
-		check('a lump is the convex shape around its grains, takes the room they took and is as dense as they are', b.corners.length >= 4 && b.corners.length <= 12 && Math.abs(b.area - list.length * AREA) < 1e-6 * b.area && Math.abs(b.density - 917) < 1e-3 && carried(simulation, ownPlaces(simulation)).out === 0, `${b.corners.length} corners, ${(b.area * 1e6).toFixed(2)} mm^2 for ${(list.length * AREA * 1e6).toFixed(2)} mm^2 of grains, ${b.density.toFixed(2)} kg/m^3`);
+		// Shaken for four seconds at the sway's own pace, then left. As it was the box is still sloshing half a minute later.
+		const shaken = (options) => { const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.6, ...options }); const most = run(simulation, 480, shake(0.5, 2)), wild = speed(simulation); run(simulation, 14 * 120); return { ...swing(simulation), wild, most, height: mean(simulation, 'y'), unconverged: simulation.stats.unconverged }; };
+		const free = shaken({}), rubbed = shaken({ paneFriction: 0.5 });
+		check('a shaken box of water is at rest fifteen seconds later; as it was it sloshes on', free.speed > 0.02 && rubbed.speed < 0.012 && rubbed.speed < 0.15 * free.speed && rubbed.wild > 0.5 * free.wild && rubbed.most <= 4 && rubbed.unconverged === 0, `${(rubbed.speed * 1000).toFixed(1)} mm/s in the fifteenth second (as it was ${(free.speed * 1000).toFixed(0)}); at the end of the shake ${(rubbed.wild * 1000).toFixed(0)} mm/s (${(free.wild * 1000).toFixed(0)})`);
+		check('and it keeps its volume', Math.abs(rubbed.height - 0.06) < 0.0003, `its middle stands ${(rubbed.height * 1000).toFixed(2)} mm high (60 as it was filled)`);
 	}
 	{
-		// Grains that turn make a lump that turns.
-		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.5 }), s = simulation.state, list = squareOf(simulation, 0.1, 0.05, 0.03);
-		for (const p of list) { s.vx[p] = 0.1 - 3 * (s.y[p] - 0.05); s.vy[p] = 0.05 + 3 * (s.x[p] - 0.1); }
-		simulation.solids.bind(list);
-		const b = simulation.solids.read().blocks[0];
-		check('a lump turns as its grains did', Math.abs(b.spin - 3) < 0.1 && Math.abs(b.vx - 0.1) < 0.001 && Math.abs(b.vy - 0.05) < 0.001, `${b.spin.toFixed(3)} rad/s for 3, (${(b.vx * 1000).toFixed(2)}, ${(b.vy * 1000).toFixed(2)}) mm/s for (100, 50)`);
+		// What the panes take: a liquid in free fall (the box is turned over, and the water leaves the floor) gains g x dt in a step and
+		// keeps 1 / (1 + 0.5 dt) of its speed. Oil and sand do not rub: their boxes compute what they did.
+		const fallen = (liquids, paneFriction) => { const simulation = solver.createSimulation({ liquids, fill: 0.3, paneFriction }); run(simulation, 12, () => [0, G]); return mean(simulation, 'vy'); };
+		const keeps = 1 / (1 + 0.5 / 120);
+		let law = 0; for (let step = 0; step < 12; step += 1) law = law * keeps + G / 120;
+		const free = fallen(['water'], 0), rubbed = fallen(['water'], 0.5);
+		check('water in free fall loses its speed against the panes at the rate that is set', free > 0.97 && Math.abs(rubbed / free - law / (G * 0.1)) < 0.002 && free - rubbed > 0.015, `after a tenth of a second ${rubbed.toFixed(4)} m/s, ${(rubbed / free).toFixed(4)} of the ${free.toFixed(4)} without panes (${(law / (G * 0.1)).toFixed(4)} by the rate)`);
+		const same = (liquids) => alike(after({ liquids, fill: 0.5 }, shake(0.5, 2), 120), after({ liquids, fill: 0.5, paneFriction: 0.5 }, shake(0.5, 2), 120));
+		check('oil and sand do not rub on the panes: the same bits', same(['oil']) && same(['sand']) && !same(['water']));
 	}
 	{
-		// It floats where a block of its weight floats, comes to rest, and carries its grains to the bit.
-		const simulation = three();
-		dense(simulation, 0.1, 0.07, 0.03, 917);
-		const place = simulation.solids.bind(squareOf(simulation, 0.1, 0.07, 0.03)), own = ownPlaces(simulation), all = simulation.state.n;
-		// (A square of this weight floats on a corner there: it takes some seconds to turn to that.)
-		const most = run(simulation, 1080), rest = settled(simulation, place), b = simulation.solids.read().blocks[place], kept = carried(simulation, own);
-		check('a lump lighter than water and heavier than oil comes to rest between the two', rest.speed < 0.003 && rest.spin < 0.1 && b.y > 0.07 && b.y < 0.088 && most <= 2 && simulation.stats.unconverged === 0, `middle at ${(b.y * 1000).toFixed(1)} mm (the two meet at 80), ${(rest.speed * 1000).toFixed(2)} mm/s and ${rest.spin.toFixed(3)} rad/s at the most in the tenth second`);
-		check('its grains are where the lump puts them, and no liquid is in it', kept.off < 1e-12 && kept.out === 0 && kept.wet < 0.5 * 0.0025 && simulation.state.n === all, `grains off by ${kept.off.toExponential(1)} m, ${kept.out} outside, liquid ${(kept.wet * 1000).toFixed(2)} mm deep in it at the most`);
-		// Shaken hard: it stays one thing.
-		const hard = run(simulation, 480, shake(2, 0.8)), after = carried(simulation, own), then = simulation.solids.read().blocks[place];
-		check('shaken at 2 g it stays one thing', hard <= 8 && after.off < 1e-12 && after.out === 0 && after.wet < 0.5 * 0.0025 && simulation.state.n === all && then.grains === own.length && simulation.stats.unconverged === 0, `${hard} steps an update at the most, grains off by ${after.off.toExponential(1)} m, liquid ${(after.wet * 1000).toFixed(2)} mm deep in it`);
-		// Let go: the grains are the box's again, where they lay and moving as the lump moved.
-		const s = simulation.state, from = s.n - s.bound, lay = Array.from({ length: s.bound }, (_, q) => [s.x[from + q], s.y[from + q]]), mass = moving(simulation).mass;
-		simulation.solids.loose(place);
-		let back = 0, apart = 0;
-		for (let p = s.n - lay.length; p < s.n; p += 1) {
-			if (lay.some(([x, y]) => s.x[p] === x && s.y[p] === y)) back += 1;
-			apart = Math.max(apart, Math.hypot(s.vx[p] - (then.vx - then.spin * (s.y[p] - then.y)), s.vy[p] - (then.vy + then.spin * (s.x[p] - then.x))));
-		}
-		check('let go, the grains are the box\'s own again, where they lay and moving as the lump moved there', s.bound === 0 && s.n === all && simulation.solids.read() === null && back === lay.length && apart < 1e-12 && Math.abs(moving(simulation).mass - mass) < 1e-9 * mass, `${back} of ${lay.length} where they lay, their speeds off the lump's by ${apart.toExponential(1)} m/s at the most`);
-		const on = run(simulation, 240), calm = moving(simulation);
-		check('and the box goes on calmly', on <= 8 && calm.fastest < 1 && simulation.stats.unconverged === 0, `${on} steps an update at the most, fastest ${(calm.fastest * 1000).toFixed(0)} mm/s two seconds on`);
+		// Water at rest whose surface lies in the middle of a row of cells. As it was, the cells of that row changed sides all the time, and
+		// each change pushed: the top of the water stirred for ever.
+		const still = (options) => {
+			const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.6125, ...options });
+			run(simulation, 600);
+			const s = simulation.state; let sum = 0, count = 0;
+			for (let update = 0; update < 120; update += 1) { simulation.update(down); for (let p = 0; p < s.n; p += 1) if (s.y[p] > 0.105) { sum += s.vx[p] ** 2 + s.vy[p] ** 2; count += 1; } }
+			return { top: Math.sqrt(sum / count), iterations: simulation.stats.iterations / simulation.stats.steps, unconverged: simulation.stats.unconverged };
+		};
+		const was = still({}), now = still({ surfaceLeast: 0.000001 });
+		check('water whose surface lies in the middle of a row of cells lies still', was.top > 0.0015 && now.top < 0.0003 && now.iterations < 0.6 * was.iterations && now.unconverged === 0, `its top 15 mm move at ${(now.top * 1000).toFixed(2)} mm/s (${(was.top * 1000).toFixed(1)} as it was); ${now.iterations.toFixed(1)} iterations a step (${was.iterations.toFixed(1)})`);
+		check('sand keeps its tenth of a cell: the same bits', alike(after({ liquids: ['sand'], fill: 0.4 }, shake(0.5, 2), 240), after({ liquids: ['sand'], fill: 0.4, surfaceLeast: 0.000001 }, shake(0.5, 2), 240)));
 	}
 	{
-		// Heavy lumps sink, lie on the floor and on one another, and a block lies on them.
-		const simulation = three();
-		dense(simulation, 0.1, 0.03, 0.03, 2500); dense(simulation, 0.1, 0.065, 0.03, 2500);
-		const low = simulation.solids.bind(squareOf(simulation, 0.1, 0.03, 0.03)), high = simulation.solids.bind(squareOf(simulation, 0.1, 0.065, 0.03)), own = ownPlaces(simulation);
-		const top = simulation.solids.add({ shape: 'box', width: 0.03, height: 0.03, x: 0.1, y: 0.105, density: 2500 });
-		const most = run(simulation, 600), read = simulation.solids.read(), [a, b, c] = read.blocks, kept = carried(simulation, own), floor = Math.min(...a.corners.map(([, y]) => y));
-		check('two heavy lumps and a block lie on one another at rest', low === 0 && high === 1 && top === 2 && [a, b, c].every((k) => Math.hypot(k.vx, k.vy) < 0.0005) && floor < 0.001 && a.y < b.y - 0.025 && b.y < c.y - 0.025 && read.touching.length >= 3 && most <= 3 && simulation.stats.unconverged === 0 && kept.off < 1e-12 && kept.out === 0, `middles at ${[a, b, c].map((k) => (k.y * 1000).toFixed(1)).join(', ')} mm, the lowest ${(floor * 1000).toFixed(2)} mm off the floor, ${read.touching.length} rows touching, ${most} steps at the most`);
+		// A plate as heavy as ice floats with a millimetre and a half above the water. As it was it bobbed and rocked for ever: the water
+		// under it swayed, the top of the water stirred, and what was pushed off its sides came over its top and ran off again.
+		const floats = (options) => {
+			const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.6, ...options });
+			simulation.solids.set([{ shape: 'box', width: 0.04, height: 0.02, x: 0.1, y: 0.1125, density: 917 }]);
+			const most = run(simulation, 20 * 120);
+			let fast = 0, spin = 0, low = Infinity, high = -Infinity;
+			for (let update = 0; update < 600; update += 1) { simulation.update(down); const b = simulation.solids.read().blocks[0]; fast += Math.hypot(b.vx, b.vy) / 600; spin += Math.abs(b.spin) / 600; if (b.y < low) low = b.y; if (b.y > high) high = b.y; }
+			return { fast, spin, bob: 0.5 * (high - low), most, y: simulation.solids.read().blocks[0].y, unconverged: simulation.stats.unconverged };
+		};
+		const was = floats({}), now = floats(CALM);
+		check('a plate as heavy as ice comes to rest on water alone', was.fast > 0.004 && now.fast < 0.002 && now.spin < 0.2 && now.bob < 0.0003 && Math.abs(now.y - 0.1125) < 0.003 && now.most <= 2 && now.unconverged === 0, `from the 20th to the 25th second ${(now.fast * 1000).toFixed(2)} mm/s and ${now.spin.toFixed(3)} rad/s, bobbing by ${(now.bob * 1000).toFixed(2)} mm (as it was ${(was.fast * 1000).toFixed(1)} mm/s, ${was.spin.toFixed(2)} rad/s, ${(was.bob * 1000).toFixed(2)} mm)`);
 	}
 	{
-		// Places among the blocks: a block taken out before a lump, blocks set anew, a set that is refused.
-		const simulation = three(), s = simulation.state;
-		dense(simulation, 0.1, 0.07, 0.03, 917); dense(simulation, 0.16, 0.03, 0.02, 2500);
-		simulation.solids.add({ shape: 'box', width: 0.02, height: 0.02, x: 0.04, y: 0.15, density: 600 });
-		const one = simulation.solids.bind(squareOf(simulation, 0.1, 0.07, 0.03)), two = simulation.solids.bind(squareOf(simulation, 0.16, 0.03, 0.02)), own = ownPlaces(simulation), all = s.n;
-		const counts = () => simulation.solids.read().blocks.map((b) => b.grains).join(','), whose = () => { const of = new Map(); for (const lump of s.lumps) of.set(lump, (of.get(lump) ?? 0) + 1); return [...of].sort((a, b) => a[0] - b[0]).map(([lump, count]) => `${lump}:${count}`).join(','); };
-		const first = `${counts()} ${whose()}`;
-		run(simulation, 60);
-		simulation.solids.remove(0);
-		const removed = `${counts()} ${whose()}`, afterRemove = carried(simulation, own);
-		simulation.solids.set([{ shape: 'box', width: 0.02, height: 0.02, x: 0.04, y: 0.15, density: 600 }, { shape: 'disc', radius: 0.01, sides: 8, x: 0.07, y: 0.15, density: 600 }]);
-		const set = `${counts()} ${whose()}`, afterSet = carried(simulation, own);
-		const bad = refused(() => simulation.solids.set([{ shape: 'box', width: 0.02, height: 0.02, x: 0.04, y: 0.15 }, { shape: 'box', width: 0.001, height: 0.02, x: 0.07, y: 0.15 }]));
-		const kept = `${counts()} ${whose()}`, afterBad = carried(simulation, own);
-		simulation.solids.set([]);
-		const emptied = `${counts()} ${whose()}`;
-		const most = run(simulation, 120), on = carried(simulation, own);
-		check('a lump keeps its grains when the blocks before it are taken out or set anew', one === 1 && two === 2 && first === '0,144,64 1:144,2:64' && removed === '144,64 0:144,1:64' && set === '0,0,144,64 2:144,3:64' && bad && kept === '0,144,64 1:144,2:64' && emptied === '144,64 0:144,1:64' && [afterRemove, afterSet, afterBad, on].every((k) => k.off < 1e-12 && k.out === 0) && s.n === all && most <= 3, `grains by block ${first} -> ${removed} -> ${set} -> ${kept} -> ${emptied}`);
-		simulation.solids.loose(1); simulation.solids.loose(0);
-		check('with its lumps let go, a box has no blocks', s.bound === 0 && s.n === all && simulation.solids.read() === null);
-	}
-	{
-		// A tap counts what the lumps hold as part of what is in the box.
-		const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.6 }), s = simulation.state;
-		dense(simulation, 0.1, 0.03, 0.05, 2500);
-		const place = simulation.solids.bind(squareOf(simulation, 0.1, 0.03, 0.05)), held = s.bound, first = s.n;
-		simulation.pipes.set([{ flow: 0.003, source: 'water', outlets: [{ x: 0.05, y: 0.19, radius: 0.008 }] }]);
-		let most = 0; for (let update = 0; update < 1200; update += 1) { simulation.update(down); most = Math.max(most, s.n); }
-		check('a tap fills the box to nine tenths, the lump\'s grains counted', most === 5760 && s.n === 5760 && s.bound === held && held === 400 && simulation.solids.read().blocks[place].grains === 400, `${first} -> ${s.n} particles, ${held} of them in the lump`);
-	}
-	{
-		// Sand that has set, in a bed of sand under water: shaken, and let go again.
-		const simulation = solver.createSimulation({ liquids: ['water', 'sand'], fill: 0.6 }), s = simulation.state;
-		run(simulation, 240);
-		const list = []; for (let p = 0; p < s.n; p += 1) if (s.density[p] > 1700 && Math.abs(s.x[p] - 0.1) < 0.02 && s.y[p] > 0.02 && s.y[p] < 0.05) list.push(p);
-		const place = simulation.solids.bind(list), own = ownPlaces(simulation);
-		const shaken = run(simulation, 360, shake(0.5, 2)), kept = carried(simulation, own), cells = simulation.grains.read().cells;
-		simulation.solids.loose(place);
-		const on = run(simulation, 360), calm = moving(simulation), after = simulation.grains.read().cells;
-		check('sand that has set is shaken as one thing in its bed, and is sand again when let go', list.length === 192 && shaken <= 6 && kept.off < 1e-12 && kept.out === 0 && on <= 4 && calm.fastest < 1 && after > cells && s.bound === 0 && simulation.stats.unconverged === 0, `${list.length} grains; ${shaken} steps an update at the most while shaken, ${on} after; cells of sand ${cells} with the lump, ${after} without; fastest ${(calm.fastest * 1000).toFixed(0)} mm/s`);
-	}
-	{
-		// What is refused, and nothing is changed by the asking.
-		const water = () => solver.createSimulation({ liquids: ['water'], fill: 0.5 });
-		const rowOf = (simulation, halfWide, halfHigh) => { const s = simulation.state, list = []; for (let p = 0; p < s.n; p += 1) if (Math.abs(s.x[p] - 0.1) < halfWide && Math.abs(s.y[p] - 0.05) < halfHigh) list.push(p); return list; };
-		const tried = (attempt, make = water) => { const simulation = make(), all = simulation.state.n; return refused(() => attempt(simulation)) && simulation.state.n === all && simulation.state.bound === 0; };
-		check('a lump needs three grains that are particles of the box', tried((simulation) => simulation.solids.bind([0, 1])) && tried((simulation) => simulation.solids.bind([0, 1, 99999])) && tried((simulation) => simulation.solids.bind(7)));
-		check('a lump is as thick and as small as a block has to be', tried((simulation) => simulation.solids.bind(rowOf(simulation, 0.02, 0.0025))) && tried((simulation) => simulation.solids.bind(rowOf(simulation, 0.06, 0.01))));
-		const bent = (simulation) => { const s = simulation.state, list = []; for (let p = 0; p < s.n; p += 1) if ((Math.abs(s.x[p] - 0.08) < 0.006 && Math.abs(s.y[p] - 0.05) < 0.02) || (Math.abs(s.y[p] - 0.035) < 0.006 && s.x[p] > 0.08 && s.x[p] < 0.12)) list.push(p); simulation.solids.bind(list); };
-		const hollow = (simulation) => { const s = simulation.state, list = []; for (let p = 0; p < s.n; p += 1) { const d = Math.hypot(s.x[p] - 0.1, s.y[p] - 0.05); if (d < 0.03 && d > 0.018) list.push(p); } simulation.solids.bind(list); };
-		check('grains that lie as a bent or a hollow shape are not bound as one lump', tried(bent) && tried(hollow));
-		check('a lump is not made of gas', tried((simulation) => { const list = rowOf(simulation, 0.015, 0.015); simulation.state.density[list[0]] = 100; simulation.solids.bind(list); }));
-		const square = (simulation) => simulation.solids.bind(rowOf(simulation, 0.015, 0.015));
-		const withWheel = () => { const simulation = water(); simulation.wheel.set(WHEEL); return simulation; }, withBag = () => { const simulation = solver.createSimulation({ liquids: ['water'], fill: 0 }); simulation.bag.set({ x: 0.1, y: 0.06, radius: 0.03 }); return simulation; };
-		const said = [tried(square, () => solver.createSimulation({ liquids: ['water'], fill: 0.5, atmosphere: 101325 })), tried(square, withWheel), tried((simulation) => simulation.solids.bind([0, 1, 2]), withBag), tried(square, () => solver.createSimulation({ liquids: ['water'], fill: 0.5, shape: 'circle' }))];
-		check('lumps go where blocks go: not with an atmosphere, a wheel, a bag or the round wall', said.every(Boolean), said.every(Boolean) ? '' : `refused: ${said.join(', ')}`);
-		check('only a lump is let go', tried((simulation) => { simulation.solids.add({ x: 0.1, y: 0.15 }); simulation.solids.loose(0); }) && tried((simulation) => simulation.solids.loose(0)));
+		// A bag of oil in water: the water around it rubs too (it is the second liquid of the box).
+		const around = (options) => {
+			const simulation = solver.createSimulation({ liquids: ['water'], fill: 0.7, ...options });
+			simulation.bag.set({ x: 0.1, y: 0.06, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, liquid: 'oil', immersed: true });
+			run(simulation, 240, shake(0.5, 2)); run(simulation, 8 * 120);
+			const s = simulation.state;
+			return { speed: speed(simulation, s.n - s.around, s.n), around: s.around, unconverged: simulation.stats.unconverged };
+		};
+		const free = around({}), rubbed = around({ paneFriction: 0.5 });
+		check('the water around a bag rubs on the panes as the box\'s own does', free.around > 3000 && rubbed.around === free.around && rubbed.speed < 0.4 * free.speed && rubbed.unconverged === 0, `eight seconds after a shake ${(rubbed.speed * 1000).toFixed(1)} mm/s (as it was ${(free.speed * 1000).toFixed(1)})`);
 	}
 }
 
@@ -2806,20 +2751,6 @@ if (typeof SharedArrayBuffer === 'function') {
 		check(`with ${wanted} helper(s), the same bits as one thread: blocks, shake`, at < 0 && a === b && one.solids.read().blocks.length === 3, at < 0 ? '' : `differs at update ${at}`);
 	}
 	{
-		// With a lump (record 77): its grains are not among the particles the threads take. They are carried on the thread that runs the box.
-		const make = (module) => {
-			const simulation = module.createSimulation({ liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6 }), s = simulation.state, list = [];
-			for (let p = 0; p < s.n; p += 1) if (Math.abs(s.x[p] - 0.1) < 0.015 && Math.abs(s.y[p] - 0.07) < 0.015) { s.density[p] = 917; list.push(p); }
-			simulation.solids.bind(list);
-			return simulation;
-		};
-		const one = make(solver), many = make(shared);
-		many.threads.use(wanted, true);
-		const at = firstDifference(one, many, shake(0.5, 2), 180), a = JSON.stringify(one.solids.read().blocks), b = JSON.stringify(many.solids.read().blocks);
-		many.threads.use(0, false);
-		check(`with ${wanted} helper(s), the same bits as one thread: a lump, shake`, at < 0 && a === b && one.state.bound === 144 && many.state.bound === 144, at < 0 ? '' : `differs at update ${at}`);
-	}
-	{
 		// With sand (record 70): its stress is found on the thread that runs the box, and the threads' grains are held still there.
 		const make = (module) => module.createSimulation({ liquids: ['water', 'sand'], arrangement: 'columns', fill: 0.6 });
 		const one = make(solver), many = make(shared);
@@ -2841,6 +2772,15 @@ if (typeof SharedArrayBuffer === 'function') {
 		const at = firstDifference(one, many, shake(0.5, 2), 180), a = JSON.stringify(one.solids.read()), b = JSON.stringify(many.solids.read());
 		many.threads.use(0, false);
 		check(`with ${wanted} helper(s), the same bits as one thread: a strand, shake`, at < 0 && a === b && one.solids.read().joints.length === 9, at < 0 ? '' : `differs at update ${at}`);
+	}
+	{
+		// With the panes, the surface where it is and no push off a block's sides (record 81): the rubbing is done on the thread that runs the box.
+		const make = (module) => { const made = module.createSimulation({ liquids: ['water'], fill: 0.6, paneFriction: 0.5, surfaceLeast: 0.000001, solidsSkin: false }); made.solids.set([{ shape: 'box', width: 0.04, height: 0.02, x: 0.1, y: 0.13, density: 917 }]); return made; };
+		const one = make(solver), many = make(shared);
+		many.threads.use(wanted, true);
+		const at = firstDifference(one, many, shake(0.5, 2), 180), a = JSON.stringify(one.solids.read()), b = JSON.stringify(many.solids.read());
+		many.threads.use(0, false);
+		check(`with ${wanted} helper(s), the same bits as one thread: water that rubs on the panes, a block, shake`, at < 0 && a === b && one.solids.read().blocks.length === 1, at < 0 ? '' : `differs at update ${at}`);
 	}
 	for (const worker of workers) await worker.terminate();
 } else console.log('skip helper threads: no SharedArrayBuffer here');

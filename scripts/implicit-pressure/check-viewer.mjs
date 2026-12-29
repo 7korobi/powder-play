@@ -3,6 +3,8 @@
 // script moves. Run it after changing viewer.html or mac-apic.mjs:
 //
 //   node scripts/implicit-pressure/build-viewer.mjs && node scripts/implicit-pressure/check-viewer.mjs
+//
+// (check-viewer-2.mjs goes on from here: this file takes as long as one run may. Several bags on the page, record 85.)
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1387,7 +1389,8 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 }
 
 // 36. Blocks (record 69): the blocks the page asks for reach the solver, the frames carry their corners, a finger pulls one, and what
-// they do not go together with (a wheel, a bag, the round wall, an atmosphere) makes them wait and fails nothing.
+// they do not go together with (a wheel, the round wall) makes them wait and fails nothing. Beside a bag they are laid
+// (record 86: check-viewer-2.mjs, section 44, has more of that), and under an atmosphere (record 87: section 45 there).
 {
 	const h = harness();
 	const last = () => h.sent.findLast((message) => message.type === 'frame');
@@ -1429,7 +1432,7 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	h.receive({ ...water, bag: { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40, friction: 0.5, immersed: true, liquid: 'oil' } });
 	h.receive({ type: 'blocks', blocks: asked });
 	h.pass(200);
-	check('with a bag none are laid or shown', !last().blocks && Boolean(last().bag) && h.simulation.solids.read() === null && !failed());
+	check('with a bag they are laid beside it', last().blocks?.length === 3 && Boolean(last().bag) && h.simulation.solids.read()?.blocks.length === 3 && !failed());
 	h.receive({ ...water, shape: 'circle' });
 	h.pass(200);
 	check('nor in the round wall', !last().blocks && h.simulation.solids.read() === null && !failed());
@@ -1531,6 +1534,201 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	h.receive({ type: 'blocks', blocks: [], strand: null });
 	h.pass(50);
 	check('taken away, the frames tell of no blocks', !last().blocks && h.simulation.solids.read() === null && !failed());
+}
+// 39. Freezing on the page (record 79): it is on from the start. A point that cools water makes ice, which the frames name, and a lump of
+// it is told as a block that is a lump. A wheel and lumps do not go together: the lumps are let go.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	/** How many particles the frames tell to be of a kind, by the names and the kinds they last gave. */
+	const told = (name) => {
+		const index = h.sent.findLast((message) => message.type === 'frame' && message.liquids)?.liquids.findIndex((liquid) => liquid.name === name) ?? -1, kinds = h.sent.findLast((message) => message.type === 'frame' && message.kind)?.kind;
+		let count = 0;
+		if (index >= 0 && kinds) for (const kind of kinds) if (kind === index) count += 1;
+		return count;
+	};
+	h.receive({ type: 'tune', values: {} });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.7, shape: 'box' });
+	h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.125, radius: 0.015, power: -400 }] });
+	h.pass(5000);
+	const heat = h.simulation.heat.read(), state = h.simulation.state, frame = last();
+	check('the page has freezing on: a point that cools water makes ice, and the frames name it', h.simulation.options.freezing === true && heat.frozen > 60 && told('ice') > 60 && told('ice') + told('water') === state.n && !failed(), `${heat.frozen} frozen, ${told('ice')} of ${state.n} particles told as ice`);
+	check('the frames show the grains that a lump holds, and the lump as a block', state.bound > 40 && frame.positions.length === 2 * state.n && frame.blocks?.length >= 1 && frame.blocks.every((block) => block.lump === true && block.corners.length >= 6) && !failed(), `${state.bound} grains in ${frame.blocks?.length} lump(s)`);
+	h.receive({ type: 'wheel', wheel: { x: 0.06, y: 0.05, radius: 0.03, thickness: 0.008, paddles: 6, drive: 'free', speed: 0, friction: 0.5 } });
+	h.pass(1000);
+	check('a wheel is set while there are lumps of ice: the lumps are let go, and the ice lies loose', !failed() && h.simulation.wheel.read() !== null && h.simulation.solids.read() === null && h.simulation.state.bound === 0 && !last().blocks && told('ice') > 20, `${told('ice')} grains of ice, none in a lump`);
+	h.receive({ type: 'tune', values: { freezing: false } });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.7, shape: 'box' });
+	h.pass(4000);
+	const off = h.simulation.heat.read();
+	check('with freezing turned off on the page no water freezes', h.simulation.options.freezing === false && off.frozen === 0 && off.coolest > -1e-9 && off.coolest < 1 && !failed(), `coolest ${off.coolest.toFixed(2)} C after 4 s under the same point`);
+}
+// 40. The tools for lumps on the page (record 80): a finger binds the grains around it, parts a lump, or lets it go. What came of it is in
+// the next frame, with the pins that hold two blocks together; where there was nothing to do, the page is told so in words.
+{
+	const h = harness();
+	const last = () => h.sent.findLast((message) => message.type === 'frame');
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const said = () => h.sent.filter((message) => message.type === 'said').map((message) => message.text);
+	const act = (what, x, y, extra = {}) => h.receive({ type: 'lump', act: what, x, y, ...extra });
+	const blocks = () => h.simulation.solids.read()?.blocks ?? [], lumps = () => blocks().filter((block) => block.grains > 0), bodies = () => new Set(blocks().map((block) => block.body)).size;
+	const sandy = { type: 'scene', liquids: ['water', 'sand'], arrangement: 'layered', fill: 0.6, shape: 'box' };
+	h.receive({ type: 'tune', values: {} });
+	h.receive(sandy);
+	h.pass(1000);
+	const n = h.simulation.state.n;
+	check('lumps break when they are knocked hard, from the start', h.simulation.options.lumpBreak === 0.5);
+	act('bind', 0.06, 0.045);
+	const one = lumps(), shown = last().blocks;
+	check('a finger binds the grains around it into a lump, and the next frame shows it', one.length === 1 && one[0].grains > 40 && shown?.length === 1 && shown[0].lump === true && shown[0].ice === false && !last().welds && said().length === 0 && h.simulation.state.n === n, `${one[0]?.grains} grains of sand`);
+	act('bind', 0.075, 0.045);
+	const wider = lumps();
+	check('beside a lump it binds the grains to that', wider.length === 1 && wider[0].grains > one[0].grains, `${wider[0]?.grains} grains`);
+	for (let x = 0.081; x < 0.16; x += 0.006) act('bind', x, 0.045, { quiet: true });
+	const chain = lumps(), pins = last().welds;
+	check('along a stroke, what cannot be one lump is held together, and the frame tells the pins', chain.length >= 2 && bodies() === 1 && pins instanceof Float32Array && pins.length === 4 * (chain.length - 1) && pins.every((at) => at > 0.02 && at < 0.18) && said().length === 0, `${chain.map((block) => block.grains).join(', ')} grains; ${pins?.length} numbers for ${chain.length - 1} seam(s)`);
+	h.pass(1000);
+	check('it stays so while the box runs', lumps().length === chain.length && bodies() === 1 && last().welds?.length === pins.length && h.simulation.stats.unconverged === 0 && !failed());
+	// A tap on a lump that is held to another: it comes free. A line across a lump parts it.
+	act('split', lumps()[0].x, lumps()[0].y);
+	check('a tap to part frees a lump of what it is held to, and leaves it whole', lumps().length === chain.length && bodies() === 2 && !last().welds && lumps()[0].grains === chain[0].grains);
+	const middle = lumps()[0].x;
+	act('split', middle, 0.08, { x1: middle, y1: 0.02 });
+	const parted = lumps();
+	check('a line drawn across a lump parts it there', parted.length === chain.length + 1 && parted.reduce((sum, block) => sum + block.grains, 0) === chain.reduce((sum, block) => sum + block.grains, 0) && said().length === 0, `${parted.map((block) => block.grains).join(', ')} grains`);
+	const target = lumps()[0];
+	act('crush', target.x, target.y);
+	check('a lump that is crushed is loose grains again', lumps().length === parted.length - 1 && h.simulation.state.n === n && h.simulation.state.bound === parted.reduce((sum, block) => sum + block.grains, 0) - target.grains && last().blocks.length === parted.length - 1);
+	// A line through a lump that is held to another, away from the seam: the piece at the seam stays held. A line along the seam: that goes, and the two are whole.
+	h.receive(sandy);
+	h.pass(500);
+	for (let x = 0.05; x < 0.156; x += 0.006) act('bind', x, 0.045, { quiet: true });
+	const pair = lumps(), wide = pair[0], x0 = wide.x - 0.01, seamed = last().welds;
+	act('split', x0, 0.08, { x1: x0, y1: 0.02 });
+	const three = lumps(), kept = last().welds;
+	const [ax, ay, bx, by] = kept ?? [], long = Math.hypot(bx - ax, by - ay), ux = (bx - ax) / long, uy = (by - ay) / long;
+	act('split', ax - 0.01 * ux, ay - 0.01 * uy, { x1: bx + 0.01 * ux, y1: by + 0.01 * uy });
+	const freed = lumps();
+	check('a line across a held lump leaves the piece at the seam held; a line along the seam frees the two, whole', pair.length === 2 && seamed?.length === 4 && three.length === 3 && kept?.length === 4 && new Set(three.map((one_) => one_.body)).size === 2 && !last().welds && freed.length === 3 && freed.every((one_, k) => one_.grains === three[k].grains) && bodies() === 3 && !failed(),
+		`${pair.map((one_) => one_.grains).join(', ')} grains, then ${three.map((one_) => one_.grains).join(', ')}`);
+	// Where there is nothing to do, the page is told; a finger that moves on says nothing.
+	act('bind', 0.1, 0.19, { quiet: true }); act('split', 0.1, 0.19, { quiet: true }); act('crush', 0.1, 0.19, { quiet: true });
+	const quiet = said().length;
+	act('bind', 0.1, 0.19); act('split', 0.1, 0.19); act('split', 0.05, 0.19, { x1: 0.15, y1: 0.19 }); act('crush', 0.1, 0.19);
+	check('where there is nothing to do the page is told so, but not while a finger moves on', quiet === 0 && said().length === 4 && said().every((text) => typeof text === 'string' && text.length > 5) && !failed(), said().join(' '));
+	// A finger holds a lump by its own number. When a lump before it goes, its place among the blocks changes: the finger still holds it, and lets go of it.
+	h.receive(sandy);
+	act('bind', 0.05, 0.045); act('bind', 0.15, 0.045);
+	const [other, mine] = last().blocks.map((shown_) => shown_.id), hold = lumps()[1];
+	h.receive({ type: 'pull', id: mine, to: { x: hold.x, y: hold.y, at: { x: hold.x, y: hold.y } } });
+	act('crush', lumps()[0].x, lumps()[0].y);
+	h.receive({ type: 'pull', id: mine, to: { x: hold.x, y: 0.1 } });
+	h.pass(1500);
+	const drawn = lumps();
+	h.receive({ type: 'pull', id: other, to: null });
+	const stillHeld = lumps()[0].pulled;
+	h.receive({ type: 'pull', id: mine, to: null });
+	check('a finger keeps its hold on a lump when another goes, and lets go of the right one', other !== mine && drawn.length === 1 && drawn[0].id === mine && drawn[0].pulled && Math.abs(drawn[0].y - 0.1) < 0.01 && stillHeld && !lumps()[0].pulled && !failed(), `lifted to ${(drawn[0].y * 1000).toFixed(0)} mm`);
+	// A block that lies on the sand: grains bound beside it are held to it. The block itself neither parts nor crumbles.
+	h.receive(sandy);
+	h.receive({ type: 'blocks', blocks: [{ shape: 'box', width: 0.03, height: 0.03, x: 0.1, y: 0.12, density: 1600 }], strand: null });
+	h.pass(3000);
+	const block = blocks()[0];
+	act('bind', block.x + 0.02, block.y);
+	check('grains bound beside a block are held to it', blocks().length === 2 && blocks()[1].grains > 15 && bodies() === 1 && last().welds?.length === 4 && last().blocks[0].lump === false, `${blocks()[1]?.grains} grains`);
+	const before = said().length;
+	act('split', block.x, block.y);
+	const free = bodies() === 2 && blocks().length === 2;
+	act('split', block.x, block.y); act('crush', block.x, block.y);
+	check('a block comes free of them, and does not part nor crumble', free && blocks().length === 2 && blocks()[0].grains === 0 && said().length === before + 2 && !failed(), said().slice(before).join(' '));
+	// Where grains cannot be bound, the page is told why.
+	h.receive({ type: 'wheel', wheel: { x: 0.06, y: 0.05, radius: 0.03, thickness: 0.008, paddles: 6, drive: 'free', speed: 0, friction: 0.5 } });
+	h.pass(100);
+	const wheeled = said().length;
+	act('bind', 0.12, 0.03);
+	h.receive({ type: 'wheel', wheel: null });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6, shape: 'box' });
+	act('bind', 0.1, 0.05);
+	check('with a wheel, and in a box without grains, the page is told why nothing is bound', said().length === wheeled + 2 && said()[wheeled].includes('水車') && said()[wheeled + 1].includes('粒') && lumps().length === 0 && !failed(), said().slice(wheeled).join(' '));
+	h.receive({ type: 'tune', values: { lumpBreak: 0 } });
+	const off = h.simulation.options.lumpBreak;
+	h.receive(sandy);
+	check('breaking is turned off on the page, and stays off in the next box', off === 0 && h.simulation.options.lumpBreak === 0);
+}
+// 41. Water comes to rest on the page (record 81). Every box of the page has the three things: water rubs on the panes (a setting,
+// 「水の落ち着き」, at 0.5 a second from the start), the surface lies where it is in a cell, and particles are not pushed off the sides
+// of blocks. And the page says what breaks how easily (record 82).
+{
+	const h = harness();
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const speed = () => { const { n, vx, vy } = h.simulation.state; let sum = 0; for (let p = 0; p < n; p += 1) sum += vx[p] ** 2 + vy[p] ** 2; return Math.sqrt(sum / n); };
+	const STILL = { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: false }, SHAKEN = { ...STILL, shakeG: 0.5 };
+	/** A box of water is shaken for four seconds and left for fifteen: its speed on the average of the fifteenth second. */
+	const shaken = (values) => {
+		h.receive({ type: 'tune', values });
+		h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.6, shape: 'box' });
+		h.receive({ type: 'motion', motion: SHAKEN }); h.pass(4000);
+		const wild = speed();
+		h.receive({ type: 'motion', motion: STILL }); h.pass(14000);
+		let left = 0;
+		for (let tenth = 0; tenth < 10; tenth += 1) { h.pass(100); left += speed() / 10; }
+		return { wild, left, options: { ...h.simulation.options } };
+	};
+	const now = shaken({});
+	check('the page\'s boxes let water come to rest: it rubs on the panes, its surface lies where it is, nothing is pushed off a block\'s sides', now.options.paneFriction === 0.5 && now.options.surfaceLeast === 0.000001 && now.options.solidsSkin === false && !failed());
+	check('a box of water that was shaken on the page is at rest fifteen seconds later', now.wild > 0.15 && now.left < 0.015 && !failed(), `${(now.left * 1000).toFixed(1)} mm/s (${(now.wild * 1000).toFixed(0)} at the end of the shake)`);
+	const was = shaken({ paneFriction: 0 });
+	check('with the setting at none the water sloshes on, as it did', was.options.paneFriction === 0 && was.options.surfaceLeast === 0.000001 && was.left > 0.04 && was.left > 4 * now.left && !failed(), `${(was.left * 1000).toFixed(0)} mm/s after the same`);
+	// The setting changes while a box runs, and the next box has it.
+	h.receive({ type: 'tune', values: { paneFriction: 1 } });
+	const live = h.simulation.options.paneFriction;
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6, shape: 'box' });
+	check('the setting reaches a box that runs, and the next box', live === 1 && h.simulation.options.paneFriction === 1 && !failed());
+	// The page itself: the control with its four choices, 0.5 from the start in the page's copy of the settings and in the worker's. The
+	// scenes of the measurement are built as they were, so that their steps stay the ledger's (the checks of the measurement above).
+	check('the page has the control for it, at 0.5 from the start; the scenes of the measurement are built without the three', html.includes('id="pane-friction"') && html.includes("choices('pane-friction', [{ value: 0, label: 'なし' }, { value: 0.25, label: 'ゆっくり' }, { value: 0.5, label: 'ふつう' }, { value: 1, label: 'はやく' }], tuning.paneFriction") && html.split('waterViscosity: 0, paneFriction: 0.5,').length === 3 && html.includes('lumpBreak: 0, paneFriction: 0, surfaceLeast: 0.1, solidsSkin: true,'));
+	check('the page says that what a lump is made of decides how easily it breaks', html.includes('砂は半分の強さで割れ') && html.includes('油は 2 倍の強さ'));
+}
+// 42. Liquids that were stirred, on the page (record 83). Every box of the page has the two things of record 83: the pull of the step is
+// reckoned together with the viscosity (`viscosityWithPull`: a thick liquid lets go of the lid when the box is turned back), and the
+// correction of the volume feeds no swing (`volumeCalm`).
+// The scenes of the measurement have neither: their steps are the ledger's (the checks of the measurement above).
+{
+	const h = harness();
+	const failed = () => h.sent.some((message) => message.type === 'failed');
+	const STILL = { tilt: [0, 1], shakeG: 0, shakeHz: 2, tumbling: false };
+	h.receive({ type: 'tune', values: {} });
+	h.receive({ type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'layered', fill: 0.6, shape: 'box' });
+	const options = { ...h.simulation.options };
+	check('the page\'s boxes have the two things that put stirred liquids right', options.viscosityWithPull === true && options.volumeCalm === true && options.paneFriction === 0.5 && !failed());
+	// The box is turned over for two seconds and back, then left for five. (As it was, some fifteen particles of syrup hung at the lid.)
+	h.receive({ type: 'motion', motion: { ...STILL, tilt: [0, -1] } }); h.pass(2000);
+	h.receive({ type: 'motion', motion: STILL }); h.pass(5000);
+	{
+		const { n, y, kind } = h.simulation.state, kinds = h.simulation.kinds, syrup = kinds.findIndex((entry) => entry.name === 'syrup'), count = kinds.map(() => 0);
+		for (let p = 0; p < n; p += 1) count[kind[p]] += 1;
+		const order = kinds.map((entry, k) => k).sort((a, b) => kinds[b].density - kinds[a].density), band = [];
+		let floor = 0;
+		for (const k of order) { const thick = count[k] * 0.0025 ** 2 / 0.2; band[k] = [floor, floor + thick]; floor += thick; }
+		let high = 0, home = kinds.map(() => 0);
+		for (let p = 0; p < n; p += 1) { const k = kind[p]; if (k === syrup && y[p] > floor + 0.03) high += 1; if (y[p] >= band[k][0] - 0.0025 && y[p] <= band[k][1] + 0.0025) home[k] += 1; }
+		const least = Math.min(...order.map((k) => home[k] / count[k]));
+		check('three liquids turned over and back on the page are in their layers five seconds later, and no syrup hangs at the lid', syrup >= 0 && high === 0 && least > 0.99 && !failed(), `${high} particles of syrup at the lid; ${(100 * least).toFixed(1)}% of the kind that is least at home`);
+	}
+	// With the rubbing at none, a small sway of water alone dies: the box is tipped a little for a quarter of a second and left.
+	h.receive({ type: 'tune', values: { paneFriction: 0 } });
+	h.receive({ type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.5, shape: 'box' });
+	const middle = () => { const { n, x } = h.simulation.state; let sum = 0; for (let p = 0; p < n; p += 1) sum += x[p]; return sum / n; };
+	const sway = () => { let low = Infinity, top = -Infinity; for (let tick = 0; tick < 40; tick += 1) { h.pass(25); const x = middle(); if (x < low) low = x; if (x > top) top = x; } return 0.5 * (top - low); };
+	h.receive({ type: 'motion', motion: { ...STILL, tilt: [0.02, 1] } }); h.pass(250);
+	h.receive({ type: 'motion', motion: STILL });
+	const first = sway();
+	h.pass(68000);
+	const last = sway();
+	check('with the rubbing at none, a small sway of water alone dies on the page in about a minute', h.simulation.options.paneFriction === 0 && h.simulation.options.volumeCalm === true && first > 0.0005 && last < 0.0001 && !failed(), `the middle swings ${(first * 1000).toFixed(2)} mm to each side in the first second, ${(last * 1000).toFixed(3)} mm in the seventieth`);
+	h.receive({ type: 'tune', values: { paneFriction: 0.5 } });
+	check('the scenes of the measurement are built without the two, and the page says what the setting at none leaves', html.includes('solidsSkin: true, viscosityWithPull: false, volumeCalm: false,') && html.includes('viscosityWithPull: scene.viscosityWithPull ?? true, volumeCalm: scene.volumeCalm ?? true') && html.includes('1 mm ほどの小さな揺れは、1 分ほどで消えます'));
 }
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);
 process.exit(failures === 0 ? 0 : 1);

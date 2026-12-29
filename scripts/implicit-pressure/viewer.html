@@ -89,8 +89,12 @@ canvas:active { cursor: grabbing; }
 	border-radius: 0.5rem;
 	background: color-mix(in srgb, var(--ground) 90%, transparent);
 	font-size: 0.875rem;
+	pointer-events: none;
 }
 .notice[hidden] { display: none; }
+/* (Record 80.) The tool for lumps that a finger has in hand. */
+.tool-chip { position: absolute; top: 0.625rem; left: 0.625rem; min-height: 2.25rem; padding: 0.25rem 0.75rem; border: 1px solid var(--accent); border-radius: 999px; background: color-mix(in srgb, var(--ground) 85%, transparent); color: inherit; font: inherit; font-size: 0.875rem; cursor: pointer; }
+.tool-chip[hidden] { display: none; }
 .under { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.375rem 1rem; }
 .hint { margin: 0; color: var(--muted); font-size: 0.8125rem; }
 .legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.875rem; margin: 0; padding: 0; list-style: none; font-size: 0.8125rem; }
@@ -249,6 +253,15 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 .ports .block.light { fill: #d9b98a; }
 .ports .block.heavy { fill: #8f97a3; }
 .ports .block.fixed { fill: #5b6370; }
+/* (Record 80: bluer and less see-through than it was. The dark behind a block made the ice between its grains look grey.) */
+.ports .block.lump { fill: rgba(186, 219, 244, 0.9); stroke: rgba(245, 251, 255, 0.95); stroke-width: 1.2px; }
+/* (Record 80.) A lump of sand: sand, a shade darker than the loose, with a dark edge. Seams: where two blocks are held together. */
+.ports .block.lump.grit { fill: #c7a76c; stroke: #4a3716; stroke-width: 1.4px; }
+.ports .seam { stroke: #ffd166; stroke-width: 2.5px; stroke-linecap: round; vector-effect: non-scaling-stroke; pointer-events: none; }
+.ports .seam[hidden], .ports .cut[hidden] { display: none; }
+.ports .cut { stroke: #ffffff; stroke-width: 1.5px; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; pointer-events: none; }
+/* While a tool for lumps is chosen, a finger on a block goes through to the picture: the tool takes it there. */
+.ports.tooling .block { pointer-events: none; }
 .ports .block:focus-visible, .ports .block.held { stroke: #ffd166; stroke-width: 3px; }
 /* The links of a strand (record 71) are drawn as one line: no edge of their own, and one dark shape behind them all for the edge. */
 .ports .block.strand { stroke-width: 0; }
@@ -286,7 +299,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 	.load > div:last-child { grid-column: auto; }
 	.panel { padding-right: 0; overflow: visible; }
 }
-canvas.adding { cursor: crosshair; }
+canvas.adding, canvas.tooling { cursor: crosshair; }
 </style>
 </head>
 <body>
@@ -306,10 +319,11 @@ canvas.adding { cursor: crosshair; }
 					<canvas id="box" aria-label="200 mm の閉じた容器で動く複数の液体のシミュレーション">WebGL2 対応ブラウザーが必要です。</canvas>
 					<svg class="ports" id="ports" viewBox="0 0 200 200" hidden></svg>
 					<p class="notice" id="notice" role="status">準備しています…</p>
+					<button type="button" class="tool-chip" id="tool-chip" hidden aria-label="指の道具をやめて、つまむに戻す">指: <span id="tool-name">固める</span> <span aria-hidden="true">✕</span></button>
 				</div>
 			</div>
 			<div class="under">
-				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります（「指でさわると」が「傾ける」のとき）。入口と出口の丸、温める点と冷やす点、水車、塊は、つまんで動かせます。箱の液体の中の袋の上で丸を離すと、袋に差さります。</p>
+				<p class="hint">画面をドラッグすると、容器の中心から指の方向が「下」になります（「指でさわると」が「傾ける」、「指の道具」が「つまむ」のとき）。入口と出口の丸、温める点と冷やす点、水車、塊は、つまんで動かせます。箱の液体の中の袋の上で丸を離すと、袋に差さります。</p>
 				<ul class="legend" id="legend" aria-label="液体"></ul>
 			</div>
 			<dl class="load">
@@ -394,7 +408,7 @@ canvas.adding { cursor: crosshair; }
 
 			<fieldset class="group">
 				<legend>色と溶けているもの</legend>
-				<p>水とシロップには、染料（青緑・赤紫・黄）、酸とアルカリ、砂糖、光る液が溶けます（油には溶けません）。染料は絵の具のように混ざり、黄と青緑で緑になります。酸とアルカリは打ち消し合って温まり、指示薬の色で見分けます。砂糖水は重いので沈みます。</p>
+				<p>水とシロップには、染料（青緑・赤紫・黄）、酸とアルカリ、砂糖、光る液、洗剤が溶けます（油には溶けません）。染料は絵の具のように混ざり、黄と青緑で緑になります。酸とアルカリは打ち消し合って温まり、指示薬の色で見分けます。砂糖水は重いので沈みます。洗剤の入った水は、よく振ると、油と混ざったまま白くにごります（乳化）。振らなければ、油は上に分かれたままです。</p>
 				<div class="field">
 					<span class="label" id="touch-label">指でさわると</span>
 					<div class="segments" id="touch" role="radiogroup" aria-labelledby="touch-label"></div>
@@ -412,8 +426,10 @@ canvas.adding { cursor: crosshair; }
 					<button type="button" id="dye-glow">左右を光る液 A と B に</button>
 				</div>
 				<div class="row">
+					<button type="button" id="dye-soap">水に洗剤を入れる</button>
 					<button type="button" id="dye-clear">色と溶けたものを抜く</button>
 				</div>
+				<p class="hint">洗剤は、水に 50 分の 1 ほど溶けていれば、油を水の中にとどめます。少ないと、ゆっくり分かれます。弱く振ると、混ざった所だけが乳化して、残りの水の上に乗ります。抜くと、油と水は分かれます。</p>
 				<div class="field">
 					<span class="label" id="dark-label">箱の明るさ</span>
 					<div class="segments" id="dark" role="radiogroup" aria-labelledby="dark-label"></div>
@@ -483,7 +499,7 @@ canvas.adding { cursor: crosshair; }
 
 			<fieldset class="group">
 				<legend>空気と熱</legend>
-				<p>「空気」をありにすると、入口が液面より上にあるあいだ、ポンプは空気を吸います。出口が液体の中にあれば、空気は泡になって出て、昇り、液面で消えます。袋の中身に空気を選ぶと、浮き袋になります。</p>
+				<p>「空気」をありにすると、入口が液面より上にあるあいだ、ポンプは空気を吸います。出口が液体の中にあれば、空気は泡になって出て、昇り、液面で消えます。袋の中身に空気を選ぶと、風船になります（空気の粒ではなく、ひとつの圧力をもつ気体が入ります）。</p>
 				<p>温める点と冷やす点は、絵の上の丸をつまんで動かせます。袋が箱の液体の中にあるときは、丸を袋の上で離すと、袋のまん中に差さります。温まった液体は軽くなって昇ります。水は 100 ℃、シロップは 105 ℃で沸きます。沸点の粒は、さらに熱（気化熱）をためてから、元の 4 倍に膨らんだ蒸気の泡になります。蒸気は液面を抜けて、ふた（上の壁）まで昇り、ふたに熱を渡して元の液体のしずくに戻り、落ちてきます。下の「箱の温度」と「上まで昇った蒸気」を変えなければ、箱の熱が外へ出るのは、ここだけです。油は沸きません。</p>
 				<div class="field">
 					<span class="label" id="air-label">空気</span>
@@ -504,6 +520,11 @@ canvas.adding { cursor: crosshair; }
 				<div class="field">
 					<span class="label" id="boiling-label">沸騰</span>
 					<div class="segments" id="boiling" role="radiogroup" aria-labelledby="boiling-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="freezing-label">凍る</span>
+					<div class="segments" id="freezing" role="radiogroup" aria-labelledby="freezing-label"></div>
+					<p>「あり」では、冷やす点で 0 ℃ になった水が、さらに熱を取られると、氷の粒になります。氷の粒は、集まると、かたまりになって浮きます（指でつまめます）。温まると、水に戻ります。円い容器、ゴム袋、気圧のある箱では、凍りません。水車があるあいだは、かたまりにならず、粒のままです。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="expansion-label">温まると軽くなる度合い</span>
@@ -537,7 +558,7 @@ canvas.adding { cursor: crosshair; }
 			<fieldset class="group">
 				<legend>気体</legend>
 				<p>「気体」を「入」にすると、箱の中の空気が、圧力を持つ気体になります（箱を作り直します）。ふたを閉めると、空気は閉じ込められ、液体を入れても、温めても、圧力が上がります。沸いた水は蒸気になり（白いもや）、上の壁で水に戻って、しずくで落ちます。空気を吸うポンプの出口からは、泡が出ます。</p>
-				<p>ふたは、絵の上の辺の印で分かります（閉めると、黄色い棒）。「入」のあいだ、温める点と冷やす点は、弱が毎秒 50 K、強が毎秒 150 K になります。ゴム袋を置いているあいだ、気体は働きません。</p>
+				<p>ふたは、絵の上の辺の印で分かります（閉めると、黄色い棒）。「入」のあいだ、温める点と冷やす点は、弱が毎秒 50 K、強が毎秒 150 K になります。ゴム袋を置いているあいだ、気体は働きません。塊とひもは、気体の圧力を受けます（逆さのコップは、「塊」の「形」で選べます）。砂と、凍ることは、気体が「入」のあいだ休みます。</p>
 				<div class="field">
 					<span class="label" id="gas-label">気体</span>
 					<div class="segments" id="gas" role="radiogroup" aria-labelledby="gas-label"></div>
@@ -623,7 +644,9 @@ canvas.adding { cursor: crosshair; }
 
 			<fieldset class="group">
 				<legend>塊</legend>
-				<p>かたい塊です。軽いものは浮き、重いものは沈みます。塊どうしや壁とはぶつかって止まり、積み重なります。指でつまむと動かせます。数・重さ・形を選び直すと、上から置き直します。水車・ゴム袋・円い容器・気圧があるあいだは、置かれません。</p>
+				<p>かたい塊です。軽いものは浮き、重いものは沈みます。塊どうしや壁とはぶつかって止まり、積み重なります。指でつまむと動かせます。数・重さ・形を選び直すと、上から置き直します。水車・円い容器があるあいだは、置かれません。ゴム袋とは、押し合います（袋に重なる所から始まる塊は、休みます）。</p>
+				<p>「気体」を「入」にした箱にも置けます。塊は、気体の圧力も受けます。形の「コップ」では、はじめの 2 つが、逆さのコップになります（ふたと 2 枚の壁を、くっつけてあります。ひっくり返らないように、ふたを軽く、壁を重くしてあります。全体の重さは、選んだ重さです）。気体が「入」なら、コップは空気を閉じ込めます。軽いコップは、その空気に乗って高く浮き、重いコップは、空気を連れて沈みます。気体が「切」だと、コップの中まで液体が上がります。ふたを閉めた箱に塊を置くと、塊のぶんだけ空気が押されて、圧力が上がります。</p>
+				<p class="hint" id="block-now" hidden></p>
 				<div class="field">
 					<span class="label" id="block-count-label">数</span>
 					<div class="segments" id="block-count" role="radiogroup" aria-labelledby="block-count-label"></div>
@@ -639,8 +662,22 @@ canvas.adding { cursor: crosshair; }
 			</fieldset>
 
 			<fieldset class="group">
+				<legend>粒のかたまり</legend>
+				<p>砂や氷の粒が固まってできる固体です。「固める」を選んで絵をさわると、そこの粒がひとつに固まります。なぞると、つながって固まります。塊や ほかのかたまりのとなりで固めると、くっつきます（黄色い線が、くっついた所です）。「割る」は、なぞった線で 2 つに分けます。さわるだけでも割れ、くっついた所は、先にはがれます。「粉々」は、粒に戻します。つまんで動かすときは、「つまむ」に戻してください。</p>
+				<div class="field">
+					<span class="label" id="lump-tool-label">指の道具</span>
+					<div class="segments" id="lump-tool" role="radiogroup" aria-labelledby="lump-tool-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="lump-break-label">ぶつかると割れる</span>
+					<div class="segments" id="lump-break" role="radiogroup" aria-labelledby="lump-break-label"></div>
+					<p>ぶつかったときに、くっついた所からはがれ、ひとつのかたまりは割れます。強くぶつかるほど、細かくなります。小さすぎるかけらは、粒に戻ります。つまんでいるあいだは、割れません。割れやすさは、何でできているかで違います。氷と水のかたまりを 1 として、砂は半分の強さで割れ、シロップは 1.5 倍、油は 2 倍の強さでないと割れません。</p>
+				</div>
+			</fieldset>
+
+			<fieldset class="group">
 				<legend>ひも</legend>
-				<p>やわらかい線です。厚みのある短い塊を、関節でつないであります。「吊るす」は、両端を留めます。たわんで下がり、上から注いだ液体や落ちてきた塊を受けます。「片方を留める」は、流れになびきます。「留めない」は、軽ければ浮き、重ければ沈みます。指でつまむと動かせます。置き方や重さを選び直すと、置き直します（塊も置き直します）。水車・ゴム袋・円い容器・気圧があるあいだは、置かれません。</p>
+				<p>やわらかい線です。厚みのある短い塊を、関節でつないであります。「吊るす」は、両端を留めます。たわんで下がり、上から注いだ液体や落ちてきた塊を受けます。「片方を留める」は、流れになびきます。「留めない」は、軽ければ浮き、重ければ沈みます。指でつまむと動かせます。置き方や重さを選び直すと、置き直します（塊も置き直します）。水車・円い容器があるあいだは、置かれません。気体が「入」の箱にも置けます。ゴム袋とは、押し合います（袋に重なる所から始まるひもは、休みます）。</p>
 				<div class="field">
 					<span class="label" id="strand-kind-label">置き方</span>
 					<div class="segments" id="strand-kind" role="radiogroup" aria-labelledby="strand-kind-label"></div>
@@ -653,7 +690,7 @@ canvas.adding { cursor: crosshair; }
 
 			<fieldset class="group">
 				<legend>ゴム袋</legend>
-				<p>液体を詰めた丸いゴムの袋を、箱の中に落とします。傾けたり揺すったりすると、袋ごと動きます。置いているあいだ、容器は四角になり、水車は休みます。入口と出口のポンプは、袋のまわりが「空気」のあいだは休み、「箱の液体」のあいだは使えて、口を袋に差せます。袋のまわりを「箱の液体」にすると、はじめの状態の液体が袋のまわりに残り、袋は中身の重さで浮いたり沈んだりします。袋の液体の量は袋の大きさで決まり、タンクとつないだポンプで増やしたり減らしたりできます。床や壁との摩擦を「あり」にしておくと、置いた袋はその場にとどまります（記録28〜34）。</p>
+				<p>液体を詰めた丸いゴムの袋を、箱の中に落とします。傾けたり揺すったりすると、袋ごと動きます。置いているあいだ、容器は四角になり、水車は休みます。塊とひもは、袋のとなりに置けて、袋と押し合います。袋と塊のあいだは 0.4 mm のすき間を残して止まり、こすれないので、袋に載った塊は、傾くとすべり落ちます（塊が強くぶつかった瞬間だけ、0.5 mm ほど食いこむことがあります）。入口と出口のポンプは、袋のまわりが「空気」のあいだは休み、「箱の液体」のあいだは使えて、口を袋に差せます。袋のまわりを「箱の液体」にすると、はじめの状態の液体が袋のまわりに残り、袋は中身の重さで浮いたり沈んだりします。袋の液体の量は袋の大きさで決まり、タンクとつないだポンプで増やしたり減らしたりできます。床や壁との摩擦を「あり」にしておくと、置いた袋はその場にとどまります（記録28〜34）。</p>
 				<div class="row">
 					<button type="button" id="bag" aria-pressed="false">袋を置く</button>
 				</div>
@@ -665,11 +702,17 @@ canvas.adding { cursor: crosshair; }
 				<div class="field">
 					<span class="label" id="bag-content-label">袋の中身</span>
 					<div class="segments" id="bag-content" role="radiogroup" aria-labelledby="bag-content-label"></div>
-					<p>「場面と同じ」は、はじめの状態の液体を重い順に詰めます。1 種類にすると、まわりの液体より軽い袋は浮き、重い袋は沈みます。</p>
+					<p>「場面と同じ」は、はじめの状態の液体を重い順に詰めます。1 種類にすると、まわりの液体より軽い袋は浮き、重い袋は沈みます。「それぞれ別」は、袋ごとに順に、油・シロップ・水を詰めます。</p>
+					<p>「空気」にすると、袋は風船になります。中は粒のない気体で、圧力はどこも同じです。水に入れると浮かび上がり、ほとんど全体を水の上に出して浮きます。気体は、押されると縮みます（体積 × 圧力が変わりません）。ふつうの 1 気圧では、水の深さや塊の重さくらいでは 1〜2% しか縮まず、見分けがつきません。「気体」を「入」にして「気圧」に 1/20 気圧を選ぶと、重い塊に押されたり、揺すられて水の底へ押しこまれたりしたときに、1〜2 割縮むのが見えます（風船があるあいだ、箱の気体そのものは休みます）。タンクとつないだポンプは、風船では空気を入れたり抜いたりします。入るのは置いたときの 3 倍まで、抜けるのは膜がたるむ手前までです。入口や出口の口と、温める点・冷やす点は、風船には差せません。風船の膜は、水と同じようにガラスにこすれて止まります（水の 4 倍の強さ。「水の落ち着き」を「なし」にすると、水面の風船は止まりません）（記録88）。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="bag-size-label">袋の半径 <span class="unit">mm</span></span>
 					<div class="segments" id="bag-size" role="radiogroup" aria-labelledby="bag-size-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="bag-count-label">袋の数</span>
+					<div class="segments" id="bag-count" role="radiogroup" aria-labelledby="bag-count-label"></div>
+					<p>2 つ以上にすると、袋どうしが押し合います。膜は 0.4 mm のすき間を残して止まり、重なりません（強くぶつかった瞬間だけ、0.2 mm ほど食いこむことがあります）。2 つは床に並べて落とし、3 つ目はその上に落とします。2 つ以上のあいだは、入口と出口のポンプ、蛇口と排水口、タンクのポンプが休みます。「気体」が「入」の箱にも、2 つ以上置けます（記録88から。箱の気体は、袋があるあいだ休みます）。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="bag-tension-label">ゴムの張り</span>
@@ -693,7 +736,7 @@ canvas.adding { cursor: crosshair; }
 				<div class="field">
 					<span class="label" id="tank-way-label">タンクとつないだポンプ</span>
 					<div class="segments" id="tank-way" role="radiogroup" aria-labelledby="tank-way-label"></div>
-					<p>袋のまん中に差したホースで、箱の外のタンクから液体を入れたり、タンクへ抜いたりします。タンクには、はじめに袋の 2 倍の液体が入っています。入れると膜が伸びて張力と圧力が上がり、ポンプの押す力（3 kPa）に届くと止まります。抜けるのは、膜がたるむ手前までです。</p>
+					<p>袋のまん中に差したホースで、箱の外のタンクから液体を入れたり、タンクへ抜いたりします。タンクには、はじめに袋の 2 倍の液体が入っています。入れると膜が伸びて張力と圧力が上がり、ポンプの押す力（3 kPa）に届くと止まります。抜けるのは、膜がたるむ手前までです。中身が「空気」の袋（風船）では、同じポンプが空気を入れたり抜いたりします。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="tank-flow-label">ポンプの流量 <span class="unit">cm²/s</span></span>
@@ -702,8 +745,9 @@ canvas.adding { cursor: crosshair; }
 				<dl class="figures">
 					<dt>膜の張力</dt><dd id="bag-now">–</dd>
 					<dt>中の圧力</dt><dd id="bag-pressure">–</dd>
-					<dt>袋の液体</dt><dd id="bag-holds">–</dd>
+					<dt>袋の中身</dt><dd id="bag-holds">–</dd>
 					<dt>袋のまわり</dt><dd id="bag-around-now">–</dd>
+					<dt>袋どうしの接点</dt><dd id="bag-touch">–</dd>
 					<dt>タンクの中身</dt><dd><span class="strip" id="tank-strip" aria-hidden="true"></span><span id="tank-now">–</span></dd>
 					<dt>ポンプ</dt><dd id="tank-pump">–</dd>
 				</dl>
@@ -741,7 +785,12 @@ canvas.adding { cursor: crosshair; }
 				<div class="field">
 					<span class="label" id="water-viscosity-label">水の粘性 <span class="unit">Pa·s</span></span>
 					<div class="segments" id="water-viscosity" role="radiogroup" aria-labelledby="water-viscosity-label"></div>
-					<p>0 は揺れの減衰がほとんど残りません。0.5 で現行ラボと同じくらいの減衰になります。</p>
+					<p>水そのものの粘りです。0 がふつうの水で、0.5 で現行ラボと同じくらいの粘りになります。</p>
+				</div>
+				<div class="field">
+					<span class="label" id="pane-friction-label">水の落ち着き <span class="unit">毎秒</span></span>
+					<div class="segments" id="pane-friction" role="radiogroup" aria-labelledby="pane-friction-label"></div>
+					<p>水が、水槽の前後のガラスにこすれて勢いを失う割合です。「ふつう」（毎秒 0.5）では、強く揺すった水が 15 秒ほどで静まり、「はやく」ではその半分です。「なし」では、強く揺すった水の大きな揺れが、いつまでも残ります（1 mm ほどの小さな揺れは、1 分ほどで消えます）。油とシロップは、自分の粘りで静まります。計測の場面は、前の版と比べられるように、こすれなしで測ります。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="slip-label">小さな粒の浮き沈み <span class="unit">秒</span></span>
@@ -849,7 +898,9 @@ const GASES = [
 // Grains (record 70): sand. The picture's three channels are the liquids'; sand is drawn in the third and wears its own colour as a dye,
 // which the engine gives every grain (see `dyesOf`).
 const GRAINS = [{ id: 'sand', label: '砂', color: [0.84, 0.72, 0.5] }];
-const named = (name) => LIQUIDS.find(({ id }) => id === name) ?? GRAINS.find(({ id }) => id === name) ?? GASES.find(({ id }) => id === name);
+// Solids that a liquid turns into (record 79): loose grains the picture shows as pale discs, and lumps of them.
+const SOLIDS = [{ id: 'ice', label: '氷', color: [0.84, 0.93, 1.0] }];
+const named = (name) => LIQUIDS.find(({ id }) => id === name) ?? GRAINS.find(({ id }) => id === name) ?? GASES.find(({ id }) => id === name) ?? SOLIDS.find(({ id }) => id === name);
 const UPDATE_MS = 1000 / 120;
 
 /**
@@ -964,7 +1015,7 @@ function engine(createSimulation, send) {
 
 	let simulation = null;
 	// (`atmosphere`, `sealed`, `walls`, `airBubble`: gas with a pressure and the box's own temperature, records 42 to 50. None of it unless the page asks.)
-	let tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: false, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64, indicator: 'none', mouths: true, dark: false, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false };
+	let tuning = { viscosityScale: 1, waterViscosity: 0, paneFriction: 0.5, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: false, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, freezing: true, lumpBreak: 0.5, atmosphere: 0, sealed: false, walls: 0, airBubble: 64, indicator: 'none', mouths: true, dark: false, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false };
 	/**
 	 * The helper threads at work. They follow the engine's own way of waiting: while it polls (the work
 	 * is heavy) they keep watch between jobs, each on a core of its own; while it sleeps between updates
@@ -997,24 +1048,180 @@ function engine(createSimulation, send) {
 	let blocking = [];
 	/** The strand the page asks for (record 71): the points it runs through (its pins), what it weighs and which of its two ends are held; null for none. */
 	let stranding = null;
+	// The tools for lumps (record 80): what a finger does to the grains and the lumps of the box. Each returns what to
+	// tell the person where nothing came of it, and null where something did.
+	/** How far outside a convex shape a point lies (m; negative: inside), by its sides. The corners run anticlockwise. */
+	const outsideOf = (corners, px, py) => {
+		let most = -Infinity;
+		for (let k = 0; k < corners.length; k += 1) { const [ax, ay] = corners[k], [bx, by] = corners[(k + 1) % corners.length], ex = bx - ax, ey = by - ay; most = Math.max(most, ((px - ax) * ey - (py - ay) * ex) / Math.hypot(ex, ey)); }
+		return most;
+	};
+	/** The block a point lies in, or within `slack` of: the one it lies deepest in. -1 for none. */
+	const blockAt = (blocks, px, py, slack) => { let best = -1, least = slack; for (let k = 0; k < blocks.length; k += 1) { const out = outsideOf(blocks[k].corners, px, py); if (out < least) { least = out; best = k; } } return best; };
+	/** How long a stretch of the line from one point to another runs inside a convex shape (m). */
+	const through = (corners, px, py, qx, qy) => {
+		const dx = qx - px, dy = qy - py;
+		let from = 0, to = 1;
+		for (let k = 0; k < corners.length; k += 1) {
+			const [ax, ay] = corners[k], [bx, by] = corners[(k + 1) % corners.length], ex = bx - ax, ey = by - ay;
+			// (Outside the side by `at` at the first point, and by `by` more at the second.)
+			const at = (px - ax) * ey - (py - ay) * ex, by_ = dx * ey - dy * ex;
+			if (Math.abs(by_) < 1e-15) { if (at > 0) return 0; continue; }
+			if (by_ > 0) to = Math.min(to, -at / by_); else from = Math.max(from, -at / by_);
+		}
+		return to > from ? (to - from) * Math.hypot(dx, dy) : 0;
+	};
+	const whyNot = (error) => {
+		const said = String(error?.message ?? error);
+		return said.includes('do not go together') ? '水車・ゴム袋・円い容器・気圧があるあいだは、固められません。'
+			: said.includes('at most') && said.includes('blocks') ? '塊とかたまりは、合わせて 20 個までです。'
+				: said.includes('thick') || said.includes('three or more') || said.includes('span an area') ? '粒が少なすぎて、かたまりになりません。'
+					: said.includes('convex') ? '粒がまばらで、ひとつの形になりません。'
+						: said.includes('reaches at most') ? 'これ以上は、大きくできません。' : 'ここでは固められません。';
+	};
+	/** A finger reaches the grains this near (m): the widest first, then fewer where those cannot be one lump. And how near a block has to lie to be held to what is made. */
+	const BIND_REACH = [0.012, 0.009, 0.0065], HOLD_REACH = 0.014;
+	/**
+	 * 「固める」: the loose grains (sand, ice) around the finger become a lump; on a lump, that lump takes them in. What
+	 * is made is one lump with a lump of its sort that lies there, where the two can be one, and is held together with
+	 * every other block it lies against near the finger.
+	 */
+	function bindAt(px, py) {
+		const of = simulation, grainy = of.kinds.map(({ name }) => Boolean(of.liquids[name].grains));
+		const near = (reach) => { const state = of.state, list = [], loose = state.n - (state.bound ?? 0); for (let p = 0; p < loose; p += 1) if (grainy[state.kind[p]] && (state.x[p] - px) ** 2 + (state.y[p] - py) ** 2 < reach * reach) list.push(p); return list; };
+		const hold = (place) => {
+			let mine = place, joined = 0;
+			for (let again = true; again;) {
+				again = false;
+				const blocks = of.solids.read().blocks;
+				for (let k = 0; k < blocks.length && !again; k += 1) {
+					if (k === mine || blocks[k].grains === 0 || blocks[mine].grains === 0 || blocks[k].ice !== blocks[mine].ice || outsideOf(blocks[k].corners, px, py) > HOLD_REACH) continue;
+					try { mine = of.solids.merge(mine, k); joined += 1; again = true; } catch { /* The two cannot be one lump: they are held together below. */ }
+				}
+			}
+			const blocks = of.solids.read().blocks;
+			for (let k = 0; k < blocks.length; k += 1) {
+				if (k === mine || outsideOf(blocks[k].corners, px, py) > HOLD_REACH) continue;
+				try { of.solids.weld(mine, k); joined += 1; } catch { /* They do not lie against each other, or are held already. */ }
+			}
+			return joined;
+		};
+		const fresh = () => { let why = null; for (const reach of BIND_REACH) { const list = near(reach); if (list.length < 3) continue; try { return [of.solids.bind(list), null]; } catch (error) { why = error; } } return [-1, why]; };
+		const read = of.solids.read(), on = read ? blockAt(read.blocks, px, py, 0.002) : -1, any = near(BIND_REACH[0]).length > 0;
+		if (on >= 0 && !any) return hold(on) > 0 ? null : 'まわりに、固められる粒や、くっつけられるものがありません。';
+		if (!any) return grainy.includes(true) ? 'ここには、固められる粒がありません。' : 'この箱には、固められる粒（砂・氷）がありません。';
+		if (on >= 0 && read.blocks[on].grains > 0) {
+			for (const reach of BIND_REACH) { const list = near(reach); if (list.length === 0) break; try { of.solids.grow(on, list); hold(on); return null; } catch { /* Not one lump with these: fewer are tried. */ } }
+		}
+		const [made, why] = fresh();
+		if (made < 0) return why ? whyNot(why) : '粒が少なすぎて、かたまりになりません。';
+		hold(made);
+		return null;
+	}
+	/**
+	 * 「割る」: a lump under the finger comes free of what it is held to; one that is held to nothing parts in two, along
+	 * the line through the finger and its middle. A line drawn with the finger parts every lump it runs through; what a
+	 * piece lies against, it stays held to. Drawn along a seam, it takes that away and leaves the two whole.
+	 */
+	function splitAt(px, py, qx, qy) {
+		const of = simulation, read = of.solids.read();
+		if (!read) return 'ここには、かたまりがありません。';
+		if (!(Math.hypot(qx - px, qy - py) >= 0.004)) {
+			const on = blockAt(read.blocks, px, py, 0.002);
+			if (on < 0) return 'ここには、かたまりがありません。';
+			if (of.solids.unweld(on) > 0) return null;
+			if (read.blocks[on].grains === 0) return 'かたい塊は、割れません。';
+			let dx = px - read.blocks[on].x, dy = py - read.blocks[on].y;
+			if (Math.hypot(dx, dy) < 0.001) { dx = 0; dy = 1; }
+			try { of.solids.split(on, { x: px, y: py, dx, dy }); return null; } catch { return 'ここでは割れません。'; }
+		}
+		const length = Math.hypot(qx - px, qy - py), dx = (qx - px) / length, dy = (qy - py) / length, whole = new Set();
+		let cut = 0;
+		// Along a seam: both its pins lie within five millimetres of the line, and it runs more along the line than across it.
+		const pins = new Map();
+		for (const joint of read.joints) if (joint.weld) { const pair = joint.a * 32 + joint.b; if (!pins.has(pair)) pins.set(pair, []); pins.get(pair).push(joint); }
+		for (const [pair, [one, two]] of pins) {
+			const near = ({ x, y }) => { const along = (x - px) * dx + (y - py) * dy; return Math.abs((x - px) * dy - (y - py) * dx) < 0.005 && along > -0.005 && along < length + 0.005; };
+			const sx = two.x - one.x, sy = two.y - one.y;
+			if (!near(one) || !near(two) || Math.abs(sx * dx + sy * dy) < 0.6 * Math.hypot(sx, sy)) continue;
+			if (of.solids.unweld(pair >> 5, pair & 31) > 0) { cut += 1; whole.add(pair >> 5); whole.add(pair & 31); }
+		}
+		// The lumps, the last first: the pieces come after the last, and a lump that is no more moves up only the ones after it.
+		const blocks = of.solids.read().blocks;
+		for (let k = blocks.length - 1; k >= 0; k -= 1) {
+			if (blocks[k].grains === 0 || whole.has(k) || through(blocks[k].corners, px, py, qx, qy) < 0.003) continue;
+			try { of.solids.split(k, { x: px, y: py, dx, dy }); cut += 1; } catch { /* The line leaves all its grains on one side. */ }
+		}
+		return cut > 0 ? null : '線が、かたまりを横切っていません。';
+	}
+	/** 「粉々」: the lump under the finger is loose grains again. */
+	function crushAt(px, py) {
+		const of = simulation, read = of.solids.read(), on = read ? blockAt(read.blocks, px, py, 0.002) : -1;
+		if (on < 0) return 'ここには、かたまりがありません。';
+		if (read.blocks[on].grains === 0) return 'かたい塊は、粉々にできません。';
+		of.solids.loose(on);
+		return null;
+	}
 	/**
 	 * Puts blocks and a strand into a box that takes them. The strand's links are blocks too, after the others, held together by joints.
 	 * The joints are a little stiff (`bend`, N m per radian and metre of depth): without that a light strand held by its upper end is
 	 * pushed together by its own lift and folds up like a bellows; with it, it rises in a curve.
 	 */
 	function putSolids(of, blocksOf, strandOf) {
-		if (!strandOf) { of.solids.set(blocksOf); return; }
+		rested = { blocks: 0, strand: false };
+		if (of.bag.read()) { putBeside(of, blocksOf, strandOf); return; }
+		if (!strandOf) { of.solids.set(blocksOf.map(plain)); holdCups(of, blocksOf); return; }
 		const strand = of.solids.strand({ thickness: 0.0075, bend: 0.005, ...strandOf, first: blocksOf.length });
-		of.solids.set([...blocksOf, ...strand.blocks], strand.joints);
+		of.solids.set([...blocksOf.map(plain), ...strand.blocks], strand.joints);
+		holdCups(of, blocksOf);
 	}
-	/** Whether a box takes blocks: the solver does not lay them beside a wheel, in the round wall or under an atmosphere (nor beside a bag: `build` sees to that). */
-	const takesBlocks = (of) => of.options.shape === 'box' && !(of.options.atmosphere > 0) && !of.wheel.read();
+	/**
+	 * (Record 87.) A cup turned over is three blocks, a lid and two walls, which the page marks with the same `cup`: the solver holds
+	 * each wall to the lid (`weld`, record 80), and the three move as one. Under an atmosphere the cup keeps the air it is put down over.
+	 */
+	const plain = ({ cup, ...block }) => block;
+	function holdCups(of, list) {
+		for (let k = 0; k < list.length; k += 1) {
+			if (list[k].cup === undefined || (k > 0 && list[k - 1].cup === list[k].cup)) continue;
+			for (let other = k + 1; other < list.length && list[other].cup === list[k].cup; other += 1) {
+				try { of.solids.weld(k, other); } catch { /* They do not lie against each other: the pieces fall as they are. */ }
+			}
+		}
+	}
+	/**
+	 * (Record 86.) Blocks and a strand beside bags. The solver does not put a block on a bag: the blocks that would start on one wait
+	 * (`rested`, which the frames carry), and so does a strand any link of which would. The others are put, one by one.
+	 */
+	let rested = { blocks: 0, strand: false };
+	const onBag = (error) => String(error?.message ?? error).includes('not put on a bag');
+	function putBeside(of, blocksOf, strandOf) {
+		const put = [];
+		of.solids.set([]);
+		for (let k = 0; k < blocksOf.length;) {
+			// (Record 87: the pieces of a cup are put together or not at all.)
+			let end = k + 1;
+			if (blocksOf[k].cup !== undefined) while (end < blocksOf.length && blocksOf[end].cup === blocksOf[k].cup) end += 1;
+			const from = put.length;
+			try { for (let q = k; q < end; q += 1) { of.solids.add(plain(blocksOf[q])); put.push(blocksOf[q]); } }
+			catch (error) { if (!onBag(error)) throw error; while (put.length > from) { put.pop(); of.solids.remove(put.length); } rested.blocks += 1; }
+			k = end;
+		}
+		holdCups(of, put);
+		if (!strandOf) return;
+		const strand = of.solids.strand({ thickness: 0.0075, bend: 0.005, ...strandOf, first: put.length });
+		try { of.solids.set([...put.map(plain), ...strand.blocks], strand.joints); } catch (error) { if (!onBag(error)) throw error; rested.strand = true; of.solids.set(put.map(plain)); }
+		holdCups(of, put);
+	}
+	/** Whether a box takes blocks: the solver does not lay them beside a wheel or in the round wall. (Beside bags it does: record 86. Under an atmosphere too: record 87.) */
+	const takesBlocks = (of) => of.options.shape === 'box' && !of.wheel.read();
 	/**
 	 * Whether the scene that runs has a bag (the solver's `bag.set`). It then has no wheel, and in the air no pipes either: the solver
 	 * does not take them together. The bag lies in the air, alone in the box, or (`immersed`, record 33) in the scene's own liquid,
 	 * where the pipes work beside it (record 34, see `immersedBag`).
 	 */
 	let bagged = false;
+	/** Whether that scene has several bags (record 85). The pipes and the tank wait then, in the liquid too: the solver does not take them together yet. */
+	let crowded = false;
 	/** Whether the simulation that runs right now holds a bag: the page's own scene, or the measurement's part. */
 	const holdsBag = () => (bench ? Boolean(bench.plan[bench.index]?.bag) : bagged);
 	// The tank of a bag (record 30): a pipe with one port, in the middle of the bag, and nothing at its other
@@ -1023,6 +1230,9 @@ function engine(createSimulation, send) {
 	const TANK_RADIUS = 0.008, TANK_PUSH = 3000;
 	/** Which way the tank's pump runs ('in' to the bag, 'out' of it, 'stop') and how fast (m^2/s), as the page last said; and whether the scene that runs has a tank. */
 	let tanking = { way: 'stop', flow: 0.001 }, tanked = false;
+	// (Record 88.) Whether the bag of the scene that runs is a bag of gas, a balloon. It has no tank and no pipe: what the tank's pump
+	// would bring is gas let into it update by update (`advance`), and no port or point of heat sits in it.
+	let gasBag = false;
 	const tankPipe = () => {
 		const port = { bag: true, radius: TANK_RADIUS };
 		return { flow: tanking.way === 'stop' ? 0 : tanking.flow, capacity: 0, push: TANK_PUSH, inlets: tanking.way === 'out' ? [port] : [], outlets: tanking.way === 'out' ? [] : [port] };
@@ -1038,11 +1248,12 @@ function engine(createSimulation, send) {
 	 * The page's pipes as a scene can take them. A port in the bag is one only where a bag lies in the scene's liquid
 	 * (`inLiquid`); anywhere else it is a port at the place the page last saw it.
 	 */
-	const pipesNow = (inLiquid = immersedBag) => piping.map((pipe) => {
+	const pipesNow = (inLiquid = immersedBag, gas = gasBag) => piping.map((pipe) => {
 		// (Record 70: a tap of sand waits where the solver takes no sand, and keeps its place among the pipes.)
 		if (pipe.source === 'sand' && !sandFits) return { flow: 0, capacity: 0, inlets: [], outlets: [] };
-		const port = ({ bag: inBag, ...plain }) => (inLiquid && inBag ? { bag: true, radius: TANK_RADIUS } : plain);
-		const tied = inLiquid && [...(pipe.inlets ?? []), ...(pipe.outlets ?? [])].some((told) => told.bag);
+		// (Record 88: no port sits in a bag of gas. One the page says is in it is a port where the page last saw it.)
+		const port = ({ bag: inBag, ...plain }) => (inLiquid && inBag && !gas ? { bag: true, radius: TANK_RADIUS } : plain);
+		const tied = inLiquid && !gas && [...(pipe.inlets ?? []), ...(pipe.outlets ?? [])].some((told) => told.bag);
 		return { ...pipe, ...(tied ? { flow: Math.min(pipe.flow, BAG_FLOW_MOST), push: TANK_PUSH } : {}), inlets: (pipe.inlets ?? []).map(port), outlets: (pipe.outlets ?? []).map(port) };
 	});
 	/** What passes each port per liquid, smoothed, with what the pipes hold: for the page to draw the ports by. */
@@ -1160,7 +1371,9 @@ function engine(createSimulation, send) {
 	/** Air, expansion and boiling as the page has them, for the scene in play. (A scene of the measurement keeps what it was built with.) */
 	function applyClimate() {
 		if (!simulation) return;
-		simulation.options.air = tuning.air; simulation.options.expansion = tuning.expansion; simulation.options.boiling = tuning.boiling;
+		simulation.options.air = tuning.air; simulation.options.expansion = tuning.expansion; simulation.options.boiling = tuning.boiling; simulation.options.freezing = tuning.freezing; simulation.options.lumpBreak = tuning.lumpBreak;
+		// (Record 81: how fast water comes to rest. It rubs on the panes of the tank, at so much of its speed a second.)
+		simulation.options.paneFriction = tuning.paneFriction ?? 0.5;
 		// (Record 51: the lid, the box's own temperature and the size of a bubble of blown air change while the box runs. The atmosphere is the scene's: the page starts the box over for it.)
 		simulation.options.sealed = tuning.sealed; simulation.options.walls = tuning.walls; simulation.options.airBubble = tuning.airBubble;
 		// (Record 66: the small things of the heat, all of which may change while the box runs. The room's temperature with a gas's pressure at work starts the box over, on the page.)
@@ -1168,26 +1381,37 @@ function engine(createSimulation, send) {
 	}
 
 	function build(scene, pipesOf = [], wheelOf = null, bagOf = null, heatOf = [], weedsOf = [], blocksOf = [], strandOf = null) {
-		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, ambient: scene.ambient ?? tuning.ambient, membraneHeat: scene.membraneHeat ?? tuning.membraneHeat, steamEscapes: scene.steamEscapes ?? tuning.steamEscapes, lowBoil: scene.lowBoil ?? tuning.lowBoil, gasHeat: scene.gasHeat ?? tuning.gasHeat, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale });
+		// (Record 81: the boxes of the page have the three things that let water come to rest. `paneFriction` is a setting; the surface
+		// is taken to lie where it is, and particles are not pushed off the sides of blocks. A scene of the measurement says otherwise:
+		// its steps are the ledger's, as they were.)
+		// (Record 83: and the two things that put stirred liquids right. The pull of the step is reckoned together with the viscosity
+		// (`viscosityWithPull`: syrup lets go of the lid when the box is turned back), and the correction of the volume feeds no swing
+		// (`volumeCalm`: with the rubbing at none, a small sway dies in about a minute). A scene of the measurement has neither.)
+		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, freezing: scene.freezing ?? tuning.freezing, lumpBreak: scene.lumpBreak ?? tuning.lumpBreak, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, ambient: scene.ambient ?? tuning.ambient, membraneHeat: scene.membraneHeat ?? tuning.membraneHeat, steamEscapes: scene.steamEscapes ?? tuning.steamEscapes, lowBoil: scene.lowBoil ?? tuning.lowBoil, gasHeat: scene.gasHeat ?? tuning.gasHeat, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale, paneFriction: scene.paneFriction ?? tuning.paneFriction ?? 0.5, surfaceLeast: scene.surfaceLeast ?? 0.000001, solidsSkin: scene.solidsSkin ?? false, viscosityWithPull: scene.viscosityWithPull ?? true, volumeCalm: scene.volumeCalm ?? true });
 		applyTuning(made);
 		// (Not with a bag: the solver rests them then.)
 		if (!bagOf && weedsOf.length > 0) made.weeds.set(weedsOf);
 		if (bagOf) {
-			made.bag.set(bagOf);
+			// (Record 85: several bags, the first of them as `bagOf` with the others along. No tank and no pipes then.)
+			if (bagOf.others) made.bags.set([bagOf, ...bagOf.others].map(({ others, tank, way, flow, ...spec }) => spec));
+			else made.bag.set(bagOf);
+			// (Record 86: blocks and a strand beside the bags, where the solver takes them. Before the pipes, as without a bag.)
+			if ((blocksOf.length > 0 || strandOf) && takesBlocks(made)) putSolids(made, blocksOf, strandOf);
 			// The tank, if the bag has one: so many times the bag's own liquid, the liquids the bag holds in turn. (With
 			// liquid around the bag, the bag's particles are the first of the state's, and the tank holds none of the others'.)
 			const list = [];
-			if (bagOf.tank > 0) {
+			if (bagOf.tank > 0 && !bagOf.others && !bagOf.gas) {
 				const { n, kind } = made.state, inBag = n - (made.state.around ?? 0), held = new Set(kind.subarray(0, inBag));
 				const names = made.kinds.map(({ name }) => name).filter((_, index) => held.has(index));
 				list.push({ ...tankPipe(), content: Array.from({ length: Math.round(bagOf.tank * inBag) }, (_, index) => names[index % names.length]) });
 			}
 			// With liquid around the bag the page's own pipes work beside it (record 34): after the tank's, which is then always the first.
-			if (bagOf.immersed) list.push(...pipesOf);
+			if (bagOf.immersed && !bagOf.others) list.push(...pipesOf);
 			if (list.length > 0) made.pipes.set(list);
-			if (heatOf.length > 0) made.heat.set(heatAt(made, heatOf, Boolean(bagOf.immersed)));
+			if (heatOf.length > 0) made.heat.set(heatAt(made, heatOf, Boolean(bagOf.immersed) && !bagOf.gas));
 			return made;
 		}
+		rested = { blocks: 0, strand: false };
 		if (wheelOf) made.wheel.set(wheelOf);
 		// (Blocks, record 69: where the solver takes them. Before the pipes: the particles a block lies on make way.)
 		if ((blocksOf.length > 0 || strandOf) && takesBlocks(made)) putSolids(made, blocksOf, strandOf);
@@ -1243,6 +1467,9 @@ function engine(createSimulation, send) {
 	// Acid and base show by an indicator's colours, when one is chosen; sugar pales the liquid a little.
 	const DYES = [[0, 0.68, 0.86], [0.9, 0.1, 0.55], [0.98, 0.84, 0.05]];
 	const PALE = [0.92, 0.94, 1];
+	// (Record 89: soap. Water with soap in it is a little cloudy. Where it holds oil, both are milk: by as much as the soap is full,
+	// which is the solver's SOAP_FULL. check-viewer-2.mjs holds the two numbers together.)
+	const CLOUDY = [0.86, 0.93, 0.98], MILK = [0.97, 0.95, 0.88], SOAP_FULL = 0.02;
 	const GLOW_TINTS = [[0.66, 0.96, 0.6], [0.6, 0.8, 1]];
 	// (Record 70: sand's colour, grain by grain a little lighter or darker.)
 	const SAND_TINT = [0.84, 0.72, 0.5];
@@ -1323,19 +1550,61 @@ function engine(createSimulation, send) {
 		// (Record 70: a grain of sand always has its colour, whatever is dissolved in the liquids.)
 		const sandy = of.kinds.map(({ name }) => (of.liquids[name].grains ? 1 : 0)), sands = sandy.includes(1);
 		if (!stops && !of.solutes.on && !sands) return null;
-		const { n, kind } = of.state;
+		const { n, kind, x, y } = of.state;
 		if (!stops && !of.solutes.on) {
 			const only = new Uint8Array(4 * n);
 			for (let p = 0; p < n; p += 1) if (sandy[kind[p]]) sandGrain(only, p);
 			return only;
 		}
-		const [cyan, magenta, yellow, acid, base, sugar, glowA, glowB] = ['cyan', 'magenta', 'yellow', 'acid', 'base', 'sugar', 'glowA', 'glowB'].map((name) => of.solutes.values(name));
+		const [cyan, magenta, yellow, acid, base, sugar, glowA, glowB, soap] = ['cyan', 'magenta', 'yellow', 'acid', 'base', 'sugar', 'glowA', 'glowB', 'soap'].map((name) => of.solutes.values(name));
 		// (How much of the colour a liquid takes: syrup keeps some of its own, so that it can still be told from water.)
 		const wet = of.kinds.map(({ name }) => (of.liquids[name].dissolves ? (name === 'syrup' ? 0.78 : 1) : 0));
+		// (Record 89.) Milk: by cell of 5 mm, how full of soap the liquid is, where the solver weighs oil and that liquid as one (see
+		// `evenEmulsion` in mac-apic.mjs: a cell that holds both, unless the two liquids' own surface runs through it, with oil alone on
+		// one side and the liquid alone across; or a cell with more than half of the cells around it such). Oil has nothing dissolved
+		// in it: an emulsion's oil is told by the soapy liquid it lies in. Oil that lies on soapy water unstirred keeps its colour.
+		const oily = of.kinds.map(({ name }) => (of.liquids[name].emulsifies ? 1 : 0));
+		let milk = null;
+		if (soap && oily.includes(1)) {
+			let soapy = false;
+			for (let p = 0; p < n && !soapy; p += 1) soapy = soap[p] > 0.0004;
+			if (soapy) {
+				const sorts = new Uint8Array(1600), sum = new Float32Array(1600), room = new Uint16Array(1600), core = new Uint8Array(1600);
+				for (let p = 0; p < n; p += 1) {
+					const i = Math.floor(x[p] * 200), j = Math.floor(y[p] * 200), c = (j < 0 ? 0 : j > 39 ? 39 : j) * 40 + (i < 0 ? 0 : i > 39 ? 39 : i);
+					if (oily[kind[p]]) sorts[c] |= 1;
+					else if (wet[kind[p]]) { sorts[c] |= 2; sum[c] += soap[p]; room[c] += 1; }
+				}
+				for (let j = 0; j < 40; j += 1) {
+					for (let i = 0; i < 40; i += 1) {
+						const c = j * 40 + i;
+						if (sorts[c] !== 3 || !(sum[c] > 0)) continue;
+						const left = i > 0 ? sorts[c - 1] : 0, right = i < 39 ? sorts[c + 1] : 0, below = j > 0 ? sorts[c - 40] : 0, above = j < 39 ? sorts[c + 40] : 0;
+						core[c] = (left === 1 && right === 2) || (left === 2 && right === 1) || (below === 1 && above === 2) || (below === 2 && above === 1) ? 0 : 1;
+					}
+				}
+				milk = new Float32Array(1600);
+				for (let j = 0; j < 40; j += 1) {
+					for (let i = 0; i < 40; i += 1) {
+						const c = j * 40 + i;
+						if (sorts[c] === 0) continue;
+						let around = 0, cores = 0, most = 0;
+						for (let q = j > 0 ? j - 1 : 0; q <= (j < 39 ? j + 1 : 39); q += 1) for (let r = i > 0 ? i - 1 : 0; r <= (i < 39 ? i + 1 : 39); r += 1) { const e = q * 40 + r; around += 1; cores += core[e]; if (room[e] > 0 && sum[e] / room[e] > most) most = sum[e] / room[e]; }
+						if (core[c] === 1 || 2 * cores > around - 1) milk[c] = Math.min(1, most / SOAP_FULL);
+					}
+				}
+			}
+		}
+		const milkAt = (p) => { const i = Math.floor(x[p] * 200), j = Math.floor(y[p] * 200); return milk[(j < 0 ? 0 : j > 39 ? 39 : j) * 40 + (i < 0 ? 0 : i > 39 ? 39 : i)]; };
 		const out = new Uint8Array(4 * n), colour = [0, 0, 0];
 		for (let p = 0; p < n; p += 1) {
 			if (sandy[kind[p]]) { sandGrain(out, p); continue; }
-			if (!wet[kind[p]]) continue;
+			if (!wet[kind[p]]) {
+				// (Oil that soap holds in a liquid: milk.)
+				const held = milk && oily[kind[p]] ? milkAt(p) : 0;
+				if (held > 0.02) { for (let a = 0; a < 3; a += 1) out[4 * p + a] = Math.round(255 * MILK[a]); out[4 * p + 3] = Math.round(255 * 0.85 * held); }
+				continue;
+			}
 			let strength = 0;
 			if (stops) {
 				const at = Math.max(-1, Math.min(1, base[p] - acid[p]));
@@ -1366,6 +1635,13 @@ function engine(createSimulation, send) {
 				for (let a = 0; a < 3; a += 1) colour[a] = share * GLOW_TINTS[0][a] + (1 - share) * GLOW_TINTS[1][a];
 				strength = 0.25 * lit;
 			}
+			// (Record 89: soapy liquid is a little cloudy, and milk where it holds oil. What else colours it shows through.)
+			const cloudy = soap ? Math.min(1, Math.max(0, soap[p]) / SOAP_FULL) : 0, held = milk ? milkAt(p) : 0;
+			if (cloudy > 0.02 || held > 0.02) {
+				const tint = held > 0.02 ? MILK : CLOUDY, share = held > 0.02 ? 0.85 * held : 0.22 * cloudy;
+				if (strength > 0) { for (let a = 0; a < 3; a += 1) colour[a] += share * (tint[a] - colour[a]); if (share > strength) strength = share; }
+				else { for (let a = 0; a < 3; a += 1) colour[a] = tint[a]; strength = share; }
+			}
 			if (strength > 0) {
 				for (let a = 0; a < 3; a += 1) out[4 * p + a] = Math.round(255 * colour[a]);
 				out[4 * p + 3] = Math.round(255 * strength * wet[kind[p]]);
@@ -1377,6 +1653,8 @@ function engine(createSimulation, send) {
 	function pour({ name, at, preset, clear }) {
 		const { solutes } = simulation;
 		if (clear) { solutes.clear(); return; }
+		// (Record 89: soap in all the liquid that dissolves it, five times what holds oil. It goes in with what is there already.)
+		if (preset === 'soap') { solutes.set('soap', 0.1); return; }
 		if (preset) {
 			solutes.clear();
 			if (preset === 'halves') { solutes.set('yellow', 1, { x1: 0.1 }); solutes.set('cyan', 1, { x0: 0.1 }); }
@@ -1430,7 +1708,7 @@ function engine(createSimulation, send) {
 		if (of.state.exchanges !== shownExchanges) { shownExchanges = of.state.exchanges; message.kind = Uint8Array.from(of.state.kind); }
 		if (flowing && flowing.of === of) {
 			// (`pumpAt`: the place of the page's own pipe and of its first port among them. A tank's come first.)
-			message.flow = { rates: flowing.rates, asked: flowing.asked, held: flowing.held, resting: flowing.resting, holds: flowing.holds, pumpAt: of === simulation && tanked ? 1 : 0, content: flowing.held.map((_, pipe) => of.pipes.content(pipe, 16)) };
+			message.flow = { rates: flowing.rates, asked: flowing.asked, held: flowing.held, resting: flowing.resting, holds: flowing.holds, pumpAt: of === simulation && tanked && !gasBag ? 1 : 0, content: flowing.held.map((_, pipe) => of.pipes.content(pipe, 16)) };
 		}
 		// What is dissolved, as colours. (The measurement's scenes go without: their frames are as they were.)
 		const dye = bench ? null : dyesOf(of);
@@ -1446,8 +1724,14 @@ function engine(createSimulation, send) {
 		if (solid) {
 			const links = new Set();
 			for (const joint of solid.joints) if (joint.sealed) { links.add(joint.a); links.add(joint.b); }
-			message.blocks = solid.blocks.map(({ corners, density, fixed, pulled }, k) => ({ corners: Float32Array.from(corners.flat()), density, fixed, pulled, link: links.has(k) }));
+			message.blocks = solid.blocks.map(({ corners, density, fixed, pulled, grains, ice, id }, k) => ({ corners: Float32Array.from(corners.flat()), density, fixed, pulled, link: links.has(k), lump: grains > 0, ice, id }));
+			// (Record 80: where two blocks are held together as one, by two joints: the two pins of each pair, x and y in turn.)
+			const seams = new Map();
+			for (const joint of solid.joints) if (joint.weld) { const key = joint.a * 32 + joint.b; if (!seams.has(key)) seams.set(key, []); seams.get(key).push(joint.x, joint.y); }
+			if (seams.size > 0) message.welds = Float32Array.from([...seams.values()].filter((pins) => pins.length === 4).flat());
 		}
+		// (Record 86: the blocks and the strand that wait because they would start on a bag.)
+		if (of === simulation && (rested.blocks > 0 || rested.strand)) message.rested = { ...rested };
 		// The bag's membrane as it lies (its nodes in order), with its pull and the pressure inside, for the page to draw it by.
 		const held = of.bag.read();
 		// The strands of seaweed (record 67): their nodes, for the page to draw them by. (A bag rests them.)
@@ -1459,12 +1743,30 @@ function engine(createSimulation, send) {
 			message.bag = { x: Float32Array.from(held.x), y: Float32Array.from(held.y), tension: held.tension.mean, pressure: held.pressure ? [held.pressure.least, held.pressure.mean, held.pressure.most] : null, area: held.area, liquid: held.liquid, onWall: held.held };
 			// How many particles the bag holds; and with liquid around it, how many those are and the pressure within less the pressure without.
 			message.bag.holds = of.state.n - (of.state.around ?? 0);
-			if (held.immersed) message.bag.around = { particles: of.state.around, jump: held.jump };
+			// (Record 85, several bags: `holds` counts the particles of all of them, which are the first of the state's. The membranes of the
+			// further ones, and at how many places bags hold one another off. In the air the solver has them in a liquid of no particles.)
+			const several = of.bags.count > 1;
+			// (Record 88: a bag of gas. What it holds, as the area it takes at the pressure it is counted from, with what filled it and how little and how much it may hold.)
+			const gasOf = (read) => (read.gas ? { push: read.gas.push, base: read.gas.base, amount: read.gas.amount, full: read.gas.full, least: read.gas.least, most: read.gas.most } : null);
+			if (held.gas) message.bag.gas = gasOf(held);
+			if (several) {
+				message.bag.more = of.bags.read().slice(1).map((other) => ({ x: Float32Array.from(other.x), y: Float32Array.from(other.y), tension: other.tension.mean, pressure: other.pressure ? [other.pressure.least, other.pressure.mean, other.pressure.most] : null, ...(other.gas ? { gas: gasOf(other) } : {}) }));
+				message.bag.touching = of.bags.touching;
+			}
+			// (Record 86: with blocks beside it the solver has a bag in a liquid always, of no particles if the page asked for the air:
+			// the page's own bag is told as the page asked for it.)
+			const wet = held.immersed && !(of === simulation && bagged && !immersedBag);
+			if (wet && (!several || of.state.around > 0)) message.bag.around = { particles: of.state.around, jump: held.jump };
 			// With liquid around it: where a port in the bag sits (the bag's middle), and how freely the bag takes liquid from a pump that draws
 			// on the liquid around (`up` against the pump's pressure, `full` by the membrane alone) and gives it (`down`): 1 freely, 0 not at all.
-			if (held.immersed) message.bag.port = { x: held.middle.x, y: held.middle.y, up: Math.min(held.full, Math.max(0, (TANK_PUSH - held.laplace) / (0.25 * TANK_PUSH))), full: held.full, down: held.down };
+			if (wet && !several && !held.gas) message.bag.port = { x: held.middle.x, y: held.middle.y, up: Math.min(held.full, Math.max(0, (TANK_PUSH - held.laplace) / (0.25 * TANK_PUSH))), full: held.full, down: held.down };
 			// With a tank: where its hose ends in the bag, and how freely the bag takes liquid and gives it (1 freely, 0 not at all).
-			if (of === simulation && tanked) message.bag.tank = { x: held.middle.x, y: held.middle.y, up: Math.min(held.up, Math.max(0, (TANK_PUSH - held.laplace) / (0.25 * TANK_PUSH))), full: held.up, spare: held.spare ?? 1, down: held.down, push: TANK_PUSH, way: tanking.way, flow: tanking.flow };
+			// (A bag of gas: the hose ends at the middle of its nodes. It takes gas until it holds the most it may, and gives it until its membrane is about to go slack.)
+			if (of === simulation && tanked && held.gas) {
+				let mx = 0, my = 0;
+				for (let k = 0; k < held.nodes; k += 1) { mx += held.x[k] / held.nodes; my += held.y[k] / held.nodes; }
+				message.bag.tank = { x: mx, y: my, up: 1, full: held.gas.amount < held.gas.most * (1 - 1e-9) ? 1 : 0, spare: 1, down: held.gas.amount > held.gas.least * (1 + 1e-9) ? 1 : 0, push: TANK_PUSH, way: tanking.way, flow: tanking.flow, gas: true };
+			} else if (of === simulation && tanked) message.bag.tank = { x: held.middle.x, y: held.middle.y, up: Math.min(held.up, Math.max(0, (TANK_PUSH - held.laplace) / (0.25 * TANK_PUSH))), full: held.up, spare: held.spare ?? 1, down: held.down, push: TANK_PUSH, way: tanking.way, flow: tanking.flow };
 		}
 		// Gas with a pressure (record 51): how much of the gas in each cell of the solver's grid is vapour, for the mist the page draws. (Only while there is some.)
 		// (Record 61: what has just turned back into liquid stays on the picture for a while, fading: a vapour lasts 0.2 s, and the eye needs longer.)
@@ -1490,18 +1792,20 @@ function engine(createSimulation, send) {
 		// and the wheel wait. In the liquid (`immersed`) the scene's filling stays around it; the rest waits all the same.
 		// (Record 70: sand takes the box as a bag does. The round wall, a bag and the atmosphere wait while a scene holds it.)
 		const sandy = scene.liquids.includes('sand');
-		const bagOf = sandy ? null : scene.bag ?? null;
+		// (Record 85: `scene.bags` lists several bags. The first is then `bagOf`, with the others along and no tank.)
+		const several = !sandy && Array.isArray(scene.bags) && scene.bags.length > 1 ? scene.bags : null;
+		const bagOf = sandy ? null : several ? { ...several[0], tank: 0, others: several.slice(1) } : scene.bag ?? null;
 		if (bagOf?.way) tanking = { way: bagOf.way, flow: bagOf.flow > 0 ? bagOf.flow : tanking.flow };
 		sandFits = sandy || (!bagOf && (scene.shape ?? 'box') === 'box' && !(tuning.atmosphere > 0));
 		try {
-			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf || sandy ? 'box' : scene.shape ?? 'box', ...(sandy ? { atmosphere: 0 } : {}) }, pipesNow(Boolean(bagOf?.immersed)), wheeling, bagOf, heating, weeding, blocking, stranding);
+			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf || sandy ? 'box' : scene.shape ?? 'box', ...(sandy ? { atmosphere: 0 } : {}) }, pipesNow(Boolean(bagOf?.immersed), Boolean(bagOf?.gas)), wheeling, bagOf, heating, weeding, blocking, stranding);
 		} catch (error) {
 			// What the solver refuses is reported, not thrown: the page tells it and waits for another scene.
-			simulation = null; bagged = false; tanked = false; immersedBag = false; failed = true;
+			simulation = null; bagged = false; tanked = false; gasBag = false; immersedBag = false; crowded = false; failed = true;
 			send({ type: 'failed', message: String(error?.message ?? error) });
 			return;
 		}
-		bagged = Boolean(bagOf); tanked = bagged && bagOf.tank > 0; immersedBag = bagged && Boolean(bagOf.immersed);
+		bagged = Boolean(bagOf); tanked = bagged && bagOf.tank > 0; gasBag = bagged && Boolean(bagOf.gas); immersedBag = bagged && Boolean(bagOf.immersed); crowded = Boolean(bagOf?.others);
 		failed = false;
 		owed = 0; last = performance.now();
 		clock = 0; shakePhase = 0; shakeFresh = true; turn = 0; turnFresh = true;
@@ -1555,6 +1859,8 @@ function engine(createSimulation, send) {
 		const shared = of.spent.transfer + of.spent.advect;
 		const before = performance.now(), clipped = of.stats.clipped;
 		let steps;
+		// (Record 88: what the tank's pump brings a bag of gas in an update, or takes from it. The solver keeps it between its least and its most.)
+		if (of === simulation && gasBag && tanked && tanking.way !== 'stop') { try { of.bag.blow(((tanking.way === 'in' ? 1 : -1) * tanking.flow) / 120); } catch (error) { /* no bag of gas after all: nothing to let in */ } }
 		try { steps = of.update(pullAt); } catch (error) {
 			failed = true;
 			send({ type: 'failed', message: String(error?.message ?? error) });
@@ -1579,7 +1885,7 @@ function engine(createSimulation, send) {
 			return;
 		}
 		const part = bench.plan[bench.index];
-		const of = build({ liquids: part.liquids ?? ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag && !part.bag.immersed ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true, atmosphere: part.atmosphere ?? 0, sealed: part.sealed ?? false, walls: 0, airBubble: 64, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? [], part.weeds ?? [], part.blocks ?? [], part.strand ?? null);
+		const of = build({ liquids: part.liquids ?? ['oil', 'water', 'syrup'], arrangement: 'layered', fill: part.bag && !part.bag.immersed ? 0 : 0.7, scenario: part.scenario, shape: part.shape ?? 'box', air: part.air ?? false, expansion: 1, boiling: true, freezing: false, lumpBreak: 0, paneFriction: 0, surfaceLeast: 0.1, solidsSkin: true, viscosityWithPull: false, volumeCalm: false, atmosphere: part.atmosphere ?? 0, sealed: part.sealed ?? false, walls: 0, airBubble: 64, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false }, part.pipes ?? [], part.wheel ?? null, part.bag ?? null, part.heat ?? [], part.weeds ?? [], part.blocks ?? [], part.strand ?? null);
 		bench.simulation = of;
 		bench.pullAt = part.shakeG
 			? (time) => { pull[0] = part.shakeG * G * Math.sin(2 * Math.PI * part.shakeHz * time); pull[1] = -G; return pull; }
@@ -1809,8 +2115,8 @@ function engine(createSimulation, send) {
 		else if (message.type === 'pipes') {
 			piping = message.pipes;
 			// (Beside a bag in the scene's liquid the pipes work, after the tank's: record 34. With a bag in the air they wait.)
-			if (simulation && !bench && !failed && (!bagged || immersedBag)) {
-				try { simulation.pipes.set([...(immersedBag && tanked ? [tankPipe()] : []), ...pipesNow()]); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+			if (simulation && !bench && !failed && (!bagged || immersedBag) && !crowded) {
+				try { simulation.pipes.set([...(immersedBag && tanked && !gasBag ? [tankPipe()] : []), ...pipesNow()]); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
 				// Shown at once, also while the simulation is paused.
 				watchPorts(simulation);
 				frame();
@@ -1819,7 +2125,7 @@ function engine(createSimulation, send) {
 		else if (message.type === 'tank') {
 			tanking = { way: message.way === 'in' || message.way === 'out' ? message.way : 'stop', flow: message.flow > 0 ? message.flow : tanking.flow };
 			if (simulation && tanked && !bench && !failed) {
-				try { simulation.pipes.set([tankPipe(), ...(immersedBag ? pipesNow() : [])]); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				if (!gasBag) try { simulation.pipes.set([tankPipe(), ...(immersedBag ? pipesNow() : [])]); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
 				// Shown at once, also while the simulation is paused.
 				watchPorts(simulation);
 				frame();
@@ -1828,7 +2134,7 @@ function engine(createSimulation, send) {
 		else if (message.type === 'heat') {
 			heating = message.heat;
 			if (simulation && !failed) {
-				try { simulation.heat.set(heatAt(simulation, heating, immersedBag)); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				try { simulation.heat.set(heatAt(simulation, heating, immersedBag && !gasBag)); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
 			}
 		}
 		else if (message.type === 'wheel') {
@@ -1836,7 +2142,8 @@ function engine(createSimulation, send) {
 			if (simulation && !bench && !failed && !bagged) {
 				// (Blocks and a wheel do not go together: the blocks wait while there is a wheel, and come back where they started when it goes.)
 				try {
-					if (wheeling && simulation.solids.read()) simulation.solids.set([]);
+					// (Record 79: lumps of ice are let go first. Their grains lie loose while there is a wheel.)
+					if (wheeling && simulation.solids.read()) { const lying = simulation.solids.read().blocks; for (let k = lying.length - 1; k >= 0; k -= 1) if (lying[k].grains > 0) simulation.solids.loose(k); simulation.solids.set([]); }
 					simulation.wheel.set(wheeling);
 					if (!wheeling && (blocking.length > 0 || stranding) && takesBlocks(simulation) && !simulation.solids.read()) putSolids(simulation, blocking, stranding);
 				} catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
@@ -1848,15 +2155,28 @@ function engine(createSimulation, send) {
 			// The blocks the page asks for (record 69), and the strand (record 71). They are put where they start, also the ones that were there.
 			blocking = message.blocks ?? [];
 			stranding = message.strand ?? null;
-			if (simulation && !bench && !failed && !bagged) {
-				try { if (takesBlocks(simulation)) putSolids(simulation, blocking, stranding); else simulation.solids.set([]); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+			// (Record 86: beside bags too.)
+			if (simulation && !bench && !failed) {
+				try { if (takesBlocks(simulation)) putSolids(simulation, blocking, stranding); else { rested = { blocks: 0, strand: false }; simulation.solids.set([]); } } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
+				// Shown at once, also while the simulation is paused.
+				frame();
+			}
+		}
+		else if (message.type === 'lump') {
+			// A tool for lumps under a finger (record 80). `quiet`: the finger is moving on, and says nothing where nothing is.
+			if (simulation && !bench && !failed) {
+				let said = null;
+				try { said = message.act === 'bind' ? bindAt(message.x, message.y) : message.act === 'split' ? splitAt(message.x, message.y, message.x1 ?? message.x, message.y1 ?? message.y) : crushAt(message.x, message.y); } catch (error) { said = whyNot(error); }
+				if (said && !message.quiet) send({ type: 'said', text: said });
 				// Shown at once, also while the simulation is paused.
 				frame();
 			}
 		}
 		else if (message.type === 'pull') {
 			// A finger on a block (record 69): pulls it by the point it took hold of (`at`, when it takes hold) towards where it is now; nothing lets it go.
-			if (simulation && !bench && !failed && message.block < (simulation.solids.read()?.blocks.length ?? 0)) simulation.solids.pull(message.block, message.to ?? null);
+			// (Record 80: by the block's own number, `id`, where the page gives it. Its place among the blocks changes when lumps freeze, melt or break.)
+			const lying = simulation && !bench && !failed ? simulation.solids.read()?.blocks ?? [] : [], place = message.id === undefined ? message.block : lying.findIndex(({ id }) => id === message.id);
+			if (place >= 0 && place < lying.length) simulation.solids.pull(place, message.to ?? null);
 		}
 		else if (message.type === 'weeds') {
 			weeding = message.weeds ?? [];
@@ -2070,7 +2390,7 @@ out vec2 v_local;
 out vec3 v_color;
 void main() {
 	// (A vapour, channel 4, takes four particles' room: twice as wide. Record 40.)
-	gl_Position = vec4(2.0 * (a_position + a_corner * u_radius * (a_channel > 3.5 ? 2.0 : 1.0)) / u_size - 1.0, 0.0, 1.0);
+	gl_Position = vec4(2.0 * (a_position + a_corner * u_radius * (a_channel > 3.5 && a_channel < 4.5 ? 2.0 : 1.0)) / u_size - 1.0, 0.0, 1.0);
 	v_local = a_corner;
 	v_color = mix(u_colors[int(min(a_channel, 3.0) + 0.5)], a_dye.rgb, u_dyed * a_dye.a);
 }`;
@@ -2096,21 +2416,26 @@ layout(location = 2) in float a_channel;
 uniform float u_size;
 uniform float u_radius;
 out vec2 v_local;
+out float v_solid;
 void main() {
+	v_solid = a_channel > 4.5 ? 1.0 : 0.0;
 	if (a_channel < 2.5) { gl_Position = vec4(2.0, 2.0, 0.0, 1.0); v_local = vec2(0.0); return; }
 	// (A vapour, channel 4, takes four particles' room: its ring is twice as wide. Record 40.)
-	gl_Position = vec4(2.0 * (a_position + a_corner * u_radius * (a_channel > 3.5 ? 2.0 : 1.0)) / u_size - 1.0, 0.0, 1.0);
+	gl_Position = vec4(2.0 * (a_position + a_corner * u_radius * (a_channel > 3.5 && a_channel < 4.5 ? 2.0 : 1.0)) / u_size - 1.0, 0.0, 1.0);
 	v_local = a_corner;
 }`;
 const BUBBLE_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_local;
+in float v_solid;
 out vec4 o_color;
 void main() {
 	float span = length(v_local);
 	float edge = max(fwidth(span), 1.0e-6);
 	float outer = 1.0 - smoothstep(1.0 - edge, 1.0, span);
 	if (outer <= 0.0) discard;
+	// (Record 79: a grain of ice is a pale disc, a little bluer towards its rim, so that grains that lie together show as grains.)
+	if (v_solid > 0.5) { o_color = vec4(mix(vec3(0.97, 0.99, 1.0), vec3(0.72, 0.86, 0.98), smoothstep(0.15, 1.0, span)), outer * 0.94); return; }
 	float rim = smoothstep(0.45, 0.8, span);
 	o_color = vec4(0.88, 0.95, 1.0, outer * (0.22 + 0.7 * rim));
 }`;
@@ -2303,13 +2628,16 @@ function createRenderer(canvas) {
 			pen.lineCap = pen.lineJoin = 'round';
 			pen.strokeStyle = '#f00';
 			if (bag) {
-				pen.beginPath();
-				for (let k = 0; k < bag.x.length; k += 1) pen[k === 0 ? 'moveTo' : 'lineTo'](bag.x[k] * scale, bag.y[k] * scale);
-				pen.closePath();
+				// (Record 85: and the membranes of the further bags, `bag.more`.)
 				pen.fillStyle = '#0f0';
-				pen.fill();
 				pen.lineWidth = 0.006 * scale;
-				pen.stroke();
+				for (const { x, y } of [bag, ...(bag.more ?? [])]) {
+					pen.beginPath();
+					for (let k = 0; k < x.length; k += 1) pen[k === 0 ? 'moveTo' : 'lineTo'](x[k] * scale, y[k] * scale);
+					pen.closePath();
+					pen.fill();
+					pen.stroke();
+				}
 				inside = shape.inside;
 			}
 			if (wheel) {
@@ -2478,6 +2806,13 @@ function choices(id, options, chosen, onChange) {
 	};
 }
 
+/** A word to the person that goes away by itself (record 80: a tool that found nothing to do). */
+let saying = 0;
+function say(text) {
+	notice(text);
+	clearTimeout(saying);
+	saying = setTimeout(() => { if (element('notice').textContent === text) notice(null); }, 2600);
+}
 function notice(text) {
 	element('notice').hidden = !text;
 	element('notice').textContent = text ?? '';
@@ -2521,9 +2856,11 @@ const pumpsNow = () => allPumps().slice(0, piping.count);
 // there is), and the pump runs no faster than BAG_FLOW_MOST (cm²/s). Taken hold of, the port comes out again.
 const BAG_FLOW_MOST = 20, BAG_PORT_RADIUS = 8;
 /** Whether the pipes work beside a bag right now: one lies in the scene's liquid. */
-const besideBag = () => bagging.on && bagging.around === 'liquid';
+const besideBag = () => bagging.on && bagging.around === 'liquid' && bagging.count === 1;
+/** (Record 88.) Whether the bag takes a port or a point of heat right now: one bag of liquid in the scene's liquid. A bag of gas takes none. */
+const bagTakes = () => besideBag() && bagging.content !== 'air';
 /** Whether a port sits in the bag right now. */
-const tied = (port) => Boolean(port.inBag) && besideBag();
+const tied = (port) => Boolean(port.inBag) && bagTakes();
 /** Whether any pump has a mouth in the bag. */
 const anyTied = () => pumpsNow().some((pump) => tied(pump.inlet) || tied(pump.outlet));
 // How the outlet lets the liquid out, as a shower head is switched (record 24). `open` is the share of
@@ -2569,15 +2906,29 @@ const BAG_TENSIONS = { loose: { label: 'ゆるい', tension: 3 }, middle: { labe
 const BAG_STIFFNESSES = { soft: { label: '伸びやすい', stiffness: 40 }, stiff: { label: '伸びにくい', stiffness: 1000 } };
 const BAG_FRICTIONS = { none: { label: 'なし', friction: 0 }, some: { label: 'あり', friction: 0.5 } };
 const BAG_AROUNDS = [{ value: 'air', label: '空気' }, { value: 'liquid', label: '箱の液体' }];
-const BAG_CONTENTS = [{ value: 'scene', label: '場面と同じ' }, ...LIQUIDS.map(({ id, label }) => ({ value: id, label })), { value: 'air', label: '空気' }];
+const BAG_CONTENTS = [{ value: 'scene', label: '場面と同じ' }, ...LIQUIDS.map(({ id, label }) => ({ value: id, label })), { value: 'air', label: '空気' }, { value: 'each', label: 'それぞれ別' }];
 const BAG_DROP = 40;
+// Several bags (record 85; on the page since version 43): they hold one another off where they meet. `each` as their content gives
+// them these liquids in turn. The pipes and the tank wait while there are several: the solver does not take them together yet.
+const BAG_EACH = ['oil', 'syrup', 'water'];
+const BAG_COUNTS = [1, 2, 3];
+/**
+ * Where the page lets its bags fall (mm, their middles): one in the middle of the box, from BAG_DROP; two side by side, from 10 mm,
+ * 20 mm apart or as far as the box lets them; and a third over the two, 8 mm off them.
+ */
+const bagPlaces = (count, radius) => {
+	if (count < 2) return [[100, radius + BAG_DROP]];
+	const apart = Math.min(2 * radius + 20, 100), low = radius + 10, places = [[100 - apart / 2, low], [100 + apart / 2, low]];
+	if (count > 2) places.push([100, low + Math.sqrt((2 * radius + 8) ** 2 - (apart / 2) ** 2)]);
+	return places;
+};
 // The bag's tank (record 30): a pump moves liquid between the bag and a tank outside the box, through a hose
 // that ends in the middle of the bag. The tank holds TANK_HOLDS times the bag's own liquid to begin with.
 const TANK_WAYS = [{ value: 'in', label: '入れる' }, { value: 'stop', label: '止める' }, { value: 'out', label: '抜く' }];
 const TANK_FLOWS = [5, 10, 20];
 const TANK_HOLDS = 2;
-const bagging = { on: false, around: 'air', content: 'scene', radius: 30, tension: 'middle', stiffness: 'soft', friction: 'some', way: 'stop', flow: 10 };
-const tuning = { viscosityScale: 1, waterViscosity: 0, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, atmosphere: 0, sealed: false, walls: 0, airBubble: 64, indicator: 'none', mouths: true, dark: false, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false };
+const bagging = { on: false, around: 'air', content: 'scene', radius: 30, count: 1, tension: 'middle', stiffness: 'soft', friction: 'some', way: 'stop', flow: 10 };
+const tuning = { viscosityScale: 1, waterViscosity: 0, paneFriction: 0.5, driftSeconds: 0.05, courant: 1.6, stepsAtMost: 0, capAutomatic: true, releaseRounds: 3, helpers: 'auto', air: true, expansion: 1, boiling: true, freezing: true, lumpBreak: 0.5, atmosphere: 0, sealed: false, walls: 0, airBubble: 64, indicator: 'none', mouths: true, dark: false, ambient: 20, membraneHeat: 0, steamEscapes: false, lowBoil: false, gasHeat: false };
 // Gas with a pressure (records 42 to 50; on the page since version 24). Switching it on or off starts the box over, as the pressure does; the lid,
 // the size of a bubble of blown air and the box's own temperature change while the box runs. Not with a bag in the box: the solver leaves it out there.
 const ATMOSPHERE = 101325;
@@ -2609,7 +2960,7 @@ const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
  * of the page's version. (A version published again with nothing but a comment changed keeps its
  * number, so the artifact's own count of publications runs one ahead since the twelfth.)
  */
-const REVISION = '記録77・第38版';
+const REVISION = '記録89・第47版';
 const play = { paused: false, speed: 1, awake: 'auto' };
 const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null, felt: null };
 const view = { mode: 'liquid', scale: 1, heat: true };
@@ -2804,7 +3155,8 @@ function showCount() {
 }
 
 /** The colour channel of each of the engine's liquids: 0 to 2 for the page's three (sand shares the third), 3 for a gas, 4 for a vapour (a gas that takes several particles' room). */
-const channelsOf = (liquids) => liquids.map(({ name, size }) => { const index = GRAINS.some(({ id }) => id === name) ? 2 : LIQUIDS.findIndex(({ id }) => id === name); return index < 0 ? (size > 1 ? 4 : 3) : index; });
+// (Channel 6: a grain of a solid. Not part of the liquid's picture: drawn over it, as the gases are. Record 79.)
+const channelsOf = (liquids) => liquids.map(({ name, size }) => { if (SOLIDS.some(({ id }) => id === name)) return 6; const index = GRAINS.some(({ id }) => id === name) ? 2 : LIQUIDS.findIndex(({ id }) => id === name); return index < 0 ? (size > 1 ? 4 : 3) : index; });
 /** The third channel's colour for the scene on screen (record 70): without this the syrup's colour showed as a rim where sand meets water. */
 const paintThird = () => { if (!renderer || !shown) return; const sandy = shown.liquids.some(({ name }) => name === 'sand') && !shown.liquids.some(({ name }) => name === 'syrup'); renderer.setThird((sandy ? GRAINS[0] : LIQUIDS[2]).color, sandy); };
 /** How many particles of each gas there are, by the gas's name. */
@@ -2868,9 +3220,12 @@ function handle(message, link) {
 		bagShown = message.bag ?? null;
 		weedsShown = message.weeds ?? null;
 		blocksShown = message.blocks ?? null;
+		weldsShown = message.welds ?? null;
+		{ const rested = message.rested ?? null, note = element('block-now'); note.hidden = !rested; if (rested) note.textContent = [rested.blocks > 0 ? `塊 ${rested.blocks} 個` : '', rested.strand ? 'ひも' : ''].filter(Boolean).join('と') + 'は、袋に重なるので休んでいます。'; }
 		showCount();
 		dirty = true;
-	} else if (message.type === 'report') showReport(message);
+	} else if (message.type === 'said') say(message.text);
+	else if (message.type === 'report') showReport(message);
 	else if (message.type === 'bench') showBench(message);
 	else if (message.type === 'failed') {
 		endBench();
@@ -3097,11 +3452,19 @@ function restart() {
 	// (Record 51: a point's strength and the lid's mark go by whether the gas is at work, which a bag ends.)
 	sendHeat();
 	showLid();
-	const bag = bagging.on ? { x: 0.1, y: (bagging.radius + BAG_DROP) / 1000, radius: bagging.radius / 1000, tension: BAG_TENSIONS[bagging.tension].tension, stiffness: BAG_STIFFNESSES[bagging.stiffness].stiffness, friction: BAG_FRICTIONS[bagging.friction].friction, tank: TANK_HOLDS, way: bagging.way, flow: bagging.flow * 1e-4 } : null;
-	// In the scene's liquid, and what the bag holds: one liquid, or (nothing said) the scene's own, as in the air.
-	if (bag && bagging.around === 'liquid') bag.immersed = true;
-	if (bag && bagging.content !== 'scene') bag.liquid = bagging.content;
-	post({ type: 'scene', ...scene, bag });
+	// (Record 85: `bags` lists them when there are several, and `bag` is the first of them. One bag alone has the tank.)
+	const all = bagging.on ? bagPlaces(bagging.count, bagging.radius).map(([x, y], k) => {
+		const spec = { x: x / 1000, y: y / 1000, radius: bagging.radius / 1000, tension: BAG_TENSIONS[bagging.tension].tension, stiffness: BAG_STIFFNESSES[bagging.stiffness].stiffness, friction: BAG_FRICTIONS[bagging.friction].friction };
+		// In the scene's liquid, and what the bag holds: one liquid, or (nothing said) the scene's own, as in the air.
+		if (bagging.around === 'liquid') spec.immersed = true;
+		// (Record 88: 「空気」 is a bag of gas, a balloon. Until then it was a bag of air particles.)
+		if (bagging.content === 'air') spec.gas = true;
+		else if (bagging.content === 'each') spec.liquid = BAG_EACH[k % BAG_EACH.length];
+		else if (bagging.content !== 'scene') spec.liquid = bagging.content;
+		return spec;
+	}) : [];
+	const bag = all.length === 1 ? { ...all[0], tank: TANK_HOLDS, way: bagging.way, flow: bagging.flow * 1e-4 } : all[0] ?? null;
+	post({ type: 'scene', ...scene, bag, ...(all.length > 1 ? { bags: all } : {}) });
 }
 /** Which way the tank's pump runs, and how fast. */
 const sendTank = () => post({ type: 'tank', way: bagging.way, flow: bagging.flow * 1e-4 });
@@ -3113,7 +3476,7 @@ function showLid() {
 	frame.classList.toggle('lid-open', works && !tuning.sealed);
 }
 const heatOn = (point) => point.level !== 'off';
-const heatTied = (point) => point.inBag && besideBag();
+const heatTied = (point) => point.inBag && bagTakes();
 // A point of heat in the bag sits at the bag's middle, where a port in the bag sits too. With a port or the other point
 // in the same bag it is drawn HEAT_ASIDE mm to one side (the warming point to the left, the cooling one to the right), so
 // that each can be seen and taken hold of. The heat itself goes to the bag's middle either way.
@@ -3206,7 +3569,10 @@ let weedGrabbed = null;
 const linkBacks = Array.from({ length: 20 }, () => svg('polygon', { class: 'strand-back', hidden: '' }));
 const blockMarks = Array.from({ length: 20 }, (_, k) => svg('polygon', { class: 'block', tabindex: '0', role: 'button', 'aria-roledescription': 'つまみ', 'aria-label': `塊 ${k + 1}`, hidden: '' }));
 let blockGrabbed = null;
-portsLayer.append(...weedPins.map((pin) => pin.stem), ...portLinks, bagMark.group, ...linkBacks, ...blockMarks, wheelPin.group, ...weedPins.map((pin) => pin.group), ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
+// (Record 80: a line for each pair of blocks that are held together, between the pair's two pins; and the line a finger draws to part a lump.)
+const seamMarks = Array.from({ length: 24 }, () => svg('line', { class: 'seam', hidden: '' }));
+const cutMark = svg('line', { class: 'cut', hidden: '' });
+portsLayer.append(...weedPins.map((pin) => pin.stem), ...portLinks, bagMark.group, ...linkBacks, ...blockMarks, ...seamMarks, cutMark, wheelPin.group, ...weedPins.map((pin) => pin.group), ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
 let grabbed = null;
 
 /** Keeps a port within the wall of the scene, three millimetres from it at the least. */
@@ -3485,7 +3851,7 @@ function showBag(time) {
 	if (!now) {
 		if (mark.told !== -1) {
 			mark.told = -1;
-			for (const id of ['bag-now', 'bag-pressure', 'bag-holds', 'bag-around-now', 'tank-now', 'tank-pump']) element(id).textContent = '–';
+			for (const id of ['bag-now', 'bag-pressure', 'bag-holds', 'bag-around-now', 'bag-touch', 'tank-now', 'tank-pump']) element(id).textContent = '–';
 			element('tank-strip').replaceChildren();
 		}
 		return;
@@ -3498,21 +3864,43 @@ function showBag(time) {
 		for (const line of [tankMark.dark, tankMark.light]) { line.setAttribute('x1', px); line.setAttribute('y1', '0'); line.setAttribute('x2', px); line.setAttribute('y2', py); }
 		tankMark.mouth.setAttribute('cx', px); tankMark.mouth.setAttribute('cy', py);
 	}
+	// (Record 85: every bag's membrane, one closed line each.)
+	const every = [now, ...(now.more ?? [])];
 	let line = '';
-	for (let k = 0; k < now.x.length; k += 1) line += `${k === 0 ? 'M' : 'L'}${(now.x[k] * 1000).toFixed(2)} ${(200 - now.y[k] * 1000).toFixed(2)}`;
-	line += 'Z';
+	for (const { x, y } of every) {
+		for (let k = 0; k < x.length; k += 1) line += `${k === 0 ? 'M' : 'L'}${(x[k] * 1000).toFixed(2)} ${(200 - y[k] * 1000).toFixed(2)}`;
+		line += 'Z';
+	}
 	mark.dark.setAttribute('d', line);
 	mark.light.setAttribute('d', line);
 	if (mark.told >= 0 && time - mark.told < 200) return;
 	mark.told = time;
-	mark.group.setAttribute('aria-label', `ゴム袋。膜の張力 ${now.tension.toFixed(1)} N/m。`);
-	element('bag-now').textContent = `${now.tension.toFixed(1)} N/m`;
-	element('bag-pressure').textContent = now.pressure ? `${Math.round(now.pressure[0]).toLocaleString('ja-JP')}〜${Math.round(now.pressure[2]).toLocaleString('ja-JP')} Pa` : '–';
+	const pulls = every.map(({ tension }) => tension.toFixed(1)).join('・'), pressures = every.map(({ pressure }) => pressure).filter(Boolean);
+	mark.group.setAttribute('aria-label', every.length > 1 ? `ゴム袋 ${every.length} つ。膜の張力 ${pulls} N/m。` : `ゴム袋。膜の張力 ${pulls} N/m。`);
+	element('bag-now').textContent = `${pulls} N/m`;
+	// (A bag of gas has one pressure.)
+	const lowest = pressures.length > 0 ? Math.round(Math.min(...pressures.map((pressure) => pressure[0]))) : 0, highest = pressures.length > 0 ? Math.round(Math.max(...pressures.map((pressure) => pressure[2]))) : 0;
+	element('bag-pressure').textContent = pressures.length === 0 ? '–' : lowest === highest ? `${lowest.toLocaleString('ja-JP')} Pa` : `${lowest.toLocaleString('ja-JP')}〜${highest.toLocaleString('ja-JP')} Pa`;
+	element('bag-touch').textContent = every.length > 1 ? `${(now.touching ?? 0).toLocaleString('ja-JP')} か所` : '–';
 	// (With liquid around the bag, the bag's particles are only some of those on the picture.)
 	const inBag = now.holds ?? shown.channels.length;
 	element('bag-around-now').textContent = now.around ? `液体 ${now.around.particles.toLocaleString('ja-JP')} 個${Number.isFinite(now.around.jump) ? `・膜の内と外の圧力の差 ${Math.round(now.around.jump).toLocaleString('ja-JP')} Pa` : ''}` : '空気';
-	element('bag-holds').textContent = `${inBag.toLocaleString('ja-JP')} 個${bagFirst > 0 ? `（置いたときの ${(inBag / bagFirst).toFixed(2)} 倍）` : ''}`;
+	// (Record 88: bags of gas hold no particles. What they hold is told as the area it takes at the pressure it is counted from.)
+	const gases = every.map(({ gas }) => gas).filter(Boolean);
+	if (gases.length > 0) {
+		const amount = gases.reduce((sum, gas) => sum + gas.amount, 0), full = gases.reduce((sum, gas) => sum + gas.full, 0);
+		element('bag-holds').textContent = `気体 ${(amount * 1e4).toFixed(1)} cm²（置いたときの ${(amount / full).toFixed(2)} 倍）${inBag > 0 ? `・液体 ${inBag.toLocaleString('ja-JP')} 個` : ''}`;
+	} else element('bag-holds').textContent = `${inBag.toLocaleString('ja-JP')} 個${bagFirst > 0 ? `（置いたときの ${(inBag / bagFirst).toFixed(2)} 倍）` : ''}`;
 	if (!tank) { element('tank-now').textContent = '–'; element('tank-pump').textContent = '–'; element('tank-strip').replaceChildren(); return; }
+	if (tank.gas) {
+		// (Record 88: a bag of gas. The pump brings air, of which there is no end, and takes it away.)
+		const speed = `${(tank.flow * 1e4).toFixed(0)} cm²/s`;
+		element('tank-now').textContent = '空気';
+		element('tank-pump').textContent = tank.way === 'stop' ? '止めています' : tank.way === 'in' ? (tank.full < 0.02 ? 'これ以上は入りません（袋が大きすぎます）' : `${speed} で入れています`) : tank.down < 0.02 ? 'これ以上は抜けません（膜がたるむ手前です）' : `${speed} で抜いています`;
+		tankMark.mouth.style.fill = '';
+		element('tank-strip').replaceChildren();
+		return;
+	}
 	// The tank: what it holds, and what the pump does. The rate is what has passed the hose's end lately.
 	const each = shown.box.spacing * shown.box.spacing, held = Math.round((flowShown?.held?.[0] ?? 0) / each), rates = flowShown?.rates?.[0] ?? [];
 	const passing = rates.reduce((sum, rate) => sum + Math.max(0, rate), 0), setting = tank.flow;
@@ -3598,9 +3986,25 @@ const blocking = { count: 0, weight: 'mixed', shape: 'mixed' };
 const BLOCK_PLACES = { 0: [], 1: [[100, 165]], 3: [[55, 165], [100, 165], [145, 165]], 6: [[40, 160], [100, 160], [160, 160], [70, 186], [130, 186], [100, 186]] };
 const BLOCK_WEIGHTS = { light: [500], mixed: [500, 2000, 900, 1300, 700, 1600], heavy: [2000] };
 const BLOCK_SHAPES = ['box', 'board', 'triangle', 'disc', 'board', 'disc'];
-const blocksAsked = () => BLOCK_PLACES[blocking.count].map(([x, y], k) => {
-	const weights = BLOCK_WEIGHTS[blocking.weight], shape = blocking.shape === 'box' ? 'box' : BLOCK_SHAPES[k % BLOCK_SHAPES.length];
+/**
+ * A cup turned over (record 87): a lid of 40 x 8 mm and two walls of 8 x 24 mm under its ends, 24 mm of room between them; its top is a
+ * little lower than a block's, so that the upper row of six still has room over it. The engine holds the three pieces together (`cup`
+ * says which belong to one cup). With the shape 「コップ」 the first CUPS_MOST of the blocks are cups and the others boxes: six blocks
+ * and a strand are then 20 pieces, which is as many as the solver takes.
+ *   The lid is lighter and the walls are heavier than the weight that was chosen (CUP_LID and CUP_WALL times it: the cup as a whole
+ * weighs what a block of that weight and its size would). A cup that is as heavy at the lid as at the walls is top-heavy under
+ * water, with its air under the lid: it turns over, lets the air go and sinks as a cup that stands upright.
+ */
+const CUPS_MOST = 2, CUP_LID = 0.25, CUP_WALL = 1.625;
+const cupAsked = (block, cup) => [
+	{ ...block, cup, y: block.y + 0.007, shape: 'box', width: 0.04, height: 0.008, density: block.density * CUP_LID },
+	{ ...block, cup, x: block.x - 0.016, y: block.y - 0.009, shape: 'box', width: 0.008, height: 0.024, density: block.density * CUP_WALL },
+	{ ...block, cup, x: block.x + 0.016, y: block.y - 0.009, shape: 'box', width: 0.008, height: 0.024, density: block.density * CUP_WALL }
+];
+const blocksAsked = () => BLOCK_PLACES[blocking.count].flatMap(([x, y], k) => {
+	const weights = BLOCK_WEIGHTS[blocking.weight], shape = blocking.shape === 'mixed' ? BLOCK_SHAPES[k % BLOCK_SHAPES.length] : 'box';
 	const block = { x: x / 1000, y: y / 1000, density: weights[k % weights.length] };
+	if (blocking.shape === 'cup' && k < CUPS_MOST) return cupAsked(block, k);
 	if (shape === 'board') return { ...block, shape: 'box', width: 0.04, height: 0.018 };
 	if (shape === 'disc') return { ...block, shape: 'disc', radius: 0.012, sides: 12 };
 	if (shape === 'triangle') return { ...block, corners: [[-0.016, -0.009], [0.016, -0.009], [0, 0.016]] };
@@ -3622,8 +4026,15 @@ const strandAsked = () => {
 	return shape ? { points: shape.points.map(([x, y]) => [x / 1000, y / 1000]), pins: shape.pins, density: STRAND_WEIGHTS[stranding.weight] } : null;
 };
 const sendBlocks = () => { post({ type: 'blocks', blocks: blocksAsked(), strand: strandAsked() }); dirty = true; };
-let blocksShown = null;
+let blocksShown = null, weldsShown = null;
 function showBlocks() {
+	seamMarks.forEach((mark, k) => {
+		const at = 4 * k, shown = weldsShown !== null && at + 3 < weldsShown.length;
+		mark.toggleAttribute('hidden', !shown);
+		if (!shown) return;
+		mark.setAttribute('x1', (weldsShown[at] * 1000).toFixed(2)); mark.setAttribute('y1', (200 - weldsShown[at + 1] * 1000).toFixed(2));
+		mark.setAttribute('x2', (weldsShown[at + 2] * 1000).toFixed(2)); mark.setAttribute('y2', (200 - weldsShown[at + 3] * 1000).toFixed(2));
+	});
 	blockMarks.forEach((mark, k) => {
 		const block = blocksShown?.[k] ?? null;
 		mark.toggleAttribute('hidden', !block);
@@ -3633,7 +4044,7 @@ function showBlocks() {
 		for (let i = 0; i < block.corners.length; i += 2) points += `${(block.corners[i] * 1000).toFixed(2)},${(200 - block.corners[i + 1] * 1000).toFixed(2)} `;
 		mark.setAttribute('points', points);
 		if (block.link) linkBacks[k].setAttribute('points', points);
-		mark.setAttribute('class', `block ${block.link ? 'strand ' : ''}${block.fixed ? 'fixed' : block.density < 850 ? 'light' : block.density < 1450 ? 'middle' : 'heavy'}${blockGrabbed?.k === k ? ' held' : ''}`);
+		mark.setAttribute('class', `block ${block.link ? 'strand ' : ''}${block.lump ? (block.ice ? 'lump' : 'lump grit') : block.fixed ? 'fixed' : block.density < 850 ? 'light' : block.density < 1450 ? 'middle' : 'heavy'}${blockGrabbed !== null && blockGrabbed.id === block.id ? ' held' : ''}`);
 	});
 }
 blockMarks.forEach((mark, k) => {
@@ -3642,17 +4053,18 @@ blockMarks.forEach((mark, k) => {
 		event.preventDefault();
 		mark.setPointerCapture?.(event.pointerId);
 		const at = millimetres(event), to = { x: at.x / 1000, y: at.y / 1000 };
-		blockGrabbed = { k };
-		post({ type: 'pull', block: k, to: { ...to, at: to } });
+		// (`k`: the mark that has the finger. `id`: the block that it holds, wherever that comes among the blocks from now on.)
+		blockGrabbed = { k, id: blocksShown[k].id };
+		post({ type: 'pull', id: blockGrabbed.id, to: { ...to, at: to } });
 		dirty = true;
 	});
 	mark.addEventListener('pointermove', (event) => {
 		if (blockGrabbed?.k !== k) return;
 		const at = millimetres(event);
-		post({ type: 'pull', block: k, to: { x: Math.min(200, Math.max(0, at.x)) / 1000, y: Math.min(200, Math.max(0, at.y)) / 1000 } });
+		post({ type: 'pull', id: blockGrabbed.id, to: { x: Math.min(200, Math.max(0, at.x)) / 1000, y: Math.min(200, Math.max(0, at.y)) / 1000 } });
 	});
 	for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-		mark.addEventListener(type, () => { if (blockGrabbed?.k === k) { blockGrabbed = null; post({ type: 'pull', block: k, to: null }); dirty = true; } });
+		mark.addEventListener(type, () => { if (blockGrabbed?.k === k) { const { id } = blockGrabbed; blockGrabbed = null; post({ type: 'pull', id, to: null }); dirty = true; } });
 	}
 });
 function millimetres(event) {
@@ -3667,7 +4079,7 @@ function movePort(pin, x, y) {
 }
 /** Whether a place on the picture (mm, y up) lies within the membrane of a bag in the scene's liquid, as the engine last told it. */
 function withinBag(x, y) {
-	const now = besideBag() ? bagShown : null;
+	const now = bagTakes() ? bagShown : null;
 	if (!now) return false;
 	const px = x / 1000, py = y / 1000, count = now.x.length;
 	let inside = false;
@@ -3888,7 +4300,23 @@ choices('weed-count', [{ value: 0, label: 'なし' }, { value: 1, label: '1 本'
 choices('weed-length', [40, 80, 120].map((value) => ({ value, label: String(value) })), weeding.length, (value) => { weeding.length = value; sendWeeds(); });
 choices('block-count', [{ value: 0, label: 'なし' }, { value: 1, label: '1 個' }, { value: 3, label: '3 個' }, { value: 6, label: '6 個' }], blocking.count, (value) => { blocking.count = value; sendBlocks(); });
 choices('block-weight', [{ value: 'light', label: '軽い' }, { value: 'mixed', label: 'まぜる' }, { value: 'heavy', label: '重い' }], blocking.weight, (value) => { blocking.weight = value; sendBlocks(); });
-choices('block-shape', [{ value: 'box', label: '四角' }, { value: 'mixed', label: 'まぜる' }], blocking.shape, (value) => { blocking.shape = value; sendBlocks(); });
+choices('block-shape', [{ value: 'box', label: '四角' }, { value: 'mixed', label: 'まぜる' }, { value: 'cup', label: 'コップ' }], blocking.shape, (value) => { blocking.shape = value; sendBlocks(); });
+// The tools for lumps (record 80): while one is chosen, a finger on the picture binds, parts or crushes where it is.
+const LUMP_TOOLS = [{ value: 'pull', label: 'つまむ' }, { value: 'bind', label: '固める' }, { value: 'split', label: '割る' }, { value: 'crush', label: '粉々' }];
+const lumping = { tool: 'pull', stroke: null };
+const lumpAct = (act, at, quiet) => post({ type: 'lump', act, x: at.x / 1000, y: at.y / 1000, quiet });
+const showCut = () => {
+	const stroke = lumping.tool === 'split' ? lumping.stroke : null;
+	cutMark.toggleAttribute('hidden', !stroke);
+	if (!stroke) return;
+	cutMark.setAttribute('x1', stroke.x0.toFixed(2)); cutMark.setAttribute('y1', (200 - stroke.y0).toFixed(2));
+	cutMark.setAttribute('x2', stroke.x.toFixed(2)); cutMark.setAttribute('y2', (200 - stroke.y).toFixed(2));
+};
+// (A finger does one thing at a time: choosing a tool puts "add" back to "tilt", and the other way round.)
+const setLumpTool = (value) => { if (value !== 'pull') setTouch('tilt'); lumping.tool = value; lumping.stroke = null; lumpChoice.choose(value); canvas.classList.toggle('tooling', value !== 'pull'); portsLayer.classList.toggle('tooling', value !== 'pull'); showCut(); element('tool-chip').hidden = value === 'pull'; element('tool-name').textContent = LUMP_TOOLS.find((tool) => tool.value === value).label; };
+const lumpChoice = choices('lump-tool', LUMP_TOOLS, lumping.tool, setLumpTool);
+element('tool-chip').addEventListener('click', () => setLumpTool('pull'));
+choices('lump-break', [{ value: 0, label: 'なし' }, { value: 0.5, label: '強く当たると' }, { value: 0.25, label: '軽くでも' }], tuning.lumpBreak, (value) => { tuning.lumpBreak = value; sendTuning(); });
 choices('strand-kind', [{ value: 'none', label: 'なし' }, { value: 'hung', label: '吊るす' }, { value: 'flag', label: '片方を留める' }, { value: 'free', label: '留めない' }], stranding.kind, (value) => { stranding.kind = value; sendBlocks(); });
 choices('strand-weight', [{ value: 'light', label: '軽い' }, { value: 'middle', label: '中くらい' }, { value: 'heavy', label: '重い' }], stranding.weight, (value) => { stranding.weight = value; sendBlocks(); });
 choices('wheel-drive', [{ value: 'free', label: '液体で回る' }, { value: 'motor', label: 'モーターで回す' }], wheeling.drive, (value) => { wheeling.drive = value; showWheelControls(); sendWheel(); });
@@ -3904,7 +4332,7 @@ const showBagControls = () => {
 	// (Beside a bag in the scene's liquid the pipes work: record 34. The wheel waits for any bag. A port stays in the bag only while such a bag lies there.)
 	for (const id of ['pump', 'swap-ports']) element(id).disabled = bagging.on && !besideBag();
 	element('wheel').disabled = bagging.on;
-	if (!besideBag()) { for (const { inlet, outlet } of allPumps()) { inlet.inBag = false; outlet.inBag = false; } heating.heater.inBag = false; heating.cooler.inBag = false; }
+	if (!bagTakes()) { for (const { inlet, outlet } of allPumps()) { inlet.inBag = false; outlet.inBag = false; } heating.heater.inBag = false; heating.cooler.inBag = false; }
 	// (With a bag in the air the faucet and the drain wait, as the pumps do.)
 	for (const choice of [faucetChoice, drainChoice]) choice.enable(() => !bagging.on || besideBag());
 	shapeChoice.enable(() => !bagging.on);
@@ -3912,19 +4340,21 @@ const showBagControls = () => {
 	fillChoice.enable(() => !bagging.on || bagging.around === 'liquid');
 	arrangementChoice.enable(() => !bagging.on || bagging.around === 'liquid');
 	if (bagging.on && !besideBag()) {
-		for (const id of ['inlet-now', 'outlet-now', 'pipe-now']) element(id).textContent = '袋が空気の中にあるあいだは休み';
+		for (const id of ['inlet-now', 'outlet-now', 'pipe-now']) element(id).textContent = bagging.count > 1 ? '袋が 2 つ以上あるあいだは休み' : '袋が空気の中にあるあいだは休み';
 		element('pipe-strip').replaceChildren();
 	}
-	tankWay.enable(() => bagging.on);
-	tankFlow.enable(() => bagging.on);
+	// (Record 85: one bag alone has the tank.)
+	tankWay.enable(() => bagging.on && bagging.count === 1);
+	tankFlow.enable(() => bagging.on && bagging.count === 1);
 	dirty = true;
 };
 const tankWay = choices('tank-way', TANK_WAYS, bagging.way, (value) => { bagging.way = value; sendTank(); });
 const tankFlow = choices('tank-flow', TANK_FLOWS.map((value) => ({ value, label: String(value) })), bagging.flow, (value) => { bagging.flow = value; sendTank(); });
 element('bag').addEventListener('click', () => { bagging.on = !bagging.on; showBagControls(); restart(); });
 choices('bag-around', BAG_AROUNDS, bagging.around, (value) => { bagging.around = value; showBagControls(); if (bagging.on) restart(); });
-choices('bag-content', BAG_CONTENTS, bagging.content, (value) => { bagging.content = value; if (bagging.on) restart(); });
+choices('bag-content', BAG_CONTENTS, bagging.content, (value) => { bagging.content = value; showBagControls(); if (bagging.on) { sendPipes(); sendHeat(); restart(); } });
 choices('bag-size', [20, 30, 45].map((value) => ({ value, label: String(value) })), bagging.radius, (value) => { bagging.radius = value; if (bagging.on) restart(); });
+choices('bag-count', BAG_COUNTS.map((value) => ({ value, label: String(value) })), bagging.count, (value) => { bagging.count = value; showBagControls(); if (bagging.on) restart(); });
 choices('bag-tension', Object.entries(BAG_TENSIONS).map(([value, { label }]) => ({ value, label })), bagging.tension, (value) => { bagging.tension = value; if (bagging.on) restart(); });
 choices('bag-stiffness', Object.entries(BAG_STIFFNESSES).map(([value, { label }]) => ({ value, label })), bagging.stiffness, (value) => { bagging.stiffness = value; if (bagging.on) restart(); });
 choices('bag-friction', Object.entries(BAG_FRICTIONS).map(([value, { label }]) => ({ value, label })), bagging.friction, (value) => { bagging.friction = value; if (bagging.on) restart(); });
@@ -3938,6 +4368,7 @@ for (const role of ['heater', 'cooler']) {
 }
 choices('heat-size', [10, 15, 20].map((value) => ({ value, label: String(value) })), heating.heater.radius, (value) => { heating.heater.radius = value; heating.cooler.radius = value; sendHeat(); });
 choices('boiling', YES_NO, tuning.boiling, (value) => { tuning.boiling = value; sendTuning(); });
+choices('freezing', YES_NO, tuning.freezing, (value) => { tuning.freezing = value; sendTuning(); });
 choices('expansion', [{ value: 1, label: '本物' }, { value: 3, label: '3 倍' }], tuning.expansion, (value) => { tuning.expansion = value; sendTuning(); });
 // The box's own temperature (record 50) and gas with a pressure (records 42 to 50): version 24.
 const walling = { speed: 'off' };
@@ -3945,7 +4376,7 @@ const showWalls = () => { element('walls-hint').textContent = WALLS[walling.spee
 choices('walls', Object.entries(WALLS).map(([value, { label }]) => ({ value, label })), walling.speed, (value) => { walling.speed = value; tuning.walls = WALLS[value].speed; sendTuning(); showWalls(); });
 showWalls();
 // The small things of the heat (record 66). The room's temperature is what a box with a temperature goes towards; with a gas's pressure at work the box starts over.
-choices('room', [5, 20, 35].map((value) => ({ value, label: `${value} ℃` })), tuning.ambient, (value) => { tuning.ambient = value; sendTuning(); if (gasWorks()) restart(); });
+choices('room', [-15, 5, 20, 35].map((value) => ({ value, label: `${value} ℃` })), tuning.ambient, (value) => { tuning.ambient = value; sendTuning(); if (gasWorks()) restart(); });
 choices('vent', [{ value: false, label: '戻る' }, { value: true, label: '外へ逃げる' }], tuning.steamEscapes, (value) => { tuning.steamEscapes = value; sendTuning(); });
 choices('membrane-heat', [{ value: 0, label: '通さない' }, { value: WALLS.slow.speed, label: 'ゆっくり' }, { value: WALLS.fast.speed, label: '速い' }], tuning.membraneHeat, (value) => { tuning.membraneHeat = value; sendTuning(); });
 choices('low-boil', [{ value: false, label: '100 ℃のまま' }, { value: true, label: '気圧に合わせる' }], tuning.lowBoil, (value) => { tuning.lowBoil = value; sendTuning(); });
@@ -3955,6 +4386,7 @@ choices('atmosphere', [{ value: ATMOSPHERE, label: '1 気圧' }, { value: ATMOSP
 choices('lid', [{ value: false, label: '開ける' }, { value: true, label: '閉める' }], tuning.sealed, (value) => { tuning.sealed = value; sendTuning(); showLid(); });
 choices('air-bubble', AIR_BUBBLES, tuning.airBubble, (value) => { tuning.airBubble = value; sendTuning(); });
 choices('heat-view', YES_NO, view.heat, (value) => { view.heat = value; dirty = true; });
+choices('pane-friction', [{ value: 0, label: 'なし' }, { value: 0.25, label: 'ゆっくり' }, { value: 0.5, label: 'ふつう' }, { value: 1, label: 'はやく' }], tuning.paneFriction, (value) => { tuning.paneFriction = value; sendTuning(); });
 const waterChoice = choices('water-viscosity', [0, 0.1, 0.5, 1].map((value) => ({ value, label: String(value) })), tuning.waterViscosity, (value) => { tuning.waterViscosity = value; sendTuning(); });
 choices('viscous', [{ value: 1, label: 'あり' }, { value: 0, label: 'なし' }], tuning.viscosityScale, (value) => {
 	tuning.viscosityScale = value;
@@ -4079,11 +4511,11 @@ function needIndicator() {
 	showIndicator();
 	sendTuning();
 }
-const setTouch = (value) => { dyeing.touch = value; touchChoice.choose(value); canvas.classList.toggle('adding', value === 'add'); };
+const setTouch = (value) => { if (value === 'add') setLumpTool('pull'); dyeing.touch = value; touchChoice.choose(value); canvas.classList.toggle('adding', value === 'add'); };
 const touchChoice = choices('touch', [{ value: 'tilt', label: '傾ける' }, { value: 'add', label: '足す' }], dyeing.touch, setTouch);
 choices('solute', [
 	{ value: 'yellow', label: '黄' }, { value: 'cyan', label: '青緑' }, { value: 'magenta', label: '赤紫' }, { value: 'sugar', label: '砂糖' },
-	{ value: 'acid', label: '酸' }, { value: 'base', label: 'アルカリ' }, { value: 'glowA', label: '光る液 A' }, { value: 'glowB', label: '光る液 B' }, { value: 'none', label: 'ぬく（触れた所）' }
+	{ value: 'acid', label: '酸' }, { value: 'base', label: 'アルカリ' }, { value: 'glowA', label: '光る液 A' }, { value: 'glowB', label: '光る液 B' }, { value: 'soap', label: '洗剤' }, { value: 'none', label: 'ぬく（触れた所）' }
 ], dyeing.solute, (value) => { dyeing.solute = value; setTouch('add'); if (value === 'acid' || value === 'base') needIndicator(); if (value === 'glowA' || value === 'glowB') setDark(true); });
 /** A dark box: what shines is seen well, and a point that warms glows. */
 function setDark(value) {
@@ -4109,6 +4541,8 @@ element('dye-acidbase').addEventListener('click', () => { needIndicator(); sendS
 element('dye-sugar').addEventListener('click', () => { dropIndicator(); sendSolute({ preset: 'sugar' }); });
 element('dye-glow').addEventListener('click', () => { dropIndicator(); setDark(true); sendSolute({ preset: 'glow' }); });
 element('dye-clear').addEventListener('click', () => { dropIndicator(); setDark(false); sendSolute({ clear: true }); });
+// (Record 89: soap goes in with the colours that are there.)
+element('dye-soap').addEventListener('click', () => sendSolute({ preset: 'soap' }));
 /** A drop of the chosen thing where the finger is: one every 5 mm of its way. */
 function pourAt(event) {
 	const at = millimetres(event);
@@ -4127,11 +4561,24 @@ function tiltFromPointer(event) {
 }
 canvas.addEventListener('pointerdown', (event) => {
 	canvas.setPointerCapture?.(event.pointerId);
+	if (lumping.tool !== 'pull' && !benching) {
+		const at = millimetres(event);
+		lumping.stroke = { x0: at.x, y0: at.y, x: at.x, y: at.y };
+		if (lumping.tool === 'split') showCut(); else lumpAct(lumping.tool, at, false);
+		return;
+	}
 	if (dyeing.touch === 'add') { dyeing.dropping = true; dyeing.last = null; pourAt(event); return; }
 	moving.drag = tiltFromPointer(event);
 	sendMotion();
 });
 canvas.addEventListener('pointermove', (event) => {
+	if (lumping.stroke) {
+		const at = millimetres(event), stroke = lumping.stroke;
+		// (The line follows the finger. The other tools act again every few millimetres: grains bind along the way.)
+		if (lumping.tool === 'split') { stroke.x = at.x; stroke.y = at.y; showCut(); }
+		else if (Math.hypot(at.x - stroke.x, at.y - stroke.y) >= (lumping.tool === 'bind' ? 6 : 3)) { stroke.x = at.x; stroke.y = at.y; lumpAct(lumping.tool, at, true); }
+		return;
+	}
 	if (dyeing.dropping) { pourAt(event); return; }
 	if (!moving.drag) return;
 	moving.drag = tiltFromPointer(event);
@@ -4139,6 +4586,12 @@ canvas.addEventListener('pointermove', (event) => {
 });
 for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 	canvas.addEventListener(type, () => {
+		if (lumping.stroke) {
+			const stroke = lumping.stroke;
+			lumping.stroke = null;
+			if (lumping.tool === 'split') { if (type === 'pointerup') post({ type: 'lump', act: 'split', x: stroke.x0 / 1000, y: stroke.y0 / 1000, x1: stroke.x / 1000, y1: stroke.y / 1000 }); showCut(); }
+			return;
+		}
 		dyeing.dropping = false;
 		if (!moving.drag) return;
 		if (moving.hold) moving.held = moving.drag;
