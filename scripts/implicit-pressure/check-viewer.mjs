@@ -231,8 +231,10 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const { stats, options } = h.simulation;
 	check('one pressure solve per step when re-solving is off', options.releaseRounds === 0 && stats.solves === stats.steps && stats.steps > 100, `${stats.solves} solves in ${stats.steps} steps`);
 	h.receive({ type: 'tune', values: { releaseRounds: 3 } });
+	// (Record 90: shaken. Since the panes rub oil and syrup too, layers that turn over are too calm after a second to need a second solve.)
+	h.receive({ type: 'motion', motion: { tilt: [0, 1], shakeG: 2, shakeHz: 2, tumbling: false } });
 	h.pass(500);
-	check('and more again when it is back on', h.simulation.options.releaseRounds === 3 && stats.solves > stats.steps);
+	check('and more again when it is back on', h.simulation.options.releaseRounds === 3 && stats.solves > stats.steps, `${stats.solves} solves in ${stats.steps} steps`);
 	// One round of letting go: a second solve where a cell pulled, never a third.
 	const one = harness();
 	one.receive({ type: 'tune', values: { releaseRounds: 1 } });
@@ -643,7 +645,11 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 	const flow = frames.at(-1).flow;
 	const sum = (rates) => rates.reduce((total, rate) => total + rate, 0);
 	check('what passes the ports is the pump\'s rate, in and out', Math.abs(sum(flow.rates[0]) / 0.003 - 1) < 0.1 && Math.abs(sum(flow.rates[1]) / 0.003 - 1) < 0.1, `${(sum(flow.rates[0]) * 1e4).toFixed(1)} in, ${(sum(flow.rates[1]) * 1e4).toFixed(1)} out, of 30 cm2/s`);
-	check('the inlet in the syrup takes in syrup, and the pipe holds its volume', flow.rates[0][2] > 0.5 * sum(flow.rates[0]) && Math.abs(flow.held[0] / 0.0005 - 1) < 0.15 && flow.content[0].length === 16 && flow.content[0].every((kind) => kind >= 0 && kind <= 2), `held ${(flow.held[0] * 1e4).toFixed(2)} cm2, content ${flow.content[0].join('')}`);
+	// (Record 90: since the panes rub syrup forty times as hard as water, it comes to so strong a pump only half as fast as the pump
+	// takes, and the water above is drawn down to the inlet: about half of what goes in. Before, three quarters were syrup.)
+	check('the inlet in the syrup takes in syrup, with water the pump draws down to it and no oil, and the pipe holds its volume', flow.rates[0][2] > 0.35 * sum(flow.rates[0]) && flow.rates[0][0] === 0 && read.ports[0].passed[2] > read.ports[0].passed[1]
+		&& Math.abs(flow.held[0] / 0.0005 - 1) < 0.15 && flow.content[0].length === 16 && flow.content[0].every((kind) => kind >= 0 && kind <= 2),
+		`${(100 * flow.rates[0][2] / sum(flow.rates[0])).toFixed(0)}% of what goes in is syrup after 2.5 s (${read.ports[0].passed[2]} particles of syrup and ${read.ports[0].passed[1]} of water so far); held ${(flow.held[0] * 1e4).toFixed(2)} cm2, content ${flow.content[0].join('')}`);
 	// A port moved while the pump runs (the page sends the pipe again on every move).
 	h.receive({ type: 'pipes', pipes: pipe(0.003, 0.02) });
 	h.pass(300);
@@ -943,6 +949,8 @@ for (const [stepCostMs, expected] of [[0.5, 0], [1.5, 4], [3, 2], [5, 2]]) {
 // all when the scene says nothing of it (as the measurement's bag).
 {
 	const h = harness();
+	// (Record 90: without the panes' rubbing. Since they rub oil and syrup too, a bag of the three comes to rest by its liquids alone.)
+	h.receive({ type: 'tune', values: { paneFriction: 0 } });
 	const bag = { x: 0.1, y: 0.07, radius: 0.03, tension: 10, stiffness: 40 };
 	const scene = { type: 'scene', liquids: ['oil', 'water', 'syrup'], arrangement: 'columns', fill: 0.7, shape: 'box' };
 	const last = () => h.sent.findLast((message) => message.type === 'frame');

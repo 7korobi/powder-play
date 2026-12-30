@@ -1,6 +1,6 @@
 // More checks of the viewer's engine (the function its worker runs), on from the sections of check-viewer.mjs, which has grown as
 // long as one run may take: several bags on the page (ledger record 85), blocks beside bags (record 86), blocks under an atmosphere
-// (record 87), a bag of gas (record 88), soap (record 89). Run it after changing
+// (record 87), a bag of gas (record 88), soap (record 89), a box whose left and right walls are one seam (record 90). Run it after changing
 // viewer.html or mac-apic.mjs:
 //
 //   node scripts/implicit-pressure/build-viewer.mjs && node scripts/implicit-pressure/check-viewer-2.mjs
@@ -551,9 +551,261 @@ const near = (a, b, tolerance = 1e-9) => Math.abs(a - b) <= tolerance;
 	}
 	// (The page shows liquid as full of soap by the solver's own number.)
 	const { SOAP_FULL } = await import('./mac-apic.mjs');
-	check('the page offers soap among the things to add and as a button, says what it does, and its version',
+	check('the page offers soap among the things to add and as a button, and says what it does',
 		text(/\{ value: 'soap', label: '洗剤' \}/).length > 0 && SOAP_FULL > 0 && page.includes(`, SOAP_FULL = ${SOAP_FULL};`) && html.includes('<button type="button" id="dye-soap">水に洗剤を入れる</button>') && page.includes("element('dye-soap').addEventListener('click', () => sendSolute({ preset: 'soap' }));")
-			&& html.includes('洗剤の入った水は、よく振ると、油と混ざったまま白くにごります（乳化）。') && html.includes('洗剤は、水に 50 分の 1 ほど溶けていれば、油を水の中にとどめます。') && html.includes("const REVISION = '記録89・第47版';"));
+			&& html.includes('洗剤の入った水は、よく振ると、油と混ざったまま白くにごります（乳化）。') && html.includes('洗剤は、水に 50 分の 1 ほど溶けていれば、油を水の中にとどめます。'));
 }
+// 48. A box without an end on the page (records 90 and 91). 「左右が繋がる」 among the shapes is the solver's `ring` with the grid riding
+// the stream: the frames carry the particles where they are in the box, and the report tells how fast the liquid goes round. Since
+// record 91 blocks, a wheel and pipes go in such a box (the grid stays while something is fixed to it, and is turned along the box
+// so that its own seam lies where nothing is); gas, heat, weeds and soap still wait. And every liquid of the page's boxes rubs on
+// the panes (`paneViscosity`).
+{
+	const failed = (h) => h.sent.some((message) => message.type === 'failed');
+	const last = (h, type = 'frame') => h.sent.findLast((message) => message.type === type);
+	const text = (pattern) => { const found = page.match(pattern); if (!found) throw new Error(`${pattern} was not found in the built page.`); return found[0]; };
+	const scene = { type: 'scene', liquids: ['water'], arrangement: 'layered', fill: 0.6, shape: 'ring' };
+	const tilt = (degrees) => ({ type: 'motion', motion: { tilt: [Math.sin((degrees * Math.PI) / 180), Math.cos((degrees * Math.PI) / 180)], shakeG: 0, shakeHz: 2, tumbling: false } });
+	const pump = { flow: 0.003, capacity: 0.0005, inlets: [{ x: 0.05, y: 0.03, radius: 0.01 }], outlets: [{ x: 0.15, y: 0.17, radius: 0.01 }] };
+	const wheel = { x: 0.13, y: 0.06, radius: 0.03, thickness: 0.006, paddles: 6, drive: 'free', speed: 0, friction: 0.5, load: 0 };
+	const block = { shape: 'box', width: 0.03, height: 0.03, x: 0.1, y: 0.16, density: 500 };
+	/** How far apart the frame's particles lie from the solver's, each `offset` along the box (m), and how many lie outside it. */
+	const framed = (h) => {
+		const s = h.simulation.state, shown = last(h), offset = h.simulation.ring.offset;
+		let apart = 0, outside = 0;
+		for (let p = 0; p < s.n; p += 37) { let x = s.x[p] + offset; if (x >= 0.2) x -= 0.2; apart = Math.max(apart, Math.abs(shown.positions[2 * p] - x)); }
+		for (let p = 0; p < s.n; p += 1) if (!(shown.positions[2 * p] >= 0 && shown.positions[2 * p] <= 0.2)) outside += 1;
+		return { apart, outside, offset };
+	};
+	const h = harness();
+	h.receive({ type: 'tune', values: {} });
+	h.receive(scene);
+	{
+		const told = last(h, 'scene'), of = h.simulation;
+		check('a scene whose shape is `ring` has the box\'s left and right walls as one seam with the grid riding, and the page is told so', of.ring.on && of.ring.rides && told.box.ring === true && told.box.shape === 'box' && !failed(h),
+			`${told.particles} particles`);
+		check('…with nothing put in it, it holds the liquids: no gas with a pressure, nothing boils or freezes', of.options.atmosphere === 0 && of.options.boiling === false && of.options.freezing === false
+			&& of.pipes.read().ports.length === 0 && of.wheel.read() === null && (of.solids.read()?.blocks ?? []).length === 0);
+		// Weeds, heat and soap wait in it.
+		h.receive({ type: 'weeds', weeds: [{ x: 0.05, y: 0.004, length: 0.06 }] });
+		h.receive({ type: 'heat', heat: [{ x: 0.1, y: 0.05, radius: 0.012, power: 300 }] });
+		h.receive({ type: 'solute', preset: 'soap' });
+		h.receive({ type: 'solute', name: 'soap', at: { x: 0.1, y: 0.05, radius: 0.012 } });
+		h.pass(200);
+		check('…weeds, a point of heat and soap asked for meanwhile are not laid into it: nothing fails', !failed(h) && of.weeds.read().length === 0 && of.heat.read().points.length === 0 && !(of.solutes.read().soap?.total > 0));
+	}
+	{
+		// Tilted, it is a river. The frames carry the particles where they are in the box; the report says how fast the river goes round.
+		h.receive(tilt(10));
+		h.pass(6000);
+		const of = h.simulation, s = of.state, report = last(h, 'report'), { apart, outside } = framed(h);
+		const pull = G * Math.sin(Math.PI / 18), keeps = 1 / (1 + 0.5 * UPDATE), law = ((pull * UPDATE) / (1 - keeps)) * (1 - keeps ** 720);
+		check('…tilted, it is a river: the report tells how fast the liquid goes round the box, and the frames carry the particles where they are in it',
+			Math.abs(report.stream / law - 1) < 0.03 && Math.abs(report.speed / report.stream - 1) < 0.02 && of.ring.gone > 5 && apart < 1e-6 && outside === 0 && !failed(h),
+			`${report.stream.toFixed(2)} m/s after 6 s tilted by 10 degrees (the law: ${law.toFixed(2)}); the grid has gone ${of.ring.gone.toFixed(1)} m, and the frames' places are the grid's with that`);
+		// A colour for the picture's left half lies on the box's left half, though the grid has gone on; and one drop of another where a finger is.
+		h.receive({ type: 'solute', preset: 'halves' });
+		h.receive({ type: 'solute', name: 'magenta', at: { x: 0.003, y: 0.05, radius: 0.012 } });
+		const yellow = of.solutes.values('yellow'), magenta = of.solutes.values('magenta'), now = of.ring.offset;
+		let left = 0, right = 0, dropped = 0, far = 0;
+		for (let p = 0; p < s.n; p += 1) {
+			let x = s.x[p] + now; if (x >= 0.2) x -= 0.2;
+			if (yellow[p] > 0.5) { if (x < 0.1) left += 1; else right += 1; }
+			if (magenta[p] > 0.5) { dropped += 1; const dx = Math.min(Math.abs(x - 0.003), 0.2 - Math.abs(x - 0.003)); if (Math.hypot(dx, s.y[p] - 0.05) > 0.0125) far += 1; }
+		}
+		check('…a colour for the left half of the picture lies on the left half of the box, and a drop where the finger is, across the seam too', left > 500 && right === 0 && dropped > 20 && far === 0 && !failed(h),
+			`${left} particles yellow in the left half and ${right} in the right; a drop at 3 mm from the wall coloured ${dropped}, all within its radius`);
+		// (Record 91.) A wheel put into the river: the grid stays where it has got to, and the frames are still told in the box's places.
+		// (Put when the grid lies well along the box, so that there is something to tell apart.)
+		for (let k = 0; k < 200 && !(of.ring.offset > 0.03 && of.ring.offset < 0.17); k += 1) h.pass(8);
+		h.receive({ type: 'wheel', wheel });
+		h.pass(600);
+		const stayed = framed(h);
+		check('…a wheel put into the river stops the grid where it has got to, and the frames still carry the particles where they are in the box', !failed(h) && !of.ring.rides && of.wheel.read() !== null && stayed.offset > 0.001 && stayed.apart < 1e-6 && stayed.outside === 0 && of.stats.unconverged === 0,
+			`the grid lies ${(stayed.offset * 1000).toFixed(0)} mm along`);
+		h.receive({ type: 'wheel', wheel: null });
+	}
+	{
+		// Back to walls: what waited is in the box again.
+		h.receive({ ...scene, shape: 'box' });
+		h.pass(100);
+		const of = h.simulation, told = last(h, 'scene');
+		check('back in a box with walls, what waited is there again: the point of heat, the weed', !of.ring.on && told.box.ring === false && of.heat.read().points.length === 1 && of.weeds.read().length === 1 && !failed(h));
+		check('…and every liquid of the page\'s boxes rubs on the panes, the thicker the harder', of.options.paneViscosity === 0.4 && of.options.paneFriction === 0.5 && text(/const PANE_VISCOSITY = 0\.4;/).length > 0);
+	}
+	{
+		// (Record 91.) A pump, a wheel and a block asked for before the scene: a box with a seam takes them, at the box's places.
+		const t = harness();
+		t.receive({ type: 'tune', values: {} });
+		t.receive({ type: 'pipes', pipes: [pump] });
+		t.receive({ type: 'wheel', wheel });
+		t.receive({ type: 'blocks', blocks: [block], strand: null });
+		t.receive(scene);
+		const of = t.simulation, ports = of.pipes.read().ports, turned = of.wheel.read();
+		check('a pump and a wheel asked for before the scene are in the box with a seam, at the box\'s places; with a wheel the blocks wait, as between walls', !failed(t) && of.ring.on
+			&& ports.length === 2 && near(ports[0].x, 0.05) && near(ports[1].x, 0.15) && near(turned.x, 0.13) && (of.solids.read()?.blocks ?? []).length === 0,
+			`ports at ${ports.map((port) => (port.x * 1000).toFixed(0)).join(' and ')} mm, the wheel at ${(turned.x * 1000).toFixed(0)} mm, the grid ${(of.ring.offset * 1000).toFixed(0)} mm along`);
+		t.pass(1500);
+		const framedNow = framed(t), inFrame = last(t);
+		check('…the grid stays while they are in it, and the frames still carry the particles and the wheel where they are in the box', !failed(t) && !of.ring.rides && framedNow.apart < 1e-6 && framedNow.outside === 0 && near(inFrame.wheel.x, 0.13)
+			&& of.stats.unconverged === 0, `the grid ${(framedNow.offset * 1000).toFixed(0)} mm along`);
+		t.receive({ type: 'wheel', wheel: null });
+		t.pass(100);
+		const blocks = of.solids.read()?.blocks ?? [];
+		check('…the wheel taken away, the block that waited is put where it was asked, across the box\'s places', !failed(t) && blocks.length === 1 && Math.abs(blocks[0].x - 0.1) < 0.004, `at ${blocks.length ? (blocks[0].x * 1000).toFixed(1) : '-'} mm`);
+		// A tap of sand waits in such a box.
+		t.receive({ type: 'pipes', pipes: [{ ...pump, source: 'sand' }] });
+		t.pass(300);
+		check('…a tap of sand waits in it: nothing fails, and no sand comes', !failed(t) && !of.kinds.some(({ name }) => of.liquids[name].grains));
+	}
+	{
+		// (Record 91.) A light block floats round with the river and passes the line: its corners then lie past a side, its middle in the box.
+		const t = harness();
+		t.receive({ type: 'tune', values: {} });
+		t.receive({ type: 'blocks', blocks: [{ ...block, y: 0.14 }], strand: null });
+		t.receive(scene);
+		t.receive(tilt(5));
+		let past = 0, middleOut = 0, frames = 0, wide = 0, seen = 0;
+		for (let k = 0; k < 500; k += 1) {
+			t.pass(8);
+			const shown = last(t);
+			if (shown.blocks?.length !== 1 || shown.positions === undefined) continue;
+			frames += 1;
+			const xs = Array.from(shown.blocks[0].corners).filter((_, i) => i % 2 === 0), low = Math.min(...xs), high = Math.max(...xs), middle = (low + high) / 2;
+			if (low < 0 || high > 0.2) past += 1;
+			if (!(middle > -0.001 && middle < 0.201)) middleOut += 1;
+			wide = Math.max(wide, high - low);
+		}
+		const of = t.simulation;
+		check('a floating block goes round with the river and across the line: then a corner lies past a side, its middle stays in the box, and it keeps its size', !failed(t) && of.stats.unconverged === 0 && past > 5 && middleOut === 0 && wide < 0.046,
+			`${past} of ${frames} frames across the line, the grid ${(of.ring.offset * 1000).toFixed(0)} mm along after ${of.ring.hops} hops`);
+	}
+	{
+		// (Record 91.) A cup of three blocks goes round the same way: the two pins of a pair are told the short way from one another.
+		const t = harness();
+		t.receive({ type: 'tune', values: {} });
+		const cup = [
+			{ cup: 0, x: 0.1, y: 0.147, shape: 'box', width: 0.04, height: 0.008, density: 250 },
+			{ cup: 0, x: 0.084, y: 0.131, shape: 'box', width: 0.008, height: 0.024, density: 1625 },
+			{ cup: 0, x: 0.116, y: 0.131, shape: 'box', width: 0.008, height: 0.024, density: 1625 }
+		];
+		t.receive({ type: 'blocks', blocks: cup, strand: null });
+		t.receive(scene);
+		t.receive(tilt(5));
+		let pairs = 0, long = 0;
+		for (let k = 0; k < 500; k += 1) {
+			t.pass(8);
+			const welds = last(t).welds;
+			for (let a = 0; welds && a < welds.length; a += 4) { pairs += 1; if (Math.abs(welds[a + 2] - welds[a]) > 0.05) long += 1; }
+		}
+		check('…a cup goes round as one, and the line between the two pins of a pair never spans the picture', !failed(t) && t.simulation.stats.unconverged === 0 && pairs > 500 && long === 0, `${pairs} pairs seen, ${long} long`);
+	}
+	{
+		// Sand and a bag take a box with walls from the shape, as they take it from the round wall.
+		const sandy = harness();
+		sandy.receive({ type: 'tune', values: {} });
+		sandy.receive({ ...scene, liquids: ['water', 'sand'] });
+		const withSand = !sandy.simulation.ring.on && !failed(sandy);
+		const bagged = harness();
+		bagged.receive({ type: 'tune', values: {} });
+		bagged.receive({ ...scene, bag: { x: 0.1, y: 0.1, radius: 0.04, tension: 10, stiffness: 40, friction: 0.5, immersed: true } });
+		check('sand and a bag take a box with walls, whatever the shape says', withSand && !bagged.simulation.ring.on && bagged.simulation.bags.count === 1 && !failed(bagged));
+	}
+	check('the page offers 「左右が繋がる」 among the shapes, draws the seam as dotted lines, says what waits, and its version',
+		text(/\{ value: 'ring', label: '左右が繋がる' \}/).length > 0 && html.includes('.frame.ring::before') && html.includes("const RING_WAITS = ['空気と熱', '気体', '海藻', '粒のかたまり', 'ゴム袋'];")
+			&& html.includes('<dt>箱を回る流れ</dt><dd id="stream">–</dd>') && html.includes('「左右が繋がる」は、果てのない箱です。') && html.includes('塊・ひも・水車・入口と出口も置けて') && html.includes('uniform float u_ring;')
+			&& html.includes("const REVISION = '記録92・第50版';"));
+	check('…what lies across the line is shown twice, both cut at the picture\'s edge, and the walls of the liquid\'s picture are drawn a width aside too',
+		page.includes("const blockTwins = ") && page.includes("const wheelTwin = ") && page.includes("'url(#picture-edge)'") && page.includes('const asides = shape.ring ? [-box.size, 0, box.size] : [0];')
+			&& html.includes('.frame.ring .ports .pin.heater') && !html.includes('.frame.ring .ports { visibility: hidden; }'));
+}
+
+{
+	// Record 92: fixed blocks (a sample of obstacles), the stirring rod, and blocks drawn by a finger.
+	const failed = (h) => h.sent.some((message) => message.type === 'failed');
+	const last = (h) => h.sent.findLast((message) => message.type === 'frame');
+	const text = (pattern) => { const found = page.match(pattern); if (!found) throw new Error(`${pattern} was not found in the built page.`); return found[0]; };
+	const asking = new Function(`${text(/const blocking = \{[^\n]*\n/)}${text(/const BLOCK_PLACES = [^\n]*\n/)}${text(/const BLOCK_WEIGHTS = [^\n]*\n/)}${text(/const BLOCK_SHAPES = [^\n]*\n/)}${text(/const FIXED_PLACES = [^\n]*\n/)}${text(/const FIXED_SHAPES = [^\n]*\n/)}${text(/const ROD = [^\n]*\n/)}${text(/const CUPS_MOST = [^\n]*\n/)}${text(/const cupAsked = [\s\S]*?\n\];\n/)}${text(/const blocksAsked = \(\) => [\s\S]*?\n\}\);\n/)}`
+		+ `${text(/const stranding = \{[^\n]*\n/)}${text(/const STRAND_WEIGHTS = [^\n]*\n/)}${text(/const STRAND_SHAPES = \{[\s\S]*?\n\};\n/)}${text(/const strandAsked = \(\) => \{[\s\S]*?\n\};\n/)}${text(/const DRAW_THIN = [^\n]*\n/)}${text(/const drawnShape = \(points\) => \{[\s\S]*?\n\};\n/)}`
+		+ 'return { ask: (count, weight = "mixed", shape = "mixed", rod = false, strand = "none") => { Object.assign(blocking, { count, weight, shape, rod }); stranding.kind = strand; return { blocks: blocksAsked(), strand: strandAsked() }; }, drawn: drawnShape };')();
+	const boxOf = (spec) => {
+		const points = spec.corners ? spec.corners.map(([x, y]) => [spec.x + x, spec.y + y]) : spec.shape === 'disc' ? [[spec.x - spec.radius, spec.y - spec.radius], [spec.x + spec.radius, spec.y + spec.radius]] : [[spec.x - spec.width / 2, spec.y - spec.height / 2], [spec.x + spec.width / 2, spec.y + spec.height / 2]];
+		return [Math.min(...points.map((p) => p[0])), Math.max(...points.map((p) => p[0])), Math.min(...points.map((p) => p[1])), Math.max(...points.map((p) => p[1]))];
+	};
+	const apart = (list) => list.every((a, i) => list.slice(i + 1).every((b) => { const [al, ar, ab, at] = boxOf(a), [bl, br, bb, bt] = boxOf(b); return ar < bl || br < al || at < bb || bt < ab; }));
+	const inside = (list) => list.every((a) => { const [l, r, b, t] = boxOf(a); return l > 0 && r < 0.2 && b > 0 && t < 0.2; });
+	const fixed = [1, 3, 6].map((count) => asking.ask(count, 'fixed', 'mixed', true).blocks);
+	check('「固定」 asks for blocks that are held fast, down in the box, clear of each other and of the rod, and the boards of two sides tip towards the middle',
+		fixed.map((list) => list.length).join() === '2,4,7' && fixed.every((list) => list.slice(0, -1).every((block) => block.fixed === true) && !list.at(-1).fixed && apart(list) && inside(list)) && fixed[2].slice(0, -1).every((block) => block.y <= 0.115)
+			&& fixed[1][0].corners[0][1] > fixed[1][0].corners[1][1] && fixed[1][1].corners[0][1] < fixed[1][1].corners[1][1]);
+	const rod = asking.ask(0, 'fixed', 'box', true).blocks, plain = asking.ask(3).blocks;
+	check('the rod is one board of 12 x 60 mm by the right wall, a little heavier than water, and nothing else changes without it',
+		rod.length === 1 && rod[0].width === 0.012 && rod[0].height === 0.06 && rod[0].density === 1100 && !rod[0].fixed && inside(rod) && plain.length === 3 && plain.every((block) => !block.fixed));
+	const most = asking.ask(6, 'mixed', 'cup', true, 'hung');
+	check('two cups, the hung strand and the rod stay within the 20 pieces of the solver', most.blocks.length + most.strand.points.length - 1 === 20 && asking.ask(6, 'mixed', 'cup', true).blocks.length === 11 && asking.ask(6, 'mixed', 'cup', false, 'hung').blocks.length === 10);
+	// The shapes that a finger draws (mm).
+	const loop = Array.from({ length: 25 }, (_, k) => [60 + 26 * Math.cos((2 * Math.PI * k) / 24), 60 + 18 * Math.sin((2 * Math.PI * k) / 24)]);
+	const areaOf = (corners) => corners.reduce((sum, [ax, ay], k) => { const [bx, by] = corners[(k + 1) % corners.length]; return sum + (ax * by - bx * ay) / 2; }, 0);
+	const narrowOf = (corners) => Math.min(...corners.map((a, k) => { const b = corners[(k + 1) % corners.length], length = Math.hypot(b[0] - a[0], b[1] - a[1]); return Math.max(...corners.map((q) => ((b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0])) / length)); }));
+	const round = asking.drawn(loop), board = asking.drawn([[110, 70], [130, 62], [150, 50], [170, 40]]), corner = asking.drawn([[20, 20], [80, 20], [80, 40], [40, 40], [40, 80], [20, 80], [20, 20]]);
+	check('a loop becomes the convex shape of 12 corners round it, counter-clockwise about its middle; a dent is filled', round.corners.length === 12 && areaOf(round.corners) > 0.92 * Math.PI * 26 * 18 && Math.hypot(round.x - 60, round.y - 60) < 0.5 && corner.corners.length === 5 && areaOf(corner.corners) > 2000,
+		`${round.corners.length} corners, ${areaOf(round.corners).toFixed(0)} mm^2; the dented one ${corner.corners.length} corners`);
+	check('a line becomes a board of 12 mm along it', board.corners.length === 4 && Math.abs(narrowOf(board.corners) - 12) < 0.01 && Math.abs(areaOf(board.corners) - 12 * Math.hypot(60, 30)) < 1, `${narrowOf(board.corners).toFixed(2)} mm wide`);
+	check('what is tiny or huge is not a block, and is said why', Boolean(asking.drawn([[100, 150], [104, 152]]).why) && Boolean(asking.drawn([[10, 10], [190, 10], [190, 190], [10, 190]]).why));
+	// In the box.
+	const scene = { type: 'scene', liquids: ['water', 'oil'], arrangement: 'layered', fill: 0.5, shape: 'box' };
+	const metres = (shape, extra) => ({ x: shape.x / 1000, y: shape.y / 1000, corners: shape.corners.map(([x, y]) => [x / 1000, y / 1000]), ...extra });
+	const blocksOf = (h) => h.simulation.solids.read()?.blocks ?? [];
+	{
+		const h = harness();
+		h.receive({ type: 'tune', values: {} });
+		h.receive(scene);
+		h.pass(500);
+		const before = h.simulation.state.n;
+		h.receive({ type: 'draw-block', block: metres(round, { density: 1000, fixed: true }) });
+		h.receive({ type: 'draw-block', block: metres(board, { density: 500 }) });
+		h.pass(2000);
+		const [held, loose] = blocksOf(h);
+		check('a drawn block is put into the box that runs, among the liquid; a fixed one stays where it was drawn and a light one rises', blocksOf(h).length === 2 && held.fixed && Math.abs(held.x - round.x / 1000) < 1e-9 && Math.abs(held.y - round.y / 1000) < 1e-9 && !loose.fixed && loose.y > board.y / 1000 + 0.005 && h.simulation.state.n === before && h.simulation.stats.unconverged === 0 && !failed(h),
+			`held at ${(held.x * 1000).toFixed(1)}, ${(held.y * 1000).toFixed(1)} mm; the light one from ${board.y.toFixed(0)} to ${(loose.y * 1000).toFixed(0)} mm`);
+		h.receive({ type: 'pull', id: held.id, to: { x: 0.15, y: 0.15, at: { x: held.x, y: held.y } } });
+		h.pass(500);
+		check('a finger does not move a fixed block', blocksOf(h)[0].x === held.x && blocksOf(h)[0].y === held.y && !failed(h));
+		h.receive(scene);
+		check('the drawn blocks are there again when the scene starts again', blocksOf(h).length === 2 && !failed(h));
+		h.receive({ type: 'blocks', blocks: Array.from({ length: 20 }, (_, k) => ({ x: 0.012 + 0.025 * (k % 8), y: 0.14 + 0.02 * Math.floor(k / 8), shape: 'box', width: 0.016, height: 0.016, density: 900 })), strand: null });
+		h.pass(200);
+		h.receive({ type: 'draw-block', block: metres(round, { density: 1000, fixed: true }) });
+		check('a block beyond the 20 pieces is not put, and is said', blocksOf(h).length === 20 && h.sent.some((message) => message.type === 'said' && message.text.includes('これ以上')) && !failed(h));
+		h.receive({ type: 'blocks', blocks: [], strand: null });
+		h.receive({ type: 'wheel', wheel: { x: 0.1, y: 0.1, radius: 0.03, thickness: 0.008, paddles: 6, drive: 'free', speed: 0, friction: 0.5, load: 0 } });
+		h.pass(200);
+		h.receive({ type: 'draw-block', block: metres(round, { density: 1000, fixed: true }) });
+		check('beside a wheel a drawn block waits, and is said', blocksOf(h).length === 0 && h.sent.some((message) => message.type === 'said' && message.text.includes('水車')) && !failed(h));
+	}
+	{
+		// The rod, held by its upper end and taken round: the liquid moves with it.
+		const h = harness();
+		h.receive({ type: 'tune', values: {} });
+		h.receive({ type: 'blocks', blocks: asking.ask(0, 'mixed', 'mixed', true).blocks, strand: null });
+		h.receive(scene);
+		h.pass(2000);
+		const speed = () => { const p = h.simulation.state; let sum = 0; for (let k = 0; k < p.n; k += 1) sum += p.vx[k] ** 2 + p.vy[k] ** 2; return Math.sqrt(sum / p.n); };
+		const water = () => { const p = h.simulation.state; let up = 0; for (let k = 0; k < p.n; k += 1) if (p.kind[k] === 0 && p.y[k] > 0.06) up += 1; return up; };
+		const stick = blocksOf(h)[0], grip = { x: stick.x, y: stick.y + 0.026 }, still = water();
+		h.receive({ type: 'pull', id: stick.id, to: { ...grip, at: grip } });
+		let fastest = 0, lifted = 0;
+		for (let k = 0; k < 250; k += 1) {
+			const a = (k / 62.5) * 2 * Math.PI;
+			h.receive({ type: 'pull', id: stick.id, to: { x: 0.1 + 0.055 * Math.sin(a), y: 0.085 + 0.02 * Math.cos(a) } });
+			h.pass(16);
+			fastest = Math.max(fastest, speed()); lifted = Math.max(lifted, water() - still);
+		}
+		check('the rod stirs: taken round for 4 s it moves the liquid and carries water up into the oil', fastest > 0.1 && lifted > 50 && h.simulation.stats.unconverged === 0 && !failed(h), `liquid at up to ${(fastest * 1000).toFixed(0)} mm/s, ${lifted} more particles of water above 60 mm`);
+	}
+	check('the panel offers 「固定」, the rod and drawing, says what they do, and its version',
+		html.includes("{ value: 'fixed', label: '固定' }") && html.includes('id="block-rod"') && html.includes('id="block-draw"') && html.includes('id="block-undraw"') && html.includes('指で描いて置く') && html.includes('障害物の見本') && html.includes("const REVISION = '記録92・第50版';"));
+}
+
 console.log(failures === 0 ? 'all checks passed' : `${failures} checks FAILED`);
 process.exit(failures === 0 ? 0 : 1);

@@ -23,6 +23,10 @@
 // and one that is pushed rolls, the membrane running round the liquid like a track.
 // Since record 32 a bag may lie in the liquid of the box (`immersed`): the two liquids are kept on grids of their own
 // and meet through the membrane, which the pressure within pushes one way and the pressure without the other.
+// Since record 90 the left and the right wall of the box may be one seam (`ring`): what leaves to the right comes in from the
+// left, and a tilted box holds a river. See `ring` in `build`.
+// Since record 91 blocks, a wheel and pipes go in such a box. They know nothing of the seam: the grid's seam goes where
+// they are not (`placeRing`), so that they pass any place of the box.
 //
 //   node scripts/implicit-pressure/mac-apic.mjs '{"scenario":"rotating"}'
 //   scenarios: down, column, rotating, shake        arrangements: layered, inverted, columns
@@ -217,6 +221,29 @@ function defaults() {
 		 * twice the root of (viscosity x angular frequency / 2), over the gap.
 		 */
 		paneFriction: 0,
+		/**
+		 * (Record 90.) With `paneFriction`: the viscosity (Pa s) at which the panes rub a liquid twice as hard as they rub water. A liquid
+		 * then rubs at paneFriction x (1 + its viscosity / this): at 0.4, oil twice as hard as water and syrup 38.5 times. Grains and
+		 * gases do not rub. 0: water alone rubs, as before, bit for bit. In a box with walls a thick liquid came to rest by its
+		 * viscosity (oil slowly: a block of it let go was still swaying at 89 mm/s after six seconds; at 0.4 it is at 3). In a box
+		 * whose walls are one seam (`ring`) nothing held it at all: tilted, oil and syrup ran faster without end.
+		 */
+		paneViscosity: 0,
+		/**
+		 * (Record 90.) `ring`: the left and the right wall of the box are one seam. What leaves the box to the right comes in from the
+		 * left, and the pressure passes with it: a tilted box holds a river. For liquids, and since record 91 for blocks, a wheel
+		 * and pipes with them (see `ring` in `build`).
+		 * `ringShift`: what comes in from the right wall lies this much higher on the left (m); it need be no whole number of cells.
+		 * `ringRides`: with no shift, the grid goes along the box at the liquid's mean speed, and the river lies still on it. The
+		 * particles' places along the box are then the grid's: the handle's `ring.offset` says how far the grid has gone.
+		 * (Record 91: it rides only while nothing is fixed to the box and no block lies by the floor or the lid. And with things in
+		 * the box the grid is turned along the box now and then, riding or not. The places of things that the handle gives and takes
+		 * (blocks, joints, the wheel, ports, a finger, a drop of colour) are the box's; only the particles' `state` and `inner`
+		 * are the grid's: in the box they lie `ring.offset` further along.)
+		 */
+		ring: false,
+		ringShift: 0,
+		ringRides: false,
 		/**
 		 * 'sharp': the zero pressure of the air is applied where the surface is inside a cell, read off the
 		 * smoothed filling (ghost fluid method). 'cells': every cell holding a particle is liquid and the air's
@@ -1425,7 +1452,7 @@ function build(memory = null) {
 		// (The corners of a paddle's tip lie a little further from the axle than `radius`: `outer`.)
 		const skin = mode === 0 ? Math.max(0.5 * rest, 0.25 * SPACING) : 0, fluid = cells.fluid;
 		const outer2 = (wheel.outer + (soft > skin ? soft : skin)) ** 2, reach = wheel.outer + (mode === 0 ? 2 * H : SPACING), reach2 = reach * reach, far2 = w * w;
-		const edge = 1e-6, top = SIZE - edge, rim = RADIUS - edge, rim2 = rim * rim, round = wall.round;
+		const edge = 1e-6, top = SIZE - edge, rim = RADIUS - edge, rim2 = rim * rim, round = wall.round, onSide = ring.on ? 1e-12 : 0;
 		let speed = wheel.speed, struck = 0;
 		for (let p = 0; p < n; p += 1) {
 			const rx = x[p] - cx, ry = y[p] - cy;
@@ -1454,7 +1481,8 @@ function build(memory = null) {
 			if (!moved && rx * rx + ry * ry >= outer2) continue;
 			for (let pass = 0; pass < 2; pass += 1) {
 				nearestFace(lx, ly);
-				const d = facing.d;
+				// (Record 91: as in `keepOutOfSolids`.)
+				const d = onSide !== 0 && facing.d < 0 && facing.d > -onSide ? 0 : facing.d;
 				if (d >= 0) {
 					if (pass === 0 && d < soft) { const out = strength * (0.5 * rest - d); lx += out * facing.x; ly += out * facing.y; moved = true; }
 					else if (pass === 0 && d < skin && !hit) {
@@ -1516,6 +1544,7 @@ function build(memory = null) {
 			wheel.on = false; wheel.speed = 0; wheel.torque = 0; wheel.struck = 0; wheel.pull = 0; wheel.lift = 0;
 			return;
 		}
+		if (ring.on && ring.shift !== 0) throw new Error('a wheel and a seam that lifts (`ringShift`) do not go together yet');
 		if (bag.on) throw new Error('a wheel and a bag do not go together yet');
 		if (solids.on) throw new Error('a wheel and blocks do not go together yet');
 		const number = (value, otherwise) => (value === undefined || value === null ? otherwise : Number(value));
@@ -1543,7 +1572,9 @@ function build(memory = null) {
 		if (wall.round) {
 			const ox = px - CENTRE, oy = py - CENTRE, away = Math.sqrt(ox * ox + oy * oy), most = Math.max(0, RADIUS - clear);
 			if (away > most) { px = CENTRE + (ox * most) / away; py = CENTRE + (oy * most) / away; }
-		} else { px = Math.min(SIZE - clear, Math.max(clear, px)); py = Math.min(SIZE - clear, Math.max(clear, py)); }
+		// (Record 91: along a box with a seam the axle is left where it was put: the seam goes where the wheel is not. See `settleRing`.)
+		} else if (ring.on) py = Math.min(SIZE - clear, Math.max(clear, py));
+		else { px = Math.min(SIZE - clear, Math.max(clear, px)); py = Math.min(SIZE - clear, Math.max(clear, py)); }
 		const was = wheel.on;
 		wheel.on = true; wheel.x = px; wheel.y = py; wheel.radius = radius; wheel.hub = hub; wheel.half = 0.5 * thickness; wheel.outer = outer; wheel.count = count; wheel.thin = thickness < 1.5 * H;
 		wheel.ex[0] = 1; wheel.ey[0] = 0;
@@ -1570,6 +1601,7 @@ function build(memory = null) {
 		}
 		if (!wheel.free) wheel.speed = wheel.held;
 		else if (spec.spin !== undefined && spec.spin !== null) wheel.speed = Number(spec.spin) || 0;
+		if (ring.on) settleRing();
 		// The particles that the wheel now lies on make way at once.
 		keepOut(0, wheel.cos, wheel.sin, 2);
 	}
@@ -2230,8 +2262,10 @@ function build(memory = null) {
 		for (let b = 0; b < many; b += 1) {
 			if (s.fixed[b]) continue;
 			const near = s.near2[b] + SOLID_FILM, radius = s.radius[b], base = b * MOST_CORNERS, end = base + sides[b];
-			if (s.x[b] - radius < near) for (let k = base; k < end; k += 1) if (atX[k] < near) { addRow(-2, b, 1, 0, atX[k], atY[k], atX[k] - SOLID_FILM, dt); if (-atX[k] > deepest) deepest = -atX[k]; }
-			if (SIZE - s.x[b] - radius < near) for (let k = base; k < end; k += 1) if (SIZE - atX[k] < near) { addRow(-3, b, -1, 0, atX[k], atY[k], SIZE - atX[k] - SOLID_FILM, dt); if (atX[k] - SIZE > deepest) deepest = atX[k] - SIZE; }
+			// (Record 91, `net`: the side walls are the box's, or in a box with a seam the nets a cell within the seam.)
+			const left = net.left, right = net.right;
+			if (s.x[b] - radius - left < near) for (let k = base; k < end; k += 1) if (atX[k] - left < near) { addRow(-2, b, 1, 0, atX[k], atY[k], atX[k] - left - SOLID_FILM, dt); if (left - atX[k] > deepest) deepest = left - atX[k]; }
+			if (right - s.x[b] - radius < near) for (let k = base; k < end; k += 1) if (right - atX[k] < near) { addRow(-3, b, -1, 0, atX[k], atY[k], right - atX[k] - SOLID_FILM, dt); if (atX[k] - right > deepest) deepest = atX[k] - right; }
 			if (s.y[b] - radius < near) for (let k = base; k < end; k += 1) if (atY[k] < near) { addRow(-1, b, 0, 1, atX[k], atY[k], atY[k] - SOLID_FILM, dt); if (-atY[k] > deepest) deepest = -atY[k]; }
 			if (SIZE - s.y[b] - radius < near) for (let k = base; k < end; k += 1) if (SIZE - atY[k] < near) { addRow(-4, b, 0, -1, atX[k], atY[k], SIZE - atY[k] - SOLID_FILM, dt); if (atY[k] - SIZE > deepest) deepest = atY[k] - SIZE; }
 		}
@@ -2610,7 +2644,10 @@ function build(memory = null) {
 			if (s.pulled[b]) {
 				// A pull: a spring from the point of the block that is held to where it is pulled, as stiff as lets it follow a finger, and damped so that it does not swing.
 				const cos = s.cos[b], sin = s.sin[b], rx = s.gripX[b] * cos - s.gripY[b] * sin, ry = s.gripX[b] * sin + s.gripY[b] * cos;
-				let fx = 2500 * (s.pullX[b] - s.x[b] - rx) - 100 * (s.vx[b] - s.spin[b] * ry), fy = 2500 * (s.pullY[b] - s.y[b] - ry) - 100 * (s.vy[b] + s.spin[b] * rx);
+				// (Record 91: in a box with a seam the pull goes the short way round.)
+				let far = s.pullX[b] - s.x[b] - rx;
+				if (ring.on) far -= SIZE * Math.round(far / SIZE);
+				let fx = 2500 * far - 100 * (s.vx[b] - s.spin[b] * ry), fy = 2500 * (s.pullY[b] - s.y[b] - ry) - 100 * (s.vy[b] + s.spin[b] * rx);
 				const size = Math.sqrt(fx * fx + fy * fy), most = 100;
 				if (size > most) { fx *= most / size; fy *= most / size; }
 				// (Record 80: what is held together is drawn as one. The pull is for the weight of all of it, not of the block that the finger is on.)
@@ -3011,7 +3048,8 @@ function build(memory = null) {
 				placeSolid(b);
 				let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
 				for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) { if (s.atX[k] < x0) x0 = s.atX[k]; if (s.atX[k] > x1) x1 = s.atX[k]; if (s.atY[k] < y0) y0 = s.atY[k]; if (s.atY[k] > y1) y1 = s.atY[k]; }
-				if (x0 < 0) { s.x[b] -= x0; if (x0 * x0 > apart) apart = x0 * x0; } else if (x1 > SIZE) { s.x[b] -= x1 - SIZE; if ((x1 - SIZE) * (x1 - SIZE) > apart) apart = (x1 - SIZE) * (x1 - SIZE); }
+				x0 -= net.left;
+				if (x0 < 0) { s.x[b] -= x0; if (x0 * x0 > apart) apart = x0 * x0; } else if (x1 > net.right) { s.x[b] -= x1 - net.right; if ((x1 - net.right) * (x1 - net.right) > apart) apart = (x1 - net.right) * (x1 - net.right); }
 				if (y0 < 0) { s.y[b] -= y0; if (y0 * y0 > apart) apart = y0 * y0; } else if (y1 > SIZE) { s.y[b] -= y1 - SIZE; if ((y1 - SIZE) * (y1 - SIZE) > apart) apart = (y1 - SIZE) * (y1 - SIZE); }
 			}
 			if (apart < 1e-10) break;
@@ -3047,7 +3085,8 @@ function build(memory = null) {
 			let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
 			for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) { if (s.atX[k] < x0) x0 = s.atX[k]; if (s.atX[k] > x1) x1 = s.atX[k]; if (s.atY[k] < y0) y0 = s.atY[k]; if (s.atY[k] > y1) y1 = s.atY[k]; }
 			let back = false;
-			if (x0 < 0) { s.x[b] -= x0; if (s.vx[b] < 0) s.vx[b] = 0; back = true; } else if (x1 > SIZE) { s.x[b] -= x1 - SIZE; if (s.vx[b] > 0) s.vx[b] = 0; back = true; }
+			x0 -= net.left;
+			if (x0 < 0) { s.x[b] -= x0; if (s.vx[b] < 0) s.vx[b] = 0; back = true; } else if (x1 > net.right) { s.x[b] -= x1 - net.right; if (s.vx[b] > 0) s.vx[b] = 0; back = true; }
 			if (y0 < 0) { s.y[b] -= y0; if (s.vy[b] < 0) s.vy[b] = 0; back = true; } else if (y1 > SIZE) { s.y[b] -= y1 - SIZE; if (s.vy[b] > 0) s.vy[b] = 0; back = true; }
 			if (back) placeSolid(b);
 		}
@@ -3069,7 +3108,7 @@ function build(memory = null) {
 		const s = solids, many = s.count, n = particles.n, near2 = s.near2, struck = s.struck;
 		const rest = options.separation * SPACING, soft = mode === 1 && options.solidsSkin ? 0.5 * rest : 0, strength = options.separationStrength;
 		const skin = mode === 0 ? Math.max(0.5 * rest, 0.25 * SPACING) : 0, fluid = cells.fluid;
-		const edge = 1e-6, top = SIZE - edge;
+		const edge = 1e-6, top = SIZE - edge, onSide = ring.on ? 1e-12 : 0;
 		const close = s.close;
 		close.fill(0);
 		for (let b = 0; b < many; b += 1) {
@@ -3089,7 +3128,11 @@ function build(memory = null) {
 					const rx = px - s.x[b], ry = py - s.y[b];
 					if (rx * rx + ry * ry >= near2[b]) continue;
 					sideOf(b, px, py);
-					const d = facing.d;
+					// (Record 91, in a box with a seam: a particle that lies on the side to within the rounding is on it, whichever way the
+					// rounding fell. One that was put on a side and not moved since is found a hair within it or a hair without, by its last
+					// digit: within, it lost its speed into the side; without, it kept it, or was pushed off. The same box seeded a few cells
+					// along the box then went another way, by a thousandth of a millimetre after two updates and by millimetres later.)
+					const d = onSide !== 0 && facing.d < 0 && facing.d > -onSide ? 0 : facing.d;
 					let lying = false;
 					if (d >= 0) {
 						if (d < soft) { if (pass === 0) { const out = strength * (0.5 * rest - d); px += out * facing.x; py += out * facing.y; moved = true; } continue; }
@@ -3236,8 +3279,9 @@ function build(memory = null) {
 		placeSolid(b);
 		let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
 		for (let k = base; k < base + n; k += 1) { x0 = Math.min(x0, s.atX[k]); x1 = Math.max(x1, s.atX[k]); y0 = Math.min(y0, s.atY[k]); y1 = Math.max(y1, s.atY[k]); }
-		if (x1 - x0 > SIZE - 2 * SOLID_FILM || y1 - y0 > SIZE - 2 * SOLID_FILM) throw new Error('a block fits in the box');
-		if (x0 < SOLID_FILM) s.x[b] += SOLID_FILM - x0; else if (x1 > SIZE - SOLID_FILM) s.x[b] -= x1 - (SIZE - SOLID_FILM);
+		if (x1 - x0 > net.right - net.left - 2 * SOLID_FILM || y1 - y0 > SIZE - 2 * SOLID_FILM) throw new Error('a block fits in the box');
+		// (Record 91: along a box with a seam a block is left where it was put: the seam goes where it is not. See `settleRing`.)
+		if (ring.on) { /* nothing to do here */ } else if (x0 < SOLID_FILM) s.x[b] += SOLID_FILM - x0; else if (x1 > SIZE - SOLID_FILM) s.x[b] -= x1 - (SIZE - SOLID_FILM);
 		if (y0 < SOLID_FILM) s.y[b] += SOLID_FILM - y0; else if (y1 > SIZE - SOLID_FILM) s.y[b] -= y1 - (SIZE - SOLID_FILM);
 		placeSolid(b);
 	}
@@ -3293,6 +3337,7 @@ function build(memory = null) {
 	}
 	/** Puts one more block in the box (see the handle) and returns its place in the list. The particles it lies on make way at once. */
 	function addSolid(spec) {
+		if (ring.on && ring.shift !== 0) throw new Error('blocks and a seam that lifts (`ringShift`) do not go together yet');
 		const s = solids;
 		solidsAlone();
 		if (s.count >= MOST_SOLIDS) throw new Error(`a box holds at most ${MOST_SOLIDS} blocks`);
@@ -3302,6 +3347,7 @@ function build(memory = null) {
 		if (bag.on) { placeSolid(s.count); if (overBags(s.count)) throw new Error('a block is not put on a bag: put it further off'); }
 		bound.of[s.count] = 0; bound.age[s.count] = 0; bound.ice[s.count] = 0; bound.jolt[s.count] = 0;
 		s.count += 1; s.on = true;
+		if (ring.on) settleRing();
 		keepOutOfSolids(2);
 		return s.count - 1;
 	}
@@ -3341,6 +3387,7 @@ function build(memory = null) {
 	 * are grains of the box that hold together. They come after the new blocks, in the order they had.
 	 */
 	function setSolids(list, joints) {
+		if (ring.on && ring.shift !== 0 && Array.isArray(list) && list.length > 0) throw new Error('blocks and a seam that lifts (`ringShift`) do not go together yet');
 		const s = solids;
 		let lumps = 0;
 		for (let b = 0; b < s.count; b += 1) if (bound.of[b] > 0) lumps += 1;
@@ -3384,6 +3431,7 @@ function build(memory = null) {
 			}
 			if (welds.length > 0) tieSolids();
 		}
+		if (ring.on) settleRing();
 		keepOutOfSolids(2);
 	}
 
@@ -3564,21 +3612,45 @@ function build(memory = null) {
 			if (!(b >= 0 && b < s.count) || !(a >= -1 && a < s.count) || a === b) throw new Error('a joint holds two blocks of the box together, or one to a place in it');
 			if (!Number.isFinite(px + py)) throw new Error('a joint needs x and y in metres');
 			const j = s.joints;
+			// (Record 91: along a box with a seam the place is taken the short way round from block `b`, and block `a`, with what is
+			// held to it already, comes to lie beside it: `settleRing` then puts the seam where they are not.)
+			const jx = ring.on ? px - SIZE * Math.round((px - s.x[b]) / SIZE) : px;
+			if (ring.on && a >= 0) { const turn = SIZE * Math.round((jx - s.x[a]) / SIZE); if (turn !== 0) turnHeld(a, b, turn); }
 			s.jointA[j] = a; s.jointB[j] = b;
-			const bx = px - s.x[b], by = py - s.y[b];
+			const bx = jx - s.x[b], by = py - s.y[b];
 			s.jointBX[j] = bx * s.cos[b] + by * s.sin[b]; s.jointBY[j] = by * s.cos[b] - bx * s.sin[b];
-			if (a < 0) { s.jointAX[j] = px; s.jointAY[j] = py; s.jointCos[j] = s.cos[b]; s.jointSin[j] = s.sin[b]; }
+			if (a < 0) { s.jointAX[j] = jx; s.jointAY[j] = py; s.jointCos[j] = s.cos[b]; s.jointSin[j] = s.sin[b]; }
 			else {
-				const ax = px - s.x[a], ay = py - s.y[a];
+				const ax = jx - s.x[a], ay = py - s.y[a];
 				s.jointAX[j] = ax * s.cos[a] + ay * s.sin[a]; s.jointAY[j] = ay * s.cos[a] - ax * s.sin[a];
 				s.jointCos[j] = s.cos[b] * s.cos[a] + s.sin[b] * s.sin[a]; s.jointSin[j] = s.sin[b] * s.cos[a] - s.cos[b] * s.sin[a];
 			}
 			s.jointSeal[j] = spec.seal && a >= 0 ? 1 : 0;
 			s.jointBend[j] = Math.max(0, Number(spec.bend) || 0); s.jointDamp[j] = Math.max(0, Number(spec.damp) || 0);
-			s.jointX[j] = px; s.jointY[j] = py; s.jointOff[j] = 0; s.jointWeld[j] = 0; s.jointLoad[j] = 0;
+			s.jointX[j] = jx; s.jointY[j] = py; s.jointOff[j] = 0; s.jointWeld[j] = 0; s.jointLoad[j] = 0;
 			s.joints = j + 1;
 		}
 		tieSolids();
+	}
+
+	/**
+	 * (Record 91.) Along a box with a seam: block `a`, with every block that joints hold to it, is counted a whole width along
+	 * (`by`), so that it lies beside block `b`, which a new joint is to hold it to. Nothing moves in the box.
+	 */
+	function turnHeld(a, b, by) {
+		const s = solids, held = ring.group;
+		for (let k = 0; k < s.count; k += 1) held[k] = 0;
+		held[a] = 1;
+		for (let pass = 0, changed = true; changed && pass < s.count; pass += 1) {
+			changed = false;
+			for (let j = 0; j < s.joints; j += 1) {
+				const p = s.jointA[j], q = s.jointB[j];
+				if (p >= 0 && held[p] !== held[q]) { held[p] = 1; held[q] = 1; changed = true; }
+			}
+		}
+		if (held[b] === 1) throw new Error('joints do not hold blocks together all the way round the box');
+		for (let k = 0; k < s.count; k += 1) if (held[k] === 1) s.x[k] += by;
+		for (let j = 0; j < s.joints; j += 1) if (held[s.jointB[j]] === 1) { if (s.jointA[j] < 0) s.jointAX[j] += by; s.jointX[j] += by; }
 	}
 
 	/**
@@ -3613,7 +3685,9 @@ function build(memory = null) {
 		if (!Number.isFinite(px + py)) throw new Error('a pull needs x and y in metres');
 		if (!s.pulled[b] || to.at !== undefined) {
 			// The point that is held: where the pull starts (`at`, in the box), or the block's middle.
-			const ax = to.at ? Number(to.at.x) - s.x[b] : 0, ay = to.at ? Number(to.at.y) - s.y[b] : 0;
+			let ax = to.at ? Number(to.at.x) - s.x[b] : 0;
+			if (ring.on) ax -= SIZE * Math.round(ax / SIZE);
+			const ay = to.at ? Number(to.at.y) - s.y[b] : 0;
 			s.gripX[b] = ax * s.cos[b] + ay * s.sin[b]; s.gripY[b] = ay * s.cos[b] - ax * s.sin[b];
 		}
 		s.pullX[b] = px; s.pullY[b] = py; s.pulled[b] = s.fixed[b] ? 0 : 1;
@@ -3759,6 +3833,8 @@ function build(memory = null) {
 	 */
 	function bindGrains(list, spec = {}) {
 		const s = solids;
+		// (Record 91: blocks go in a box with a seam, lumps do not yet: the grains chosen may lie on both sides of the grid's seam.)
+		if (ring.on) throw new Error('lumps and the seam (`ring`) do not go together yet');
 		if (bag.on) throw new Error('lumps and a bag do not go together yet');
 		// (Record 87: blocks go under an atmosphere, lumps do not yet. Sand and ice, which the page binds, are not there then either.)
 		if (options.atmosphere > 0) throw new Error('lumps and an atmosphere do not go together yet');
@@ -6764,6 +6840,7 @@ function build(memory = null) {
 		// (Pipes are set after the bag and taken out before it: the ports of a bag's pipes lie in the bag.)
 		if (ports.count > 0) throw new Error('take the pipes out before a bag is put in or taken out (pipes.set([]))');
 		if (grains.on && spec) throw new Error('sand does not go with the round wall, a bag or an atmosphere');
+		if (ring.on && spec) throw new Error('a bag and the seam (`ring`) do not go together yet');
 		clearCalm();
 		if (spec === null || spec === undefined || spec === false) { liftBag(); joinAround(); bag.on = false; bag.n = 0; bag.immersed = false; return; }
 		// (Until record 88 several bags were refused in a box with an atmosphere. The gas of such a box rests while a bag is in it, with one
@@ -7121,6 +7198,7 @@ function build(memory = null) {
 	/** Takes the pipes from a list (see `pipes.set`). A pipe that stays in the list keeps what it holds. */
 	function setPipes(list) {
 		if (!Array.isArray(list)) throw new Error('pipes.set takes a list of pipes');
+		if (ring.on && ring.shift !== 0 && list.length > 0) throw new Error('pipes and a seam that lifts (`ringShift`) do not go together yet');
 		if (list.length > MOST_PIPES) throw new Error(`at most ${MOST_PIPES} pipes`);
 		if (list.length > 0 && bags.count > 1) throw new Error('pipes and several bags do not go together yet');
 		// Before anything is changed: where the ports may lie, and what the pipes are to hold.
@@ -7176,7 +7254,8 @@ function build(memory = null) {
 				for (const port of group) {
 					if (count >= MOST_PORTS) throw new Error(`at most ${MOST_PORTS} ports`);
 					ports.bag[count] = port.bag ? 1 : 0;
-					ports.x[count] = port.bag ? bag.middleX : Math.min(SIZE, Math.max(0, Number(port.x)));
+					// (Record 91: along a box with a seam, any place: it is brought within the box's width.)
+					ports.x[count] = port.bag ? bag.middleX : ring.on ? Number(port.x) - SIZE * Math.floor(Number(port.x) / SIZE) : Math.min(SIZE, Math.max(0, Number(port.x)));
 					ports.y[count] = port.bag ? bag.middleY : Math.min(SIZE, Math.max(0, Number(port.y)));
 					ports.radius[count] = Math.min(6 * H, Math.max(0.5 * SPACING, Number(port.radius)));
 					if (!Number.isFinite(ports.x[count] + ports.y[count] + ports.radius[count])) throw new Error(port.bag ? 'a port in the bag needs a radius in metres' : 'a port needs x, y and radius in metres');
@@ -7196,6 +7275,7 @@ function build(memory = null) {
 		for (let pipe = 0; pipe < pipes.count; pipe += 1) if (pipes.source[pipe] > 0) pipes.sources += 1;
 		bag.flow = 0;
 		layPorts();
+		if (ring.on && ports.count > 0) settleRing();
 	}
 
 	/**
@@ -7554,10 +7634,26 @@ function build(memory = null) {
 				txy[corner] = shear[corner] > 0 ? shear[corner] * (u[corner] - u[corner - N - 1] + v[j * N + i] - v[j * N + i - 1]) : 0;
 			}
 		}
+		if (ring.on) {
+			// (Record 90, the corners on the seam: column N, and column 0 with the same.)
+			for (let j = 1; j < N; j += 1) {
+				const corner = j * (N + 1) + N;
+				txy[corner] = shear[corner] > 0 ? shear[corner] * (u[corner] - u[corner - N - 1] + v[j * N] - v[j * N + N - 1]) : 0;
+				txy[corner - N] = txy[corner];
+			}
+		}
 		for (let j = 0; j < N; j += 1) {
 			for (let i = 1; i < N; i += 1) {
 				const k = j * (N + 1) + i;
 				uRate[k] = uInverse[k] * (txx[j * N + i] - txx[j * N + i - 1] + txy[k + N + 1] - txy[k]);
+			}
+		}
+		if (ring.on) {
+			// (The seam's own faces: column N, and column 0 with the same.)
+			for (let j = 0; j < N; j += 1) {
+				const k = j * (N + 1) + N;
+				uRate[k] = uInverse[k] * (txx[j * N] - txx[j * N + N - 1] + txy[k + N + 1] - txy[k]);
+				uRate[k - N] = uRate[k];
 			}
 		}
 		for (let j = 1; j < N; j += 1) {
@@ -7585,6 +7681,8 @@ function build(memory = null) {
 		const uRate = U.rate, vRate = V.rate, uVolume = U.volume, vVolume = V.volume;
 		for (let j = 0; j < N; j += 1) for (let i = 1; i < N; i += 1) { const k = j * (N + 1) + i; if (uVolume[k] > 0) uRate[k] += gx; }
 		for (let j = 1; j < N; j += 1) for (let i = 0; i < N; i += 1) { const k = j * N + i; if (vVolume[k] > 0) vRate[k] += gy; }
+		// (Record 90: the seam's faces carry the pull like any face within the box.)
+		if (ring.on && !edge) for (let j = 0; j < N; j += 1) { const k = j * (N + 1) + N; if (uVolume[k] > 0) { uRate[k] += gx; uRate[k - N] += gx; } }
 		if (!edge) return;
 		for (let j = 0; j < N; j += 1) { const left = j * (N + 1), right = left + N; uRate[left] = uVolume[left] > 0 ? gx : 0; uRate[right] = uVolume[right] > 0 ? gx : 0; }
 		for (let i = 0; i < N; i += 1) { const top = N * N + i; vRate[i] = vVolume[i] > 0 ? gy : 0; vRate[top] = vVolume[top] > 0 ? gy : 0; }
@@ -7618,6 +7716,22 @@ function build(memory = null) {
 				if (count > 0 && inverse < Infinity) { cornerFill[j * (N + 1) + i] = Math.min(1, filling / 4); shear[j * (N + 1) + i] = (count / inverse) * cornerFill[j * (N + 1) + i]; }
 			}
 		}
+		if (ring.on) {
+			// (Record 90, the corners on the seam: the cells around them are in the first and the last column.)
+			for (let j = 1; j < N; j += 1) {
+				const corner = j * (N + 1) + N;
+				if (!(U.volume[corner] > 0) || !(U.volume[corner - N - 1] > 0) || !(V.volume[j * N] > 0) || !(V.volume[j * N + N - 1] > 0)) continue;
+				let inverse = 0, count = 0, filling = 0;
+				for (let around = 0; around < 4; around += 1) {
+					const c = (j - (around >> 1)) * N + ((around & 1) === 0 ? 0 : N - 1);
+					filling += fill[c];
+					if (!(cells.count[c] > 0)) continue;
+					count += 1;
+					inverse += cells.viscosity[c] > 0 ? cells.count[c] / cells.viscosity[c] : Infinity;
+				}
+				if (count > 0 && inverse < Infinity) { cornerFill[corner] = Math.min(1, filling / 4); shear[corner] = (count / inverse) * cornerFill[corner]; cornerFill[corner - N] = cornerFill[corner]; shear[corner - N] = shear[corner]; }
+			}
+		}
 		// Liquid mass per face, never less than half of what the fullest stress sample around it holds:
 		// otherwise a face that one particle barely reaches would set the step for the whole grid.
 		let stiffest = 0;
@@ -7627,6 +7741,16 @@ function build(memory = null) {
 				if (!(U.volume[k] > 0)) { U.inverse[k] = 0; continue; }
 				const held = Math.max(U.volume[k] / PER_CELL, 0.5 * Math.max(Math.min(1, fill[left]), Math.min(1, fill[right]), cornerFill[k], cornerFill[k + N + 1]));
 				U.inverse[k] = U.volume[k] / (U.mass[k] * held * H * H);
+				stiffest = Math.max(stiffest, U.inverse[k] * (2 * normal[left] + 2 * normal[right] + 4 * shear[k] + 4 * shear[k + N + 1]));
+			}
+		}
+		if (ring.on) {
+			// (The seam's own faces, between the last column and the first.)
+			for (let j = 0; j < N; j += 1) {
+				const k = j * (N + 1) + N, left = j * N + N - 1, right = j * N;
+				if (!(U.volume[k] > 0)) { U.inverse[k] = 0; U.inverse[k - N] = 0; continue; }
+				const held = Math.max(U.volume[k] / PER_CELL, 0.5 * Math.max(Math.min(1, fill[left]), Math.min(1, fill[right]), cornerFill[k], cornerFill[k + N + 1]));
+				U.inverse[k] = U.volume[k] / (U.mass[k] * held * H * H); U.inverse[k - N] = U.inverse[k];
 				stiffest = Math.max(stiffest, U.inverse[k] * (2 * normal[left] + 2 * normal[right] + 4 * shear[k] + 4 * shear[k + N + 1]));
 			}
 		}
@@ -7653,6 +7777,7 @@ function build(memory = null) {
 			const uVolume = U.volume, vVolume = V.volume, pullX = dt * gx, pullY = dt * gy, from = edge ? 0 : 1, to = edge ? N : N - 1;
 			for (let j = 0; j < N; j += 1) for (let i = from; i <= to; i += 1) { const k = j * (N + 1) + i; if (uVolume[k] > 0) beforeU[k] -= pullX; }
 			for (let j = from; j <= to; j += 1) for (let i = 0; i < N; i += 1) { const k = j * N + i; if (vVolume[k] > 0) beforeV[k] -= pullY; }
+			if (ring.on && !edge) for (let j = 0; j < N; j += 1) { const k = j * (N + 1) + N; if (uVolume[k] > 0) { beforeU[k] -= pullX; beforeU[k - N] -= pullX; } }
 		}
 		viscousRate(beforeU, beforeV);
 		if (pulled) pullRates(gx, gy, edge);
@@ -7670,6 +7795,660 @@ function build(memory = null) {
 		// (The edge's rates go back to zero: nothing else sets them, and a step without the pull must find them so.)
 		if (edge) { for (let j = 0; j < N; j += 1) { uRate[j * (N + 1)] = 0; uRate[j * (N + 1) + N] = 0; } for (let i = 0; i < N; i += 1) { vRate[i] = 0; vRate[N * N + i] = 0; } }
 		return stages;
+	}
+
+	/**
+	 * (Record 90.) A world without an end. With `options.ring` the left wall and the right wall of the box are one seam: what leaves
+	 * the box to the right comes in from the left, `options.ringShift` metres higher, and the pressure passes with it.
+	 *   The seam's faces are the horizontal faces of `U`'s last column (N). Strip f lies between the cell (N - 1, f) and, on the
+	 * left, the cells (0, f + rows) and (0, f + rows + 1), `part` of it in the upper one. With a shift that is no whole number of
+	 * cells a strip meets two cells, and it stays one row of the system: k (e_a - whole e_b - part e_c)(the same)^T, symmetric
+	 * whatever the shift (`ringTimes`). The cells' own lists of neighbours and the preconditioner are as they are for walls.
+	 * Column 0 of `U` holds the same faces as the left side sees them (`unfoldRing`). A strip with nothing across it (past the
+	 * floor or the lid) is wall.
+	 *   The vertical faces and the cells have a column past either wall (`WV` columns) while the particles are laid on them and
+	 * read from them; `foldRing` and `ringColumns` pass those to and from the far side with the shift's weights, the same both
+	 * ways. A particle that passes a wall is put where the seam leads (`throughRing`); the particles' spacing, the extension of
+	 * the velocities, the viscosity's corners and the slip look across the seam.
+	 *   Bags, weeds, points of heat, sand, lumps, gas with a pressure and soap are refused while the box has a seam, and heat is
+	 * not exchanged. The helper threads do not share its loops. The slip, the viscosity and what tells a surface look across the
+	 * seam as if it had no shift. (Blocks, the wheel and pipes: record 91, see `placeRing`.)
+	 *   `options.ringRides` (with no shift): the grid goes along the box at the liquid's mean speed (`rideRing`). Nothing in such
+	 * a box tells the liquid's speed from the grid's, and a river then lies still on its grid: it stays level and takes one step
+	 * an update. (Moving over the grid it roughened within a second, and not because of the seam: the particles' gradients and
+	 * the step's length do that to any stream, which a box with walls never holds for long.)
+	 */
+	const WV = N + 2;
+	const ring = {
+		on: false, shift: 0, rows: 0, part: 0, near: 0, crossed: 0,
+		// (`ringRides`.) Whether the grid rides, how fast it goes along the box, how far it has gone within the box's width (m) and in all.
+		rides: false, speed: 0, offset: 0, gone: 0,
+		// (Record 91.) `wants`: the options ask for a grid that rides. `stayedAt`: when something last held the grid to the box (s).
+		// `hops`: how many times the grid was turned along the box. `busy`: the columns that things lie in. `row`, `group`: for the turning.
+		wants: false, stayedAt: -Infinity, hops: 0, crowded: false, busy: new Uint8Array(N), row: new Float64Array(N), group: new Int32Array(64),
+		open: new Uint8Array(N), k: new Float64Array(N),
+		// The vertical faces' and the cells' sums with a column past either wall, and the vertical velocity with those columns.
+		vValue: new Float64Array(WV * (N + 1)), vMass: new Float64Array(WV * (N + 1)), vVolume: new Float64Array(WV * (N + 1)), v: new Float64Array(WV * (N + 1)),
+		fill: new Float64Array(WV * N), mass: new Float64Array(WV * N),
+		at: new Float64Array(2), sa: new Int32Array(N), sb: new Int32Array(N), sc: new Int32Array(N)
+	};
+
+	/** Sets how much higher the left side of the seam lies, and which strips have something across them. */
+	function shiftRing(shift) {
+		ring.shift = shift;
+		const up = shift / H, rows = Math.floor(up + 1e-9);
+		let part = up - rows;
+		if (part < 1e-9) part = 0;
+		ring.rows = rows; ring.part = part; ring.near = Math.round(up);
+		for (let f = 0; f < N; f += 1) ring.open[f] = ring.on && f + rows >= 0 && f + rows + (part > 0 ? 1 : 0) <= N - 1 ? 1 : 0;
+	}
+
+	/** Whether the seam is open beside a place near the left or the right wall. */
+	function ringOpenAt(px, py) {
+		const f = Math.floor((px < 0.5 * SIZE ? py - ring.shift : py) * PER_H);
+		return f >= 0 && f < N && ring.open[f] !== 0;
+	}
+
+	/** Where a place past the left or the right wall is: through the seam where that is open, on the wall elsewhere. Into `ring.at`. */
+	function throughRing(px, py, counts) {
+		// (`last`: the last place before the right wall. What comes in from the left a hair before the seam stays where it is: held off
+		// the seam by the walls' thousandth of a millimetre, it was moved by up to that, the one thing by which the seam still showed
+		// when the pressure was solved to the rounding.)
+		const at = ring.at, edge = 1e-6, top = SIZE - edge, last = SIZE * (1 - 2 ** -52);
+		if (px >= SIZE) {
+			const f = Math.floor(py * PER_H);
+			if (f >= 0 && f < N && ring.open[f] !== 0) { px -= SIZE; py += ring.shift; if (px >= SIZE) px = last; if (counts) ring.crossed += 1; }
+			else px = top;
+		} else {
+			const f = Math.floor((py - ring.shift) * PER_H);
+			if (f >= 0 && f < N && ring.open[f] !== 0) { px += SIZE; py -= ring.shift; if (px >= SIZE) px = last; if (counts) ring.crossed -= 1; }
+			else px = edge;
+		}
+		at[0] = px; at[1] = py;
+	}
+
+	/** After the particles have been laid on the grids: what fell past a wall goes to the faces and cells across the seam. */
+	function foldRing() {
+		const { rows, part, open, vValue, vMass, vVolume, fill, mass } = ring, W = N + 1, whole = 1 - part;
+		// The seam's own faces. What the particles on the left gave to column 0 belongs to the strips; column 0 then holds the strips' sums.
+		for (const sums of [U.value, U.mass, U.volume]) {
+			for (let f = 0; f < N; f += 1) {
+				if (open[f] === 0) continue;
+				const b = (f + rows) * W;
+				sums[f * W + N] += whole * sums[b] + (part > 0 ? part * sums[b + W] : 0);
+			}
+			for (let j = 0; j < N; j += 1) {
+				const f = j - rows;
+				let sum = 0;
+				if (f >= 0 && f < N && open[f] !== 0) sum += whole * sums[f * W + N];
+				if (part > 0 && f - 1 >= 0 && f - 1 < N && open[f - 1] !== 0) sum += part * sums[(f - 1) * W + N];
+				sums[j * W] = sum;
+			}
+		}
+		// The vertical faces (rows 0 to N) and the cells (rows 0 to N - 1): the box's own columns, then the two past the walls.
+		for (let which = 0; which < 5; which += 1) {
+			const wide = which === 0 ? vValue : which === 1 ? vMass : which === 2 ? vVolume : which === 3 ? fill : mass;
+			const own = which === 0 ? V.value : which === 1 ? V.mass : which === 2 ? V.volume : which === 3 ? cells.fill : cells.mass;
+			const last = which < 3 ? N : N - 1;
+			for (let j = 0; j <= last; j += 1) for (let i = 0; i < N; i += 1) own[j * N + i] = wide[j * WV + i + 1];
+			for (let j = 0; j <= last; j += 1) {
+				// Past the left wall at this height: the last column, `shift` lower. Past the right wall: the first column, `shift` higher.
+				const left = wide[j * WV], lower = j - rows;
+				if (left !== 0) {
+					if (lower <= last && (part > 0 ? lower - 1 : lower) >= 0) { own[lower * N + N - 1] += whole * left; if (part > 0) own[(lower - 1) * N + N - 1] += part * left; }
+					else own[j * N] += left;
+				}
+				const right = wide[j * WV + N + 1], upper = j + rows;
+				if (right !== 0) {
+					if (upper >= 0 && (part > 0 ? upper + 1 : upper) <= last) { own[upper * N] += whole * right; if (part > 0) own[(upper + 1) * N] += part * right; }
+					else own[j * N + N - 1] += right;
+				}
+			}
+		}
+	}
+
+	/** The seam's faces as the left side sees them: column 0 of `U` from column N. */
+	function unfoldRing() {
+		const { rows, part, open } = ring, W = N + 1, whole = 1 - part, u = U.value;
+		for (let j = 0; j < N; j += 1) {
+			const f = j - rows;
+			let sum = 0;
+			if (f >= 0 && f < N && open[f] !== 0) sum += whole * u[f * W + N];
+			if (part > 0 && f - 1 >= 0 && f - 1 < N && open[f - 1] !== 0) sum += part * u[(f - 1) * W + N];
+			u[j * W] = sum;
+		}
+	}
+
+	/** The box's walls with a seam: the floor and the lid, and the strips with nothing across them. */
+	function wallsRing() {
+		const W = N + 1;
+		for (let f = 0; f < N; f += 1) if (ring.open[f] === 0) U.value[f * W + N] = 0;
+		for (let i = 0; i < N; i += 1) { V.value[i] = 0; V.value[N * N + i] = 0; }
+		unfoldRing();
+	}
+
+	/** The vertical velocity with the column past either wall, for the particles to read. */
+	function ringColumns() {
+		const { rows, part, v: wide } = ring, whole = 1 - part, v = V.value;
+		for (let j = 0; j <= N; j += 1) {
+			for (let i = 0; i < N; i += 1) wide[j * WV + i + 1] = v[j * N + i];
+			const lower = j - rows, upper = j + rows;
+			wide[j * WV] = lower <= N && (part > 0 ? lower - 1 : lower) >= 0 ? whole * v[lower * N + N - 1] + (part > 0 ? part * v[(lower - 1) * N + N - 1] : 0) : v[j * N];
+			wide[j * WV + N + 1] = upper >= 0 && (part > 0 ? upper + 1 : upper) <= N ? whole * v[upper * N] + (part > 0 ? part * v[(upper + 1) * N] : 0) : v[j * N + N - 1];
+		}
+	}
+
+	/** One coefficient per strip of the seam, as for the faces within the box. A strip's far side is wet where its cells' surface says so. */
+	function ringCoefficients(dt, sharp) {
+		const { rows, part, open, k } = ring, { fluid, density, distance } = cells, W = N + 1, whole = 1 - part;
+		for (let f = 0; f < N; f += 1) {
+			const face = f * W + N;
+			k[f] = 0; U.k[face] = 0;
+			if (open[f] === 0) continue;
+			const a = f * N + N - 1, b = (f + rows) * N, c = part > 0 ? b + N : b;
+			const far = whole * distance[b] + part * distance[c];
+			const wetA = fluid[a] !== 0, wetB = part > 0 ? (fluid[b] !== 0 || fluid[c] !== 0) && (!sharp || far < 0) : fluid[b] !== 0;
+			if (!wetA && !wetB) continue;
+			const rho = U.volume[face] > 0 ? U.mass[face] / U.volume[face] : wetA ? density[a] : fluid[b] ? density[b] : density[c];
+			let reach = 1;
+			if (sharp && !(wetA && wetB)) {
+				const inside = wetA ? distance[a] : far, outside = wetA ? far : distance[a];
+				reach = inside < outside ? Math.max(options.surfaceLeast, Math.min(1, inside / (inside - outside))) : 1;
+			}
+			k[f] = dt / (rho * H * H * reach); U.k[face] = k[f];
+		}
+	}
+
+	/** Whether the cell (i, j), in the first or the last column, has air across the seam. */
+	function ringAir(i, j) {
+		const { near, open } = ring, fluid = cells.fluid;
+		if (i === N - 1) { const row = j + near; return open[j] !== 0 && row >= 0 && row < N && fluid[row * N] === 0; }
+		if (i === 0) { const f = j - near; return f >= 0 && f < N && open[f] !== 0 && fluid[f * N + N - 1] === 0; }
+		return false;
+	}
+
+	/** The strips' shares of the diagonal for the cells on the left (the cells on the right have theirs through `U.k`). */
+	function ringDiagonal() {
+		const { rows, part, k } = ring, { fluid, diagonal } = cells, whole = 1 - part;
+		for (let f = 0; f < N; f += 1) {
+			if (!(k[f] > 0)) continue;
+			const b = (f + rows) * N;
+			if (fluid[b]) diagonal[b] += k[f] * whole * whole;
+			if (part > 0 && fluid[b + N]) diagonal[b + N] += k[f] * part * part;
+		}
+	}
+
+	/** Where in the solver's list the cells of each strip are (`count`: not in it). */
+	function ringSlots(count) {
+		const { rows, part, k, sa, sb, sc } = ring, { held } = cells, slot = system.slot;
+		for (let f = 0; f < N; f += 1) {
+			if (!(k[f] > 0)) { sa[f] = count; sb[f] = count; sc[f] = count; continue; }
+			const a = f * N + N - 1, b = (f + rows) * N;
+			sa[f] = held[a] ? slot[a] : count; sb[f] = held[b] ? slot[b] : count; sc[f] = part > 0 && held[b + N] ? slot[b + N] : count;
+		}
+	}
+
+	/**
+	 * out += sign x (the seam's part of the system) x v, less what the cells' diagonals already hold of it. Returns v . (that x v).
+	 * A strip's row is k (e_a - whole e_b - part e_c)(e_a - whole e_b - part e_c)^T: symmetric whatever the shift.
+	 */
+	function ringTimes(v, out, sign, count) {
+		const { part, k, sa, sb, sc } = ring, whole = 1 - part;
+		let dot = 0;
+		for (let f = 0; f < N; f += 1) {
+			const kf = k[f];
+			if (!(kf > 0)) continue;
+			const a = sa[f], b = sb[f], c = sc[f], va = v[a], vb = v[b], vc = v[c];
+			const across = kf * (va - whole * vb - part * vc);
+			if (a < count) { const more = across - kf * va; out[a] += sign * more; dot += va * more; }
+			if (b < count) { const more = -whole * across - kf * whole * whole * vb; out[b] += sign * more; dot += vb * more; }
+			if (c < count) { const more = -part * across - kf * part * part * vc; out[c] += sign * more; dot += vc * more; }
+		}
+		return dot;
+	}
+
+	/** For a cell in the first or the last column: the seam's coefficients times the pressures held across it (see `takeBack`). */
+	function ringHeld(i, j) {
+		const { rows, part, k } = ring, { held, p } = cells, whole = 1 - part;
+		let sum = 0;
+		if (i === N - 1) {
+			if (k[j] > 0) { const b = (j + rows) * N; if (held[b]) sum += k[j] * whole * p[b]; if (part > 0 && held[b + N]) sum += k[j] * part * p[b + N]; }
+		} else {
+			const f = j - rows;
+			if (f >= 0 && f < N && k[f] > 0 && held[f * N + N - 1]) sum += k[f] * whole * p[f * N + N - 1];
+			if (part > 0 && f - 1 >= 0 && f - 1 < N && k[f - 1] > 0 && held[(f - 1) * N + N - 1]) sum += k[f - 1] * part * p[(f - 1) * N + N - 1];
+		}
+		return sum;
+	}
+
+	/** The pressure's push on the seam's faces, as on the faces within the box. */
+	function ringPush() {
+		const { rows, part, k } = ring, { fluid, p } = cells, W = N + 1, whole = 1 - part;
+		for (let f = 0; f < N; f += 1) {
+			if (!(k[f] > 0)) continue;
+			const a = f * N + N - 1, b = (f + rows) * N, c = b + N;
+			const pa = fluid[a] ? p[a] : 0, pb = whole * (fluid[b] ? p[b] : 0) + (part > 0 && fluid[c] ? part * p[c] : 0);
+			U.value[f * W + N] -= k[f] * H * (pb - pa);
+		}
+		unfoldRing();
+	}
+
+	/** Which cells have more than one liquid within two cells of them (see `step`), with the columns across the seam. */
+	function mixedAcrossRing() {
+		const cellKinds = cells.kinds, mixed = cells.mixed, across = cells.kindsAcross;
+		for (let j = 0; j < N; j += 1) {
+			const row = j * N;
+			for (let i = 0; i < N; i += 1) across[row + i] = cellKinds[row + i] | cellKinds[row + ((i + N - 1) % N)] | cellKinds[row + ((i + N - 2) % N)] | cellKinds[row + ((i + 1) % N)] | cellKinds[row + ((i + 2) % N)];
+		}
+		for (let j = 0; j < N; j += 1) {
+			for (let i = 0; i < N; i += 1) {
+				const c = j * N + i;
+				const near = across[c] | (j > 0 ? across[c - N] : 0) | (j > 1 ? across[c - 2 * N] : 0) | (j < N - 1 ? across[c + N] : 0) | (j < N - 2 ? across[c + 2 * N] : 0);
+				mixed[c] = (near & (near - 1)) !== 0 ? (emulsion.near !== 0 && (near & emulsion.near) !== 0 ? 1 + Math.round(254 * cells.soap[c]) : 1) : 0;
+			}
+		}
+	}
+
+	/** `extend` with the seam: its faces are faces like any other, and a face beside it has a neighbour across it. */
+	function extendRing(grid) {
+		const { columns, rows, value, volume, k: solved } = grid;
+		const sharp = options.surface === 'sharp', acrossX = columns === N + 1, { near, open: passes } = ring;
+		const open = acrossX ? wall.uOpen : wall.vOpen;
+		// (Of the horizontal faces, column 0 is left out: it is column N as the left side sees it. See `unfoldRing`.)
+		const first = acrossX ? 1 : 0;
+		for (let j = 0; j < rows; j += 1) {
+			for (let i = first; i < columns; i += 1) {
+				const k = j * columns + i, edge = acrossX ? i === N && passes[j] === 0 : j === 0 || j === N;
+				known[k] = (sharp ? solved[k] > 0 || (edge && volume[k] > 0) : volume[k] > 0) ? 1 : 0;
+			}
+		}
+		const alone = sharp && !options.wallsHoldDrops;
+		for (let sweep = 0; sweep < 2; sweep += 1) {
+			layer.set(known);
+			for (let j = 0; j < rows; j += 1) {
+				for (let i = first; i < columns; i += 1) {
+					const k = j * columns + i;
+					if (layer[k] || (sharp && sweep > 0 && volume[k] > 0 && open[k] > 0)) continue;
+					// The neighbours to the left and to the right: across the seam where the face lies beside it and it is open there.
+					let left = -1, right = -1;
+					if (acrossX) {
+						if (i > 1) left = k - 1; else { const f = j - near; if (f >= 0 && f < N && passes[f] !== 0) left = f * columns + N; }
+						if (i < N) right = k + 1; else if (passes[j] !== 0) { const row = j + near; if (row >= 0 && row < N) right = row * columns + 1; }
+					} else {
+						if (i > 0) left = k - 1; else { const row = j - near; if (row >= 0 && row <= N && passes[row < N ? row : N - 1] !== 0) left = row * columns + N - 1; }
+						if (i < N - 1) right = k + 1; else { const row = j + near; if (row >= 0 && row <= N && passes[j < N ? j : N - 1] !== 0) right = row * columns; }
+					}
+					let sum = 0, total = 0, liquid = 0;
+					if (left >= 0 && layer[left]) { sum += value[left]; total += 1; if (solved[left] > 0) liquid += 1; }
+					if (right >= 0 && layer[right]) { sum += value[right]; total += 1; if (solved[right] > 0) liquid += 1; }
+					if (j > 0 && layer[k - columns]) { sum += value[k - columns]; total += 1; if (solved[k - columns] > 0) liquid += 1; }
+					if (j < rows - 1 && layer[k + columns]) { sum += value[k + columns]; total += 1; if (solved[k + columns] > 0) liquid += 1; }
+					if (total === 0 || (alone && sweep === 0 && volume[k] > 0 && liquid === 0)) continue;
+					value[k] = sum / total; known[k] = 1;
+				}
+			}
+		}
+	}
+
+	/** Takes the liquid's mean speed along the box out of the particles and into the grid's own (`ring.speed`). */
+	function rideRing() {
+		const { vx, density, n } = particles;
+		let sum = 0, mass = 0;
+		for (let p = 0; p < n; p += 1) { sum += density[p] * vx[p]; mass += density[p]; }
+		if (!(mass > 0)) return;
+		const mean = sum / mass;
+		for (let p = 0; p < n; p += 1) vx[p] -= mean;
+		// (Record 91: the blocks are on the grid as the liquid is.)
+		for (let b = 0; b < solids.count; b += 1) if (!solids.fixed[b]) solids.vx[b] -= mean;
+		ring.speed += mean;
+	}
+
+	/**
+	 * (Record 91.) Things in a box with a seam: blocks, the wheel and the ports of pipes.
+	 *   Nothing of them knows the seam, and nothing of the seam knows them. Their side walls are the nets (`net`), a cell within
+	 * the seam on either side, so that none of them ever lies on the seam's two columns; and the seam goes where they are not.
+	 * Before a step, when a thing has come within `RING_CLEAR` columns of the seam, the grid is turned along the box by whole
+	 * cells until its seam lies in the middle of the widest stretch that is free of things (`placeRing`, `hopRing`). What the
+	 * grid holds goes with it: the particles, the things, and what the cells keep from step to step (the pressure, the cells let
+	 * go, what `calmAsks` knows). Nothing in the box says where the grid's seam is, so a thing passes any place of the box, the
+	 * picture's dotted line among them. Only where things leave no column free do the nets show: things then stop a cell from
+	 * the seam on either side, and the liquid passes between them.
+	 *   The grid rides (`ringRides`) while nothing is fixed to the box (the wheel, a pipe's port, a block that is fixed, pinned
+	 * or pulled) and no block lies by the floor or the lid: the floor rubs on a block in the box, not on the grid. When
+	 * something holds it, the grid stays with the box from that step on (`stopRiding`), and rides again a quarter of a second
+	 * after the last thing has let it go.
+	 */
+	const RING_CLEAR = 3, RING_REST = 0.25;
+	/** The side walls as the blocks and the wheel know them: the box's walls, or, in a box with a seam, the nets a cell within the seam. */
+	const net = { left: 0, right: SIZE };
+
+	/** Marks the columns that things lie in (`ring.busy`), each thing with a cell to spare on either side. Returns whether there are any. */
+	function busyRing() {
+		const busy = ring.busy, s = solids;
+		busy.fill(0);
+		let any = false;
+		const mark = (x0, x1) => {
+			any = true;
+			const i0 = Math.floor((x0 - H) * PER_H), i1 = Math.floor((x1 + H) * PER_H);
+			if (i1 - i0 >= N - 1) { busy.fill(1); return; }
+			for (let i = i0; i <= i1; i += 1) busy[((i % N) + N) % N] = 1;
+		};
+		for (let b = 0; b < s.count; b += 1) {
+			placeSolid(b);
+			let x0 = Infinity, x1 = -Infinity;
+			for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) { if (s.atX[k] < x0) x0 = s.atX[k]; if (s.atX[k] > x1) x1 = s.atX[k]; }
+			mark(x0, x1);
+		}
+		// (What a joint holds together lies on one side of the seam: two blocks with their pin, and a block with its pin on the wall.)
+		for (let j = 0; j < s.joints; j += 1) {
+			const a = s.jointA[j], ax = a < 0 ? s.jointAX[j] : s.x[a], bx = s.x[s.jointB[j]];
+			mark(ax < bx ? ax : bx, ax < bx ? bx : ax);
+		}
+		if (wheel.on) mark(wheel.x - wheel.outer - H, wheel.x + wheel.outer + H);
+		for (let m = 0; m < ports.count; m += 1) if (!ports.bag[m]) mark(ports.x[m] - ports.radius[m] - H, ports.x[m] + ports.radius[m] + H);
+		return any;
+	}
+
+	/** Turns the grid along the box so that its seam lies in the middle of the widest stretch free of things, when things have come near it. */
+	function placeRing() {
+		ring.crowded = false;
+		if (!busyRing()) return;
+		const busy = ring.busy;
+		let left = 0, right = 0;
+		while (left < N && busy[left] === 0) left += 1;
+		if (left === N) return;
+		while (busy[N - 1 - right] === 0) right += 1;
+		if (left >= RING_CLEAR && right >= RING_CLEAR) return;
+		// The widest free stretch round the box: `from` its first column, `best` its length.
+		let best = 0, from = 0;
+		for (let i = 0; i < N; i += 1) {
+			if (busy[i] === 0 || busy[(i + 1) % N] !== 0) continue;
+			let run = 1;
+			while (busy[(i + 1 + run) % N] === 0) run += 1;
+			if (run > best) { best = run; from = (i + 1) % N; }
+		}
+		// (No column free: the nets hold. A column that is free has no thing in the columns beside it either, only the cell they keep to spare.)
+		if (best === 0) { ring.crowded = true; return; }
+		const half = best >> 1, to = (from + half) % N, least = left < right ? left : right;
+		if (to === 0 || !(half > least || least === 0)) return;
+		hopRing(to);
+	}
+
+	/** One of the cells' arrays, turned with the grid: its column `to` becomes its first. */
+	function rollCells(values, to) {
+		const row = ring.row;
+		for (let j = 0; j < N; j += 1) {
+			const base = j * N;
+			for (let i = 0; i < N; i += 1) row[i] = values[base + i];
+			for (let i = 0; i < N; i += 1) values[base + i] = row[i + to < N ? i + to : i + to - N];
+		}
+	}
+
+	/**
+	 * Turns the grid along the box: its column `to` becomes its first. The particles, the things and what the cells keep from
+	 * step to step go with it, and `ring.offset` says where the grid now lies in the box. Nothing in the box is moved by this.
+	 * (Called only for a place that no thing lies across, with what it is held to: see `placeRing`.)
+	 */
+	function hopRing(to) {
+		const by = to * H, s = solids, last = SIZE * (1 - 2 ** -52);
+		const turned = (x) => { const at = x - by; return at - SIZE * Math.floor(at / SIZE); };
+		// (The wheel and the blocks that lie on the grid's faces are lifted and laid anew in the next step, as in every step.)
+		{
+			// (A box with a seam holds no lumps, so no grains but the particles'.)
+			const { x, n } = particles;
+			for (let p = 0; p < n; p += 1) { let at = x[p] - by; if (at < 0) { at += SIZE; if (at >= SIZE) at = last; } x[p] = at; }
+		}
+		for (let b = 0; b < s.count; b += 1) { s.x[b] = turned(s.x[b]); if (s.pulled[b]) s.pullX[b] = turned(s.pullX[b]); }
+		for (let j = 0; j < s.joints; j += 1) { if (s.jointA[j] < 0) s.jointAX[j] = turned(s.jointAX[j]); s.jointX[j] = turned(s.jointX[j]); }
+		for (let b = 0; b < s.count; b += 1) placeSolid(b);
+		if (wheel.on) wheel.x = turned(wheel.x);
+		if (ports.count > 0) { for (let m = 0; m < ports.count; m += 1) if (!ports.bag[m]) ports.x[m] = turned(ports.x[m]); layPorts(); }
+		for (const values of [cells.p, cells.loose, calm[0].steady, calm[0].known]) rollCells(values, to);
+		ring.offset += by; ring.offset -= SIZE * Math.floor(ring.offset / SIZE);
+		ring.hops += 1;
+	}
+
+	/** Whether the grid may ride in this step: nothing is fixed to the box, and no block lies so near the floor or the lid that it may come to touch it. */
+	function mayRide(gx, gy) {
+		if (wheel.on || ports.count > 0) return false;
+		const s = solids, fall = Math.sqrt(gx * gx + gy * gy) * MACRO;
+		for (let j = 0; j < s.joints; j += 1) if (s.jointA[j] < 0) return false;
+		for (let b = 0; b < s.count; b += 1) {
+			if (s.fixed[b] || s.pulled[b]) return false;
+			// (As `findRows` reckons what is near, for the longest step there is.)
+			const near = SOLID_NEAR + SOLID_FILM + MACRO * (Math.sqrt(s.vx[b] * s.vx[b] + s.vy[b] * s.vy[b]) + Math.abs(s.spin[b]) * s.radius[b] + fall);
+			for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) if (s.atY[k] < near || SIZE - s.atY[k] < near) return false;
+		}
+		return true;
+	}
+
+	/** The grid stays with the box from here on: what it carried at its own speed now carries that speed itself. */
+	function stopRiding() {
+		const speed = ring.speed, { vx, n } = particles, s = solids;
+		for (let p = 0; p < n; p += 1) vx[p] += speed;
+		for (let b = 0; b < s.count; b += 1) if (!s.fixed[b]) s.vx[b] += speed;
+		ring.speed = 0; ring.rides = false;
+	}
+
+	/** Before a step: whether the grid rides, and where its seam lies. */
+	function tendRing(gx, gy) {
+		if (ring.wants) {
+			if (!mayRide(gx, gy)) { ring.stayedAt = time; if (ring.rides) stopRiding(); }
+			else if (!ring.rides && time - ring.stayedAt >= RING_REST) ring.rides = true;
+		}
+		if (ring.rides) rideRing();
+		if (solids.on || wheel.on || ports.count > 0) placeRing();
+	}
+
+	/**
+	 * After things were put in the box or changed: each lies within the box's width as a whole (blocks that joints hold together
+	 * go by their middle), the seam goes where they are not, and what then still lies past a net (there was no room) is put within it.
+	 */
+	function settleRing() {
+		const s = solids, group = ring.group;
+		for (let b = 0; b < s.count; b += 1) group[b] = b;
+		for (let pass = 0, changed = true; changed && pass < s.count; pass += 1) {
+			changed = false;
+			for (let j = 0; j < s.joints; j += 1) {
+				const a = s.jointA[j], b = s.jointB[j];
+				if (a < 0 || group[a] === group[b]) continue;
+				const low = group[a] < group[b] ? group[a] : group[b];
+				group[a] = low; group[b] = low; changed = true;
+			}
+		}
+		for (let g = 0; g < s.count; g += 1) {
+			if (group[g] !== g) continue;
+			let sum = 0, count = 0;
+			for (let b = g; b < s.count; b += 1) if (group[b] === g) { sum += s.x[b]; count += 1; }
+			const off = SIZE * Math.floor(sum / count / SIZE);
+			if (off === 0) continue;
+			for (let b = g; b < s.count; b += 1) if (group[b] === g) s.x[b] -= off;
+			for (let j = 0; j < s.joints; j += 1) if (s.jointA[j] < 0 && group[s.jointB[j]] === g) s.jointAX[j] -= off;
+		}
+		if (wheel.on) wheel.x -= SIZE * Math.floor(wheel.x / SIZE);
+		placeRing();
+		for (let b = 0; b < s.count; b += 1) {
+			placeSolid(b);
+			let x0 = Infinity, x1 = -Infinity;
+			for (let k = b * MOST_CORNERS, end = k + s.n[b]; k < end; k += 1) { if (s.atX[k] < x0) x0 = s.atX[k]; if (s.atX[k] > x1) x1 = s.atX[k]; }
+			if (x0 < net.left + SOLID_FILM) s.x[b] += net.left + SOLID_FILM - x0; else if (x1 > net.right - SOLID_FILM) s.x[b] -= x1 - (net.right - SOLID_FILM);
+			placeSolid(b);
+		}
+		if (wheel.on) { const clear = wheel.outer + SPACING; wheel.x = Math.min(net.right - clear, Math.max(net.left + clear, wheel.x)); }
+	}
+
+	/** `scatter` for a box with a seam: the vertical faces and the cells take a column past either wall (see `foldRing`), and the grid of one spacing goes round. */
+	function scatterRing() {
+		const n = job[J_N], several = job[J_SEVERAL] !== 0;
+		const { x, y, vx, vy, cux, cuy, cvx, cvy, density, viscosity, kind } = particles;
+		const fineFill = fine.fill, fineMass = fine.mass;
+		const uValue = U.value, uMass = U.mass, uVolume = U.volume, vValue = ring.vValue, vMass = ring.vMass, vVolume = ring.vVolume;
+		const cellFill = ring.fill, cellMass = ring.mass, cellCount = cells.count, cellViscosity = cells.viscosity, cellKinds = cells.kinds;
+		const share = 1 / PER_CELL, W = N + 1;
+		for (let p = 0; p < n; p += 1) {
+			const px = x[p] * PER_H, py = y[p] * PER_H, rho = density[p];
+			const ui = Math.floor(px), ax = px - ui, hy = py - 0.5, hj = Math.floor(hy), ty = hy - hj;
+			const r0 = hj < 0 ? 0 : hj, r1 = hj + 1 > N - 1 ? N - 1 : hj + 1;
+			const vj = Math.floor(py), ay = py - vj, hx = px - 0.5, hi = Math.floor(hx), tx = hx - hi;
+			const c0 = hi + 1, c1 = hi + 2;
+			// Horizontal velocity: faces (ui, r0) (ui + 1, r0) (ui, r1) (ui + 1, r1).
+			{
+				const w00 = (1 - ax) * (1 - ty), w10 = ax * (1 - ty), w01 = (1 - ax) * ty, w11 = ax * ty;
+				const k00 = r0 * W + ui, k01 = r1 * W + ui, base = vx[p], sx = cux[p] * H, sy = cuy[p] * H, d0 = r0 - hy, d1 = r1 - hy;
+				uVolume[k00] += w00; uMass[k00] += w00 * rho; uValue[k00] += w00 * rho * (base - sx * ax + sy * d0);
+				uVolume[k00 + 1] += w10; uMass[k00 + 1] += w10 * rho; uValue[k00 + 1] += w10 * rho * (base + sx * (1 - ax) + sy * d0);
+				uVolume[k01] += w01; uMass[k01] += w01 * rho; uValue[k01] += w01 * rho * (base - sx * ax + sy * d1);
+				uVolume[k01 + 1] += w11; uMass[k01 + 1] += w11 * rho; uValue[k01 + 1] += w11 * rho * (base + sx * (1 - ax) + sy * d1);
+			}
+			// Vertical velocity: faces (c0, vj) (c1, vj) (c0, vj + 1) (c1, vj + 1).
+			{
+				const w00 = (1 - tx) * (1 - ay), w10 = tx * (1 - ay), w01 = (1 - tx) * ay, w11 = tx * ay;
+				const k00 = vj * WV + c0, k10 = k00 + 1, base = vy[p], sx = cvx[p] * H, sy = cvy[p] * H, d0 = -tx, d1 = 1 - tx;
+				vVolume[k00] += w00; vMass[k00] += w00 * rho; vValue[k00] += w00 * rho * (base + sx * d0 - sy * ay);
+				vVolume[k10] += w10; vMass[k10] += w10 * rho; vValue[k10] += w10 * rho * (base + sx * d1 - sy * ay);
+				vVolume[k00 + WV] += w01; vMass[k00 + WV] += w01 * rho; vValue[k00 + WV] += w01 * rho * (base + sx * d0 + sy * (1 - ay));
+				vVolume[k10 + WV] += w11; vMass[k10 + WV] += w11 * rho; vValue[k10 + WV] += w11 * rho * (base + sx * d1 + sy * (1 - ay));
+			}
+			// How full each cell is, and how heavy.
+			{
+				const w00 = (1 - tx) * (1 - ty) * share, w10 = tx * (1 - ty) * share, w01 = (1 - tx) * ty * share, w11 = tx * ty * share;
+				cellFill[r0 * WV + c0] += w00; cellMass[r0 * WV + c0] += w00 * rho;
+				cellFill[r0 * WV + c1] += w10; cellMass[r0 * WV + c1] += w10 * rho;
+				cellFill[r1 * WV + c0] += w01; cellMass[r1 * WV + c0] += w01 * rho;
+				cellFill[r1 * WV + c1] += w11; cellMass[r1 * WV + c1] += w11 * rho;
+			}
+			const home = (vj > N - 1 ? N - 1 : vj) * N + (ui > N - 1 ? N - 1 : ui);
+			cellCount[home] += 1; cellViscosity[home] += viscosity[p];
+			if (!several) continue;
+			cellKinds[home] |= 1 << kind[p];
+			// The same at the scale of one particle spacing, for the slip.
+			const fx = x[p] * PER_SPACING - 0.5, fy = y[p] * PER_SPACING - 0.5, a0 = Math.floor(fx), b0 = Math.floor(fy), qx = fx - a0, qy = fy - b0;
+			const e0 = a0 < 0 ? FINE - 1 : a0, e1 = a0 + 1 > FINE - 1 ? 0 : a0 + 1, f0 = (b0 < 0 ? 0 : b0) * FINE, f1 = (b0 + 1 > FINE - 1 ? FINE - 1 : b0 + 1) * FINE;
+			const w00 = (1 - qx) * (1 - qy), w10 = qx * (1 - qy), w01 = (1 - qx) * qy, w11 = qx * qy;
+			fineFill[f0 + e0] += w00; fineMass[f0 + e0] += w00 * rho;
+			fineFill[f0 + e1] += w10; fineMass[f0 + e1] += w10 * rho;
+			fineFill[f1 + e0] += w01; fineMass[f1 + e0] += w01 * rho;
+			fineFill[f1 + e1] += w11; fineMass[f1 + e1] += w11 * rho;
+		}
+	}
+
+	/** `gather` for a box with a seam: the vertical velocity is read with a column past either wall (`ringColumns`), and a particle that passes a wall goes where the seam leads. */
+	function gatherRing(from, to) {
+		const dt = job[J_DT], gx = job[J_GX], gy = job[J_GY], several = job[J_SEVERAL] !== 0, soapKinds = job[J_SOAP];
+		const { x, y, vx, vy, cux, cuy, cvx, cvy, density, kind } = particles;
+		const uValue = U.value, vValue = ring.v, mixed = cells.mixed, W = N + 1;
+		const edge = 1e-6;
+		const pull = Math.hypot(gx, gy);
+		const slip = several && pull > 0 ? dt * job[J_DRIFT] : 0;
+		// (A gas, a particle lighter than `light`, gets the share `lighten` of the slip: record 37. Without a gas `light` is 0.)
+		const light = job[J_LIGHT], lighten = job[J_LIGHTEN];
+		const aheadX = slip > 0 ? (job[J_REACH] * SPACING * gx) / pull : 0, aheadY = slip > 0 ? (job[J_REACH] * SPACING * gy) / pull : 0;
+		const affine = job[J_AFFINE] / H, half = 0.5 * dt, top = SIZE - edge;
+		const round = job[J_ROUND] !== 0, rim = RADIUS - edge, rim2 = rim * rim;
+		const drops = job[J_DROPS] !== 0, fluid = cells.fluid, lying = 0.5 * SPACING, far = SIZE - lying, lying2 = (RADIUS - lying) * (RADIUS - lying);
+		for (let p = from; p < to; p += 1) {
+			// Grid to particle: velocity and its gradient where the particle is ...
+			const px = x[p] * PER_H, py = y[p] * PER_H;
+			const ui = Math.floor(px), ax = px - ui, hy = py - 0.5, hj = Math.floor(hy), ty = hy - hj;
+			const r0 = (hj < 0 ? 0 : hj) * W + ui, r1 = (hj + 1 > N - 1 ? N - 1 : hj + 1) * W + ui;
+			const u00 = uValue[r0], u10 = uValue[r0 + 1], u01 = uValue[r1], u11 = uValue[r1 + 1];
+			const up = (1 - ty) * (u00 + ax * (u10 - u00)) + ty * (u01 + ax * (u11 - u01));
+			cux[p] = affine * ((1 - ty) * (u10 - u00) + ty * (u11 - u01)); cuy[p] = affine * ((1 - ax) * (u01 - u00) + ax * (u11 - u10));
+			const vj = Math.floor(py), ay = py - vj, hx = px - 0.5, hi = Math.floor(hx), tx = hx - hi;
+			const c0 = vj * WV + hi + 1, c1 = c0 + 1;
+			const v00 = vValue[c0], v10 = vValue[c1], v01 = vValue[c0 + WV], v11 = vValue[c1 + WV];
+			const vp = (1 - ay) * (v00 + tx * (v10 - v00)) + ay * (v01 + tx * (v11 - v01));
+			cvx[p] = affine * ((1 - ay) * (v10 - v00) + ay * (v11 - v01)); cvy[p] = affine * ((1 - tx) * (v01 - v00) + tx * (v11 - v10));
+			vx[p] = up; vy[p] = vp;
+			if (drops && fluid[(vj > N - 1 ? N - 1 : vj) * N + (ui > N - 1 ? N - 1 : ui)] === 0 && !(density[p] < light)) {
+				// A drop: no gradient, and no speed into the outer wall it lies on.
+				cux[p] = 0; cuy[p] = 0; cvx[p] = 0; cvy[p] = 0;
+				if (round) {
+					const ox = x[p] - CENTRE, oy = y[p] - CENTRE, o2 = ox * ox + oy * oy;
+					if (o2 > lying2) { const out = up * ox + vp * oy; if (out > 0) { vx[p] = up - (out * ox) / o2; vy[p] = vp - (out * oy) / o2; } }
+				} else {
+					if (((x[p] < lying && up < 0) || (x[p] > far && up > 0)) && !ringOpenAt(x[p], y[p])) vx[p] = 0;
+					if ((y[p] < lying && vp < 0) || (y[p] > far && vp > 0)) vy[p] = 0;
+				}
+			}
+			// ... then move it with the velocity half a step ahead.
+			let mx = x[p] + half * up, my = y[p] + half * vp;
+			if (round) {
+				const ox = mx - CENTRE, oy = my - CENTRE, o2 = ox * ox + oy * oy;
+				if (o2 > rim2) { const back = rim / Math.sqrt(o2); mx = CENTRE + ox * back; my = CENTRE + oy * back; }
+				mx *= PER_H; my *= PER_H;
+			} else { if (mx >= SIZE || mx < 0) { throughRing(mx, my, false); mx = ring.at[0]; my = ring.at[1]; } mx *= PER_H; my = (my < edge ? edge : my > top ? top : my) * PER_H; }
+			let um, vm;
+			{
+				const i = Math.floor(mx), a = mx - i, h = my - 0.5, j = Math.floor(h), t = h - j;
+				const k0 = (j < 0 ? 0 : j) * W + i, k1 = (j + 1 > N - 1 ? N - 1 : j + 1) * W + i;
+				um = (1 - t) * (uValue[k0] + a * (uValue[k0 + 1] - uValue[k0])) + t * (uValue[k1] + a * (uValue[k1 + 1] - uValue[k1]));
+			}
+			{
+				const j = Math.floor(my), a = my - j, h = mx - 0.5, i = Math.floor(h), t = h - i;
+				const k0 = j * WV + i + 1, k1 = k0 + 1;
+				vm = (1 - a) * (vValue[k0] + t * (vValue[k1] - vValue[k0])) + a * (vValue[k0 + WV] + t * (vValue[k1 + WV] - vValue[k0 + WV]));
+			}
+			let nx = x[p] + dt * um, ny = y[p] + dt * vm;
+			// (Record 89. `mixed` is 1 where liquids slip as they always did, and 2 to 255 where soap in the cell holds oil in its liquid:
+			// the slip of the kinds soap is about is the less the more, down to none at 255.)
+			const marked = slip > 0 ? mixed[(vj > N - 1 ? N - 1 : vj) * N + (ui > N - 1 ? N - 1 : ui)] : 0;
+			const mine = marked === 0 ? 0 : marked === 1 || ((soapKinds >> kind[p]) & 1) === 0 ? slip : (slip * (255 - marked)) / 254;
+			// (A particle the soap holds altogether looks nothing up.)
+			if (mine !== 0) {
+				// A particle heavier than the liquid on both sides of it along gravity is a drop the grid
+				// cannot see: let it sink. One lighter than both rises. A particle whose density lies between
+				// the two sides sits on an interface the grid does resolve, stable or not, and is left to the
+				// flow, so layers have to overturn by flowing and resting layers are not pushed apart.
+				const below = mixtureRing(x[p] + aheadX, y[p] + aheadY), above = mixtureRing(x[p] - aheadX, y[p] - aheadY);
+				const heavier = below > above ? below : above, lighter = above > 0 && below > 0 ? (below < above ? below : above) : heavier;
+				if (below > 0 && density[p] > heavier) {
+					const relative = (density[p] - heavier) / heavier;
+					nx += mine * gx * relative; ny += mine * gy * relative;
+				} else if (above > 0 && density[p] < lighter) {
+					const relative = ((lighter - density[p]) / lighter) * (density[p] < light ? lighten : 1);
+					nx -= mine * gx * relative; ny -= mine * gy * relative;
+				}
+			}
+			if (round) {
+				const ox = nx - CENTRE, oy = ny - CENTRE, o2 = ox * ox + oy * oy;
+				if (o2 > rim2) { const back = rim / Math.sqrt(o2); nx = CENTRE + ox * back; ny = CENTRE + oy * back; }
+				x[p] = nx; y[p] = ny;
+			} else { if (nx >= SIZE || nx < 0) { throughRing(nx, ny, true); nx = ring.at[0]; ny = ring.at[1]; } x[p] = nx; y[p] = ny < edge ? edge : ny > top ? top : ny; }
+		}
+	}
+
+	/** `mixture` for a box with a seam: the columns go round. */
+	function mixtureRing(px, py) {
+		if (py < 0 || py > SIZE) return 0;
+		if (px < 0) px += SIZE; else if (px >= SIZE) px -= SIZE;
+		const fineFill = fine.fill, fineMass = fine.mass;
+		const fx = px * PER_SPACING - 0.5, fy = py * PER_SPACING - 0.5;
+		const i0 = Math.floor(fx), j0 = Math.floor(fy), tx = fx - i0, ty = fy - j0;
+		// i0 and j0 run from -1 to FINE - 1: columns and rows past a wall repeat the last one.
+		const a = i0 < 0 ? FINE - 1 : i0, b = i0 + 1 > FINE - 1 ? 0 : i0 + 1;
+		const r0 = (j0 < 0 ? 0 : j0) * FINE, r1 = (j0 + 1 > FINE - 1 ? FINE - 1 : j0 + 1) * FINE;
+		const w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+		const fill = w00 * fineFill[r0 + a] + w10 * fineFill[r0 + b] + w01 * fineFill[r1 + a] + w11 * fineFill[r1 + b];
+		if (!(fill > 1e-6)) return 0;
+		return (w00 * fineMass[r0 + a] + w10 * fineMass[r0 + b] + w01 * fineMass[r1 + a] + w11 * fineMass[r1 + b]) / fill;
+	}
+
+	/** `sample` for a box with a seam: the columns go round. */
+	function sampleRing(field, columns, rows, offsetX, offsetY, px, py) {
+		const fx = px / H - offsetX, fy = py / H - offsetY;
+		const i0 = Math.floor(fx), j0 = Math.floor(fy), tx = fx - i0, ty = fy - j0;
+		let value = 0, gx = 0, gy = 0;
+		for (let dj = 0; dj < 2; dj += 1) {
+			const j = Math.min(rows - 1, Math.max(0, j0 + dj));
+			for (let di = 0; di < 2; di += 1) {
+				const i = (i0 + di + columns) % columns;
+				const wx = di ? tx : 1 - tx, wy = dj ? ty : 1 - ty, f = field[j * columns + i];
+				value += wx * wy * f;
+				gx += ((di ? 1 : -1) / H) * wy * f; gy += wx * ((dj ? 1 : -1) / H) * f;
+			}
+		}
+		out[0] = value; out[1] = gx; out[2] = gy;
 	}
 
 	function walls() {
@@ -7782,6 +8561,9 @@ function build(memory = null) {
 			for (let m = outerEnd; m < count; m += 1) { if (west[m] < 0) west[m] = count; if (east[m] < 0) east[m] = count; if (south[m] < 0) south[m] = count; if (north[m] < 0) north[m] = count; }
 		}
 		ke[count] = 0; kn[count] = 0; factor[count] = 0; x[count] = 0; z[count] = 0; d[count] = 0;
+		// (Record 90: the seam's strips are rows of their own, beside the cells' lists. See `ringTimes`.)
+		const ringed = ring.on;
+		if (ringed) ringSlots(count);
 		// A bag adds `dt h^2 D W D^T` to the system (see `bag`): the places in the list of the cells its pieces count for.
 		const bagged = bag.on && bag.pieces > 0;
 		if (bagged) { const { pieces, pieceCell, pieceSlot } = bag; for (let s = 0; s < pieces; s += 1) { const c = pieceCell[s]; pieceSlot[s] = held[c] ? slot[c] : count; } }
@@ -7842,6 +8624,7 @@ function build(memory = null) {
 			const rm = b[m] - (dg[m] * x[m] - kw[m] * x[west[m]] - ke[m] * x[east[m]] - ks[m] * x[south[m]] - kn[m] * x[north[m]]);
 			r[m] = rm; norm0 += b[m] * b[m]; norm += rm * rm;
 		}
+		if (ringed) { ringTimes(x, r, -1, count); norm = 0; for (let m = 0; m < count; m += 1) norm += r[m] * r[m]; }
 		if (swept > 0) {
 			let turning = 0;
 			for (let e = 0; e < swept; e += 1) turning += sweptBy[e] * x[sweptSlot[e]];
@@ -7878,6 +8661,7 @@ function build(memory = null) {
 					const dm = d[m], qm = dg[m] * dm - kw[m] * d[west[m]] - ke[m] * d[east[m]] - ks[m] * d[south[m]] - kn[m] * d[north[m]];
 					q[m] = qm; dq += dm * qm;
 				}
+				if (ringed) dq += ringTimes(d, q, 1, count);
 				if (swept > 0) {
 					let turning = 0;
 					for (let e = 0; e < swept; e += 1) turning += sweptBy[e] * d[sweptSlot[e]];
@@ -7973,6 +8757,7 @@ function build(memory = null) {
 				if (i < N - 1 && held[c + 1]) squeeze -= U.k[j * (N + 1) + i + 1] * p[c + 1];
 				if (j > 0 && held[c - N]) squeeze -= V.k[j * N + i] * p[c - N];
 				if (j < N - 1 && held[c + N]) squeeze -= V.k[(j + 1) * N + i] * p[c + N];
+				if (ring.on && (i === 0 || i === N - 1)) squeeze -= ringHeld(i, j);
 				if (lift !== 0) squeeze += sweep[c] * lift;
 				if (blocked) squeeze += lifted[c];
 				if (squeeze < -0.5) { held[c] = 1; changed += 1; }
@@ -9087,6 +9872,7 @@ function build(memory = null) {
 				if (fluid[below] || fluid[above]) V.k[k] = vOpen[k] * (dt / ((V.volume[k] > 0 ? (V.mass[k] + V.imageMass[k]) / (V.volume[k] + V.imageVolume[k]) : near(below, above)) * H * H * across(sharp, below, above)));
 			}
 		}
+		if (ring.on) ringCoefficients(dt, sharp);
 		if (emulsion.near !== 0) evenEmulsion(dt, sharp);
 		for (let j = 0; j < N; j += 1) {
 			for (let i = 0; i < N; i += 1) {
@@ -9097,7 +9883,7 @@ function build(memory = null) {
 				if (!held[c]) p[c] = 0;
 				diagonal[c] = U.k[j * (N + 1) + i] + U.k[j * (N + 1) + i + 1] + V.k[j * N + i] + V.k[(j + 1) * N + i];
 				// Next to air means across a face that is open: a cell beyond the wall is not air.
-				const surface = (i > 0 && uOpen[j * (N + 1) + i] > 0 && !fluid[c - 1]) || (i < N - 1 && uOpen[j * (N + 1) + i + 1] > 0 && !fluid[c + 1]) || (j > 0 && vOpen[j * N + i] > 0 && !fluid[c - N]) || (j < N - 1 && vOpen[(j + 1) * N + i] > 0 && !fluid[c + N]);
+				const surface = (i > 0 && uOpen[j * (N + 1) + i] > 0 && !fluid[c - 1]) || (i < N - 1 && uOpen[j * (N + 1) + i + 1] > 0 && !fluid[c + 1]) || (j > 0 && vOpen[j * N + i] > 0 && !fluid[c - N]) || (j < N - 1 && vOpen[(j + 1) * N + i] > 0 && !fluid[c + N]) || (ring.on && ringAir(i, j));
 				const divergence = (uOpen[j * (N + 1) + i + 1] * U.value[j * (N + 1) + i + 1] - uOpen[j * (N + 1) + i] * U.value[j * (N + 1) + i] + vOpen[(j + 1) * N + i] * V.value[(j + 1) * N + i] - vOpen[j * N + i] * V.value[j * N + i]) / H;
 				// Where the particles have drifted denser or thinner than seeded, ask for a little divergence,
 				// at a rate that does not depend on the step. Cells next to air are partly filled by nature,
@@ -9112,6 +9898,7 @@ function build(memory = null) {
 				if (calming) asked[c] = rhs[c] + divergence;
 			}
 		}
+		if (ring.on) ringDiagonal();
 		if (calming) calmAsks(dt);
 		bag.flow = 0;
 		if (ports.count > 0) askPorts(dt, gassy);
@@ -9192,6 +9979,7 @@ function build(memory = null) {
 				if (V.k[k] > 0) V.value[k] -= V.k[k] * vPerOpen[k] * H * ((fluid[below + N] ? p[below + N] : 0) - (fluid[below] ? p[below] : 0));
 			}
 		}
+		if (ring.on) ringPush();
 		if (gassy && bodies.edges > 0) pushBodies();
 	}
 
@@ -9958,13 +10746,23 @@ function build(memory = null) {
 		}
 		let any = false;
 		for (let k = 0; k < kinds.length; k += 1) { const rubs = LIQUIDS[kinds[k].name].rubs === true; rubBy[k] = rubs ? keeps : 1; if (rubs) any = true; }
+		// (Record 90, `paneViscosity`: a liquid with a viscosity rubs too, and every liquid 1 + viscosity / paneViscosity times as hard as water did.)
+		if (options.paneViscosity > 0) {
+			for (let k = 0; k < kinds.length; k += 1) {
+				const of = LIQUIDS[kinds[k].name];
+				if (of.grains || of.gas || !(of.rubs === true || kinds[k].viscosity > 0)) continue;
+				rubBy[k] = 1 / (1 + options.paneFriction * (1 + kinds[k].viscosity / options.paneViscosity) * dt); any = true;
+			}
+		}
 		if (!any) return;
 		for (const set of bag.immersed ? [particles, inHand === 0 ? outer.particles : home.particles] : [particles]) {
 			const { n, vx, vy, cux, cuy, cvx, cvy, kind } = set;
 			for (let p = 0; p < n; p += 1) {
 				const f = rubBy[kind[p]];
 				if (f === 1) continue;
-				vx[p] *= f; vy[p] *= f; cux[p] *= f; cuy[p] *= f; cvx[p] *= f; cvy[p] *= f;
+				// (Record 90: what rubs loses its speed against the box. With a grid that rides, the particle's speed along the box is the grid's and its own.)
+				if (ring.rides) vx[p] = f * (vx[p] + ring.speed) - ring.speed; else vx[p] *= f;
+				vy[p] *= f; cux[p] *= f; cuy[p] *= f; cvx[p] *= f; cvy[p] *= f;
 			}
 		}
 		for (let b = 1; b < bags.count; b += 1) {
@@ -10093,6 +10891,7 @@ function build(memory = null) {
 		const { n } = particles;
 		let mark = performance.now(), now = mark;
 		for (const grid of [U, V]) { grid.value.fill(0); grid.mass.fill(0); grid.volume.fill(0); grid.rate.fill(0); }
+		if (ring.on) { ring.vValue.fill(0); ring.vMass.fill(0); ring.vVolume.fill(0); ring.fill.fill(0); ring.mass.fill(0); }
 		cells.fill.fill(0); cells.mass.fill(0); cells.viscosity.fill(0); cells.count.fill(0); cells.fluid.fill(0);
 		// (`gas.alone`: with an atmosphere, the air that has joined the box's kinds is all in the bodies of gas, and the liquid is one.)
 		const several = kinds.length > 1 && options.driftSeconds > 0 && !gas.alone;
@@ -10103,7 +10902,9 @@ function build(memory = null) {
 		job[J_DRIFT] = options.driftSeconds; job[J_REACH] = options.driftReach; job[J_SOAP] = soapNow(); job[J_LIGHT] = gas.any ? GAS_BELOW : 0; job[J_LIGHTEN] = options.gasRise; if (options.air) faceUp(gx, gy); job[J_AFFINE] = options.affine; job[J_DROPS] = options.dropsRest ? 1 : 0; job[J_ROUND] = wall.round ? 1 : 0;
 		// With helpers at work the two loops over the particles are shared out; `pieces` does the same on this thread alone, for the checks.
 		const helped = memory !== null && Atomics.load(ctl, ACTIVE) > 0;
-		if (helped) together(1, PARTS);
+		// (Record 90: a box with a seam has loops of its own, which the helpers do not share.)
+		if (ring.on) { scatterRing(); foldRing(); }
+		else if (helped) together(1, PARTS);
 		else if (options.pieces) for (let part = 0; part < PARTS; part += 1) piece(1, part);
 		else scatter();
 		if (grains.on) weighGrains();
@@ -10136,6 +10937,7 @@ function build(memory = null) {
 				}
 			}
 		}
+		if (ring.on && several && !gas.lone) mixedAcrossRing();
 		if (grains.on) easeGrains();
 		const sharp = options.surface === 'sharp';
 		for (let c = 0; c < N * N; c += 1) {
@@ -10154,6 +10956,7 @@ function build(memory = null) {
 		else sky.set = -1;
 		for (let k = 0; k < uValue.length; k += 1) uValue[k] = uVolume[k] > 0 ? uValue[k] / uMass[k] + dt * gx : 0;
 		for (let k = 0; k < vValue.length; k += 1) vValue[k] = vVolume[k] > 0 ? vValue[k] / vMass[k] + dt * gy : 0;
+		if (ring.on) unfoldRing();
 		// (Record 70: which cells are sand, and what the stress they carry does to them in this step.)
 		if (grains.on) { markGrains(); grainsToFaces(dt, true); }
 		// The round wall is not the grid's edge. Its faces are left alone until the pressure has been
@@ -10161,25 +10964,27 @@ function build(memory = null) {
 		// there and nowhere else along the wall, which kept syrup at rest turning.
 		// (Not with a bag: the floor's faces, at zero beside faces that carry gravity's pull of this step, sheared a viscous
 		// liquid that lies on the floor as a blob, and syrup in a bag at rest kept turning at 12 mm/s. They are set after the viscosity.)
-		if (!wall.round && !bag.on) walls();
+		if (ring.on) wallsRing(); else if (!wall.round && !bag.on) walls();
 		now = performance.now(); spent.transfer += now - mark; mark = now;
 		stats.viscousStages += applyViscosity(dt, gx, gy);
-		if (!wall.round) walls();
+		if (ring.on) wallsRing(); else if (!wall.round) walls();
 		now = performance.now(); spent.viscosity += now - mark; mark = now;
 		project(dt);
 		if (grains.on) settleGrains(dt, gx, gy);
-		extend(U);
+		if (ring.on) extendRing(U); else extend(U);
 		if (bag.on) nearBag(U);
-		extend(V);
+		if (ring.on) extendRing(V); else extend(V);
 		if (bag.on) nearBag(V);
 		if (wall.round) slideAlongWall();
+		else if (ring.on) wallsRing();
 		else walls();
 		if (wheel.on) slideAlongWheel();
 		if (solids.on) slideAlongSolids();
 		if (bag.on) slideAlongBag();
 		now = performance.now(); spent.pressure += now - mark; mark = now;
 		if (wheel.on) { wheel.wasX.set(particles.x.subarray(0, n)); wheel.wasY.set(particles.y.subarray(0, n)); }
-		if (helped) together(2, STRETCHES);
+		if (ring.on) { ringColumns(); gatherRing(0, n); }
+		else if (helped) together(2, STRETCHES);
 		else if (options.pieces) for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(2, stretch);
 		else gather(0, n);
 		if (sky.set === 0) liftSky(dt, gx, gy);
@@ -10224,6 +11029,17 @@ function build(memory = null) {
 				deep[j * N + i] = full;
 			}
 		}
+		if (ring.on) {
+			// (Record 90: a cell in the first or the last column is deep only if the cells across the seam are full too.)
+			const near = ring.near;
+			for (let j = 0; j < N; j += 1) {
+				for (let side = 0; side < 2; side += 1) {
+					const c = j * N + (side === 0 ? 0 : N - 1), other = side === 0 ? N - 1 : 0, lift = side === 0 ? -near : near;
+					if (!deep[c]) continue;
+					for (let oy = j + lift - 1; oy <= j + lift + 1; oy += 1) if (oy >= 0 && oy < N && cells.fill[oy * N + other] < 0.9) { deep[c] = 0; break; }
+				}
+			}
+		}
 		// Every pair of real particles once, pushing both: the buckets of one row lie next to each other in
 		// `items`, so a particle looks at the rest of its own bucket and the next one, then at three
 		// buckets of the row above.
@@ -10252,10 +11068,32 @@ function build(memory = null) {
 			}
 			pushX[p] += ax; pushY[p] += ay;
 		}
+		if (ring.on) {
+			// (Record 90, the pairs across the seam: a particle in the last column of buckets and one in the first, `shift` higher.)
+			const lift = ring.shift, last = FINE - 1;
+			for (let by = 0; by < FINE; by += 1) {
+				for (let entry = starts[by * FINE + last], end = starts[by * FINE + last + 1]; entry < end; entry += 1) {
+					const p = items[entry], px = x[p], py = y[p];
+					if (!ringOpenAt(px, py)) continue;
+					const row = Math.floor((py + lift) * PER_SPACING);
+					for (let oy = row - 1; oy <= row + 1; oy += 1) {
+						if (oy < 0 || oy > last) continue;
+						for (let other = starts[oy * FINE], to = starts[oy * FINE + 1]; other < to; other += 1) {
+							const q = items[other];
+							const offX = px - (x[q] + SIZE), offY = py - (y[q] - lift), distance2 = offX * offX + offY * offY;
+							if (distance2 >= rest2) continue;
+							const distance = Math.sqrt(distance2);
+							if (distance > 1e-6 * rest) { const scale = (0.5 * (rest - distance)) / distance, sx = scale * offX, sy = scale * offY; pushX[p] += sx; pushY[p] += sy; pushX[q] -= sx; pushY[q] -= sy; }
+							else { const sx = 0.5 * (rest - distance) * (p > q ? 1 : -1); pushX[p] += sx; pushX[q] -= sx; }
+						}
+					}
+				}
+			}
+		}
 		// The rest is each particle's own business (it reads its neighbours and writes itself), so helpers share it.
 		job[J_N] = n; job[J_REST] = options.separation; job[J_STRENGTH] = options.separationStrength; job[J_ROUND] = wall.round ? 1 : 0; job[J_LAYER] = setInHand;
 		const helped = memory !== null && Atomics.load(ctl, ACTIVE) > 0;
-		if (helped && !alone) { together(3, STRETCHES); if (grains.on) holdGrains(); together(4, STRETCHES); }
+		if (helped && !alone && !ring.on) { together(3, STRETCHES); if (grains.on) holdGrains(); together(4, STRETCHES); }
 		else if (options.pieces) { for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(3, stretch); if (grains.on) holdGrains(); for (let stretch = 0; stretch < STRETCHES; stretch += 1) piece(4, stretch); }
 		else { settle(0, n); if (grains.on) holdGrains(); shift(0, n); }
 	}
@@ -10268,11 +11106,12 @@ function build(memory = null) {
 		const { x, y } = particles;
 		const rest = job[J_REST] * SPACING, rest2 = rest * rest, limit = 0.25 * SPACING, strength = job[J_STRENGTH];
 		const { starts, items, home, shiftX, shiftY, pushX, pushY, deep } = pairs;
-		const round = job[J_ROUND] !== 0, close2 = (RADIUS - rest) ** 2;
+		const round = job[J_ROUND] !== 0, close2 = (RADIUS - rest) ** 2, ringOn = ring.on;
 		for (let p = from; p < to; p += 1) {
 			const px = x[p], py = y[p];
 			const wallX = px < 0.5 * SIZE ? 0 : SIZE, wallY = py < 0.5 * SIZE ? 0 : SIZE;
-			const nearX = Math.abs(px - wallX) < rest, nearY = Math.abs(py - wallY) < rest;
+			// (Record 90: where the seam is open no wall is there, and the neighbours across it have pushed already. See `separate`.)
+			const nearX = Math.abs(px - wallX) < rest && !(ringOn && ringOpenAt(px, py)), nearY = Math.abs(py - wallY) < rest;
 			let dx = pushX[p], dy = pushY[p];
 			if (round) {
 				// The same at the round wall: the image of a neighbour lies as far beyond the wall as the neighbour is from it.
@@ -10310,10 +11149,26 @@ function build(memory = null) {
 						}
 					}
 				}
+				// (Record 90: beside the open seam the neighbours across it have images in the floor or the lid too. Without them a
+				// particle on the floor in the first or the last column was pushed otherwise than one in the middle of the box.)
+				if (ringOn && nearY && (bx === 0 || bx === FINE - 1) && ringOpenAt(px, py)) {
+					const lift = ring.shift, side = bx === 0 ? -1 : 1, column = bx === 0 ? FINE - 1 : 0, row = Math.floor((py + side * lift) * PER_SPACING);
+					for (let oy = row - 1; oy <= row + 1; oy += 1) {
+						if (oy < 0 || oy > FINE - 1) continue;
+						for (let entry = starts[oy * FINE + column], to = starts[oy * FINE + column + 1]; entry < to; entry += 1) {
+							const q = items[entry];
+							const offX = px - (x[q] + side * SIZE), offY = py - (2 * wallY - (y[q] - side * lift)), distance2 = offX * offX + offY * offY;
+							if (distance2 >= rest2) continue;
+							const distance = Math.sqrt(distance2);
+							if (distance > 1e-6 * rest) { const scale = (0.5 * (rest - distance)) / distance; dx += scale * offX; dy += scale * offY; }
+							else dx += 0.5 * (rest - distance) * (p > q ? 1 : -1);
+						}
+					}
+				}
 			}
 			dx *= strength; dy *= strength;
 			if ((dx !== 0 || dy !== 0) && !deep[Math.min(N - 1, Math.floor(py * PER_H)) * N + Math.min(N - 1, Math.floor(px * PER_H))]) {
-				sample(cells.fill, N, N, 0.5, 0.5, px, py);
+				if (ringOn) sampleRing(cells.fill, N, N, 0.5, 0.5, px, py); else sample(cells.fill, N, N, 0.5, 0.5, px, py);
 				const slope = Math.sqrt(out[1] * out[1] + out[2] * out[2]);
 				if (out[0] < 0.9 && slope > 1e-6) {
 					const outward = -(dx * out[1] + dy * out[2]) / slope;
@@ -10330,10 +11185,19 @@ function build(memory = null) {
 	function shift(from, to) {
 		const { x, y, vx, vy, cux, cuy, cvx, cvy } = particles;
 		const { shiftX, shiftY } = pairs;
-		const round = job[J_ROUND] !== 0, rim = RADIUS - 1e-6, rim2 = rim * rim;
+		const round = job[J_ROUND] !== 0, rim = RADIUS - 1e-6, rim2 = rim * rim, ringOn = ring.on;
 		for (let p = from; p < to; p += 1) {
 			if (shiftX[p] === 0 && shiftY[p] === 0) continue;
 			let nx, ny;
+			if (ringOn) {
+				// (Record 90. The push is what the particle moves by; where it comes to lie may be across the seam.)
+				nx = x[p] + shiftX[p]; ny = Math.min(SIZE - 1e-6, Math.max(1e-6, y[p] + shiftY[p]));
+				const ax = nx - x[p], ay = ny - y[p];
+				vx[p] += cux[p] * ax + cuy[p] * ay; vy[p] += cvx[p] * ax + cvy[p] * ay;
+				if (nx >= SIZE || nx < 0) { throughRing(nx, ny, true); nx = ring.at[0]; ny = ring.at[1]; }
+				x[p] = nx; y[p] = ny;
+				continue;
+			}
 			if (round) {
 				nx = x[p] + shiftX[p]; ny = y[p] + shiftY[p];
 				const ox = nx - CENTRE, oy = ny - CENTRE, o2 = ox * ox + oy * oy;
@@ -10649,16 +11513,24 @@ function build(memory = null) {
 	}
 	/** Puts `value` of a part into the liquids within `where`: a disc `{ x, y, radius }` or a rectangle `{ x0, x1, y0, y1 }`, of the named `kinds` or of all that dissolve. */
 	function setSolute(name, value, where = {}) {
+		// (Record 90: what holds oil in soapy water is reckoned cell by cell, and not across the seam yet.)
+		if (ring.on && name === 'soap' && Number(value) > 0) throw new Error('soap and the seam (`ring`) do not go together yet');
 		const field = SOLUTE_FIELDS[bringIn(name, value)], amount = Number(value);
 		if (gas.known !== kinds.length) markGases();
 		const { x: cx, y: cy, radius, x0 = -Infinity, x1 = Infinity, y0 = -Infinity, y1 = Infinity, kinds: only } = where;
+		// (Record 91: along a box with a seam the place is the box's: a particle's place in the box, and the short way round to a disc's middle.)
+		const ringOn = ring.on, gone = ring.offset;
 		let count = 0;
 		for (const set of [particles, outer.particles]) {
 			for (let p = 0; p < set.n; p += 1) {
 				const k = set.kind[p];
 				if (!byKind.dissolves[k] || (only && !only.includes(kinds[k].name))) continue;
-				const px = set.x[p], py = set.y[p];
-				if (radius !== undefined ? Math.hypot(px - cx, py - cy) > radius : px < x0 || px >= x1 || py < y0 || py >= y1) continue;
+				let px = set.x[p];
+				const py = set.y[p];
+				if (ringOn) { px += gone; if (px >= SIZE) px -= SIZE; }
+				let dx = px - cx;
+				if (ringOn && radius !== undefined) dx -= SIZE * Math.round(dx / SIZE);
+				if (radius !== undefined ? Math.hypot(dx, py - cy) > radius : px < x0 || px >= x1 || py < y0 || py >= y1) continue;
 				set[field][p] = amount;
 				count += 1;
 			}
@@ -10737,6 +11609,15 @@ function build(memory = null) {
 				if (!(room[c] > 0)) continue;
 				if (i < N - 1 && room[c + 1] > 0 && uOpen[j * (N + 1) + i + 1] > 0) share(c, c + 1);
 				if (j < N - 1 && room[c + N] > 0 && vOpen[(j + 1) * N + i] > 0) share(c, c + N);
+			}
+		}
+		// (Record 90: and through the seam where it is open, the last column with the first; with a shift, the nearest row across.)
+		if (ring.on) {
+			for (let j = 0; j < N; j += 1) {
+				const row = j + ring.near;
+				if (ring.open[j] === 0 || row < 0 || row > N - 1) continue;
+				const c = j * N + N - 1, d = row * N;
+				if (room[c] > 0 && room[d] > 0) share(c, d);
 			}
 		}
 		// (What particles that boiled away left in a cell goes to those that are there now.)
@@ -10866,6 +11747,7 @@ function build(memory = null) {
 	};
 	function setHeat(list) {
 		if (!Array.isArray(list)) throw new Error('heat.set takes a list of points');
+		if (ring.on && list.length > 0) throw new Error('points of heat and the seam (`ring`) do not go together yet');
 		if (list.length > MOST_HEATERS) throw new Error(`at most ${MOST_HEATERS} points of heat`);
 		list.forEach((point, index) => {
 			const x = Number(point.x), y = Number(point.y), radius = Number(point.radius), power = Number(point.power) || 0;
@@ -11549,6 +12431,7 @@ function build(memory = null) {
 	/** Strands as `[{ x, y, length }]` (metres, y up; the root and the strand's length, 0.08 unless said). One that keeps its length keeps its shape, and its root is moved; a new one stands straight up from its root. */
 	function setWeeds(list) {
 		const wanted = Array.isArray(list) ? list.slice(0, MOST_WEEDS) : [];
+		if (ring.on && wanted.length > 0) throw new Error('weeds and the seam (`ring`) do not go together yet');
 		for (let s = 0; s < wanted.length; s += 1) {
 			const { x, y, length = 0.08 } = wanted[s];
 			const segments = Math.max(2, Math.min(WEED_NODES - 1, Math.round(length / WEED_SPACING))), nodes = segments + 1, base = s * WEED_NODES, spacing = length / segments;
@@ -11628,6 +12511,8 @@ function build(memory = null) {
 		}
 		while (remaining > 1e-12) {
 			const [gx, gy] = gravityAt(time);
+			// (Record 91: whether the grid may ride now, and where its seam is to lie.)
+			if (ring.on) tendRing(gx, gy);
 			let fastest = 0;
 			let checksum = 0;
 			for (let p = 0; p < particles.n; p += 1) { const v2 = vx[p] * vx[p] + vy[p] * vy[p]; checksum += v2; if (v2 > fastest) fastest = v2; }
@@ -11672,6 +12557,7 @@ function build(memory = null) {
 			else if (grains.cells > 0 && options.grainSliver && remaining - dt < 0.1 * dt) dt = remaining;
 			if (options.paneFriction > 0) rubOnPanes(dt);
 			step(dt, gx, gy);
+			if (ring.rides) { const along = ring.speed * dt; ring.gone += along; ring.offset += along; ring.offset -= SIZE * Math.floor(ring.offset / SIZE); }
 			lastGx = gx; lastGy = gy;
 			remaining -= dt; time += dt; steps += 1;
 			if (steps > 5000) throw new Error(`failed at t=${time.toFixed(4)} (${steps} steps in one update)`);
@@ -11687,7 +12573,8 @@ function build(memory = null) {
 		if (heat.ambient !== options.ambient) roomChanged();
 		if (options.gasHeat && options.sealed && options.atmosphere > 0 && !bag.on) heat.on = true;
 		// (Heat, once an update: record 38. Each liquid by itself, and then what passes a bag's membrane: record 66.)
-		if (heat.on) {
+		// (Record 90: not in a box with a seam. The points of heat are the box's, and what freezes or boils is no liquid.)
+		if (heat.on && !ring.on) {
 			const before = performance.now();
 			exchangeHeat();
 			if (bag.immersed) { use(1); exchangeHeat(); use(0); }
@@ -11742,6 +12629,16 @@ function build(memory = null) {
 		time = 0; updates = 0;
 		solutes.live.length = 0;
 		shapeWall();
+		// (Record 90.)
+		if (options.ring === true) {
+			if (wall.round) throw new Error('the seam (`ring`) is of the box, not of the round wall');
+			if (options.atmosphere > 0) throw new Error('gas with a pressure and the seam (`ring`) do not go together yet');
+			if (options.liquids.some((name) => LIQUIDS[name].grains)) throw new Error('sand and the seam (`ring`) do not go together yet');
+		}
+		ring.on = options.ring === true; ring.crossed = 0; ring.k.fill(0); shiftRing(Number(options.ringShift) || 0);
+		ring.speed = 0; ring.offset = 0; ring.gone = 0; ring.rides = ring.on && options.ringRides === true && ring.shift === 0;
+		ring.wants = ring.rides; ring.stayedAt = -Infinity; ring.hops = 0; ring.crowded = false; ring.busy.fill(0);
+		net.left = ring.on ? H : 0; net.right = ring.on ? SIZE - H : SIZE;
 		clearWheel();
 		clearSolids();
 		clearGrains();
@@ -11801,13 +12698,23 @@ function build(memory = null) {
 			get exchanges() { return exchanges; }
 		};
 		for (const name of names) Object.defineProperty(state, name, { get: () => view(name), enumerable: true });
+		// (Record 91.) Along a box with a seam the handle takes and gives the box's places for the things in it (blocks, the wheel,
+		// ports, a pull, a colour's place): the grid's are those less `ring.offset`, and a setter may turn the grid. Only the
+		// particles' own arrays (`state`) and `inner` are the grid's.
+		const alongGrid = (spec) => (ring.on && spec !== null && typeof spec === 'object' && spec.x !== undefined && spec.x !== null ? { ...spec, x: Number(spec.x) - ring.offset } : spec);
+		const allAlongGrid = (list) => (ring.on && Array.isArray(list) ? list.map(alongGrid) : list);
+		// (A block or the wheel put nowhere lies in the middle of the box, and a block starts at the speed it is given in the box: the
+		// grid's is that less its own.)
+		const thingAlongGrid = (spec) => (ring.on && spec !== null && typeof spec === 'object' ? { ...spec, x: Number(spec.x ?? CENTRE) - ring.offset, ...(ring.speed !== 0 && !spec.fixed ? { vx: Number(spec.vx ?? 0) - ring.speed } : {}) } : spec);
+		const thingsAlongGrid = (list) => (ring.on && Array.isArray(list) ? list.map(thingAlongGrid) : list);
+		const alongBox = (x) => { const at = x + ring.offset; return at - SIZE * Math.floor(at / SIZE); };
 		return {
 			/** The options, liquids and counters are the box's own: they change when a newer simulation starts. */
 			options, kinds, stats, spent,
 			/** The particles as arrays of their number (`n`): positions, velocities, velocity gradients, liquid, density, viscosity. */
 			state,
 			/** The grids as the last step left them, for checks: faces, cells and the wall's shares. */
-			inner: { U, V, cells, wall, wheel, bag, outer, solids, grains },
+			inner: { U, V, cells, wall, wheel, bag, outer, solids, grains, ring },
 			/**
 			 * Helper threads (see `shareMemory`). `helpers` is how many have joined; `use(count, watch)` lets
 			 * that many work from the next step on, and tells all of them to keep watch between jobs
@@ -11823,8 +12730,34 @@ function build(memory = null) {
 					Atomics.notify(ctl, EPOCH);
 				}
 			},
-			/** The box in metres: its side, a grid cell and the seeded particle spacing. */
-			box: { size: SIZE, cell: H, spacing: SPACING, shape: options.shape },
+			/**
+			 * (Record 90.) The seam of a box whose left and right walls are one (`options.ring`). `rides`: the grid goes along the box with
+			 * the liquid (`options.ringRides`). The particles' places along the box are then the grid's, and `offset` (m, within the box's
+			 * width) is how far the grid has gone: a particle at x lies at x + offset in the box, less the width where that is past it.
+			 * `speed`, `gone`: how fast the grid goes, and how far it has gone in all. `passed`: how many particles have passed the seam
+			 * to the right, less those that passed it to the left. `set(shift)`: how much higher the left side lies (m).
+			 *   (Record 91.) With things in the box (blocks, a wheel, pipes) the grid is also turned along the box by whole cells, so that
+			 * its seam lies where they are not: `hops` counts those turns, and `offset` holds them. The places the handle takes and gives
+			 * for things (a block, the wheel, a port, a pull, where a colour is put) are the box's; the particles' own arrays (`state`) and
+			 * `inner` are the grid's, and a particle at x lies at x + `offset` in the box, less the width where that is past it. A block
+			 * that lies across the picture's edge is given with its middle in the box and corners past the edge. `rides` tells whether
+			 * the grid rides just now. `crowded`: things leave the seam no column to lie in, and stop a cell from it on either side, where
+			 * it lies at `offset` in the box.
+			 */
+			ring: {
+				get on() { return ring.on; }, get rides() { return ring.rides; }, get shift() { return ring.shift; },
+				get offset() { return ring.offset; }, get speed() { return ring.speed; }, get gone() { return ring.gone; }, get passed() { return ring.crossed; },
+				get hops() { return ring.hops; }, get crowded() { return ring.crowded; },
+				set(shift) {
+					live();
+					if (!ring.on) throw new Error('the box has no seam (`ring`)');
+					if (ring.wants && Number(shift) !== 0) throw new Error('a seam that lifts does not ride (`ringRides`)');
+					if (Number(shift) !== 0 && (solids.on || wheel.on || ports.count > 0)) throw new Error('a seam that lifts (`ringShift`) and blocks, a wheel or pipes do not go together yet');
+					shiftRing(Number(shift) || 0);
+				}
+			},
+			/** The box in metres: its side, a grid cell and the seeded particle spacing. (`ring`: its left and right walls are one seam.) */
+			box: { size: SIZE, cell: H, spacing: SPACING, shape: options.shape, ring: options.ring === true },
 			/** Density (kg/m^3) and dynamic viscosity (Pa s) of every liquid the prototype knows. */
 			liquids: LIQUIDS,
 			/** Simulated seconds so far. */
@@ -12011,14 +12944,14 @@ function build(memory = null) {
 			 * one place to another. Beside a bag in the air there is nothing to pump: there every port is the bag's.
 			 */
 			pipes: {
-				set(list) { live(); setPipes(list); },
+				set(list) { live(); setPipes(ring.on && Array.isArray(list) ? list.map((pipe) => (pipe !== null && typeof pipe === 'object' ? { ...pipe, inlets: allAlongGrid(pipe.inlets), outlets: allAlongGrid(pipe.outlets) } : pipe)) : list); },
 				read() {
 					live();
 					return {
 						lost: pipes.lost, made: pipes.made, drained: pipes.drained,
 						pipes: Array.from({ length: pipes.count }, (_, pipe) => ({ flow: pipes.flow[pipe], capacity: pipes.capacity[pipe], push: pipes.push[pipe], held: pipes.length[pipe] })),
 						ports: Array.from({ length: ports.count }, (_, m) => ({
-							inlet: ports.inlet[m] === 1, pipe: ports.pipe[m], bag: ports.bag[m] === 1, up: ports.up[m] === 1, x: ports.x[m], y: ports.y[m], radius: ports.radius[m], spread: ports.spread[m], open: ports.open[m],
+							inlet: ports.inlet[m] === 1, pipe: ports.pipe[m], bag: ports.bag[m] === 1, up: ports.up[m] === 1, x: ring.on ? alongBox(ports.x[m]) : ports.x[m], y: ports.y[m], radius: ports.radius[m], spread: ports.spread[m], open: ports.open[m],
 							// Whether the port has no cell to work on: a bag lies over it (record 34), or it lies outside the wall.
 							resting: ports.cellCount[m] === 0,
 							// Record 63: 1 while an inlet of the liquid around holds a bag's membrane, 2 while an outlet pushes it off.
@@ -12058,12 +12991,12 @@ function build(memory = null) {
 			 * there is the bearing's whole rate, `load` included.
 			 */
 			wheel: {
-				set(spec) { live(); setWheel(spec); },
+				set(spec) { live(); setWheel(ring.on && spec !== null && typeof spec === 'object' ? { ...spec, x: Number(spec.x ?? CENTRE) - ring.offset } : spec); },
 				read() {
 					live();
 					if (!wheel.on) return null;
 					return {
-						x: wheel.x, y: wheel.y, radius: wheel.radius, hub: wheel.hub, paddles: wheel.count, thickness: 2 * wheel.half,
+						x: ring.on ? alongBox(wheel.x) : wheel.x, y: wheel.y, radius: wheel.radius, hub: wheel.hub, paddles: wheel.count, thickness: 2 * wheel.half,
 						drive: wheel.free ? 'free' : 'motor', cos: wheel.cos, sin: wheel.sin, speed: wheel.speed, turned: wheel.turned,
 						torque: wheel.torque, struck: wheel.struck, inertia: wheel.inertia, density: wheel.density, friction: wheel.friction, load: wheel.load
 					};
@@ -12153,10 +13086,10 @@ function build(memory = null) {
 			 * (`bind`) are refused while there is a bag.
 			 */
 			solids: {
-				set(list, joints) { live(); beside(() => setSolids(list, joints)); if (bag.on) forgetBlockPlaces(); },
-				join(list) { live(); beside(() => joinSolids(list)); },
+				set(list, joints) { live(); beside(() => setSolids(thingsAlongGrid(list), allAlongGrid(joints))); if (bag.on) forgetBlockPlaces(); },
+				join(list) { live(); beside(() => { joinSolids(allAlongGrid(list)); }); },
 				strand(spec) { return strandOf(spec); },
-				add(spec) { live(); const place = beside(() => addSolid(spec)); if (bag.on) forgetBlockPlaces(); return place; },
+				add(spec) { live(); const place = beside(() => addSolid(thingAlongGrid(spec))); if (bag.on) forgetBlockPlaces(); return place; },
 				remove(place) { live(); beside(() => removeSolid(place)); if (bag.on) forgetBlockPlaces(); },
 				/**
 				 * Lumps (record 77): `bind(list, { fixed })` makes one block of the particles whose places `list` holds — the convex
@@ -12197,8 +13130,18 @@ function build(memory = null) {
 				 */
 				weld(a, b) { live(); return beside(() => weldSolids(a, b)); },
 				unweld(place, other) { live(); return beside(() => unweldSolids(place, other)); },
-				pull(place, to) { live(); pullSolid(place, to); },
-				read() { live(); return beside(() => readSolids()); }
+				pull(place, to) { live(); pullSolid(place, ring.on && to !== null && typeof to === 'object' ? { ...alongGrid(to), ...(to.at ? { at: alongGrid(to.at) } : {}) } : to); },
+				read() {
+					live();
+					const read = beside(() => readSolids());
+					// (Record 91: a block's middle within the box's width, and its corners with it: a block across the picture's edge has corners past it. Its speed is the box's.)
+					if (ring.on && read) {
+						for (const block of read.blocks) { const by = alongBox(block.x) - block.x; block.x += by; for (const corner of block.corners) corner[0] += by; if (!block.fixed) block.vx += ring.speed; }
+						for (const joint of read.joints) joint.x = alongBox(joint.x);
+						for (const touch of read.touching) touch.x = alongBox(touch.x);
+					}
+					return read;
+				}
 			},
 			/**
 			 * Grains (record 70; see `grains` in `build`): sand is one of the liquids (`liquids: ['sand']`, a pipe's `source`). `read()` gives the

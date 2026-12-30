@@ -1,7 +1,7 @@
 // Checks the prototype (mac-apic.mjs) for the liquids themselves: stirred liquids that come back to layers, a thick liquid that lets go of
 // the lid, and water that comes to rest without rubbing on anything (ledger record 83); and soap, with which oil and water stay mixed
-// (ledger record 89). The sections go on from the numbers of check-solver.mjs, check-matter.mjs, check-bag.mjs and check-gas.mjs, which
-// check the rest of the solver.
+// (ledger record 89); and the panes, which rub every liquid the harder the thicker it is (ledger record 90). The sections go on from the
+// numbers of check-solver.mjs, check-matter.mjs, check-bag.mjs, check-gas.mjs and check-ring.mjs, which check the rest of the solver.
 // Run it after changing the solver:
 //
 //   node scripts/implicit-pressure/check-liquid.mjs
@@ -356,6 +356,48 @@ const WHEEL = { x: 0.13, y: 0.128, radius: 0.03 };
 		const again = firstDifference(had, never, hard(2), 60);
 		check('soap taken out with everything dissolved leaves nothing in the cells: put in again, it works as a box\'s first', atRest < 0 && shaken < 0 && again < 0,
 			atRest >= 0 ? `at rest with soap: differs at update ${atRest}` : shaken >= 0 ? `shaken after it was taken out: differs at update ${shaken}` : again >= 0 ? `with soap again: differs at update ${again}` : '');
+	}
+}
+
+// 34. The panes rub every liquid (record 90; `paneViscosity`). Until then water alone rubbed on them (record 81): a thick liquid came to
+// rest by its viscosity. Oil did so slowly, and in a box whose walls are one seam nothing held oil or syrup at all (check-ring.mjs).
+// With `paneViscosity` a liquid rubs at paneFriction x (1 + viscosity / paneViscosity); water, which has none here, as it did.
+{
+	const run = (simulation, updates, pull = down) => { let most = 0; for (let update = 0; update < updates; update += 1) most = Math.max(most, simulation.update(pull)); return most; };
+	const PAGE = { paneFriction: 0.5, surfaceLeast: 0.000001, solidsSkin: false, viscosityWithPull: true, volumeCalm: true };
+	{
+		// Water has no viscosity in this model, and sand does not rub: a box of the two computes what it did.
+		const at = [];
+		for (const liquids of [['water'], ['water', 'sand']]) {
+			const one = await load('./mac-apic.mjs', 'pane-a'), other = await load('./mac-apic.mjs', 'pane-b');
+			at.push(firstDifference(one.createSimulation({ ...PAGE, liquids, fill: 0.6 }), other.createSimulation({ ...PAGE, liquids, fill: 0.6, paneViscosity: 0.4 }), shake(1, 2), 120));
+		}
+		check('`paneViscosity` changes no bit of a box of water, or of water and sand', at.every((update) => update < 0), at.map((update, k) => `${k === 0 ? 'water' : 'water and sand'}: ${update < 0 ? 'the same' : `differs at update ${update}`}`).join('; '));
+	}
+	{
+		// A block of oil let go at a wall sways from side to side for a long time; rubbed by the panes it comes to rest.
+		const sway = [];
+		for (const paneViscosity of [0, 0.4]) {
+			const simulation = solver.createSimulation({ ...PAGE, liquids: ['oil'], scenario: 'column', paneViscosity });
+			run(simulation, 768);
+			sway.push(speeds(simulation).rms);
+		}
+		check('a block of oil let go in a box with walls: it sways on for seconds as it was, and comes to rest where the panes rub it', sway[0] > 40 && sway[1] < 10, `after 6.4 s: ${sway[0].toFixed(0)} mm/s as it was, ${sway[1].toFixed(1)} mm/s with paneViscosity 0.4`);
+	}
+	{
+		// Three liquids seeded upside down turn over: the syrup comes down later where the panes hold it, and the layers are the same in the end.
+		const heights = [];
+		for (const paneViscosity of [0, 0.4]) {
+			const simulation = solver.createSimulation({ ...PAGE, liquids: ['oil', 'water', 'syrup'], fill: 0.7, arrangement: 'inverted', paneViscosity }), s = simulation.state;
+			const mean = () => { const sum = simulation.kinds.map(() => [0, 0]); for (let p = 0; p < s.n; p += 1) { sum[s.kind[p]][0] += s.y[p]; sum[s.kind[p]][1] += 1; } return Object.fromEntries(simulation.kinds.map((kind, k) => [kind.name, (1000 * sum[k][0]) / sum[k][1]])); };
+			run(simulation, 240); const early = mean();
+			run(simulation, 480); const late = mean();
+			heights.push({ early, late, unconverged: simulation.stats.unconverged });
+		}
+		const [was, held] = heights;
+		check('three liquids seeded upside down turn over into the same layers: the syrup comes down later where the panes hold it',
+			held.early.syrup > was.early.syrup + 10 && Math.abs(held.late.syrup - was.late.syrup) < 2 && Math.abs(held.late.oil - was.late.oil) < 2 && held.late.syrup < 30 && held.late.oil > 105 && held.unconverged === 0,
+			`the syrup's mean height after 2 s: ${was.early.syrup.toFixed(0)} mm as it was, ${held.early.syrup.toFixed(0)} with paneViscosity 0.4; after 6 s: ${was.late.syrup.toFixed(0)} and ${held.late.syrup.toFixed(0)} (oil ${was.late.oil.toFixed(0)} and ${held.late.oil.toFixed(0)})`);
 	}
 }
 

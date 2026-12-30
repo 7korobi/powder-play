@@ -199,6 +199,11 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 .figures dd { margin: 0; font-family: var(--font-figures); font-variant-numeric: tabular-nums; text-align: right; }
 
 .frame.round canvas { border-radius: 50%; }
+/* A box whose left and right walls are one seam (record 90): a dotted line along either. What still waits in it keeps its marks off the picture (record 91: blocks, a wheel, pipes and a strand go in). */
+.frame.ring::before { content: ''; position: absolute; inset: 0 -1px; border-left: 3px dotted var(--accent); border-right: 3px dotted var(--accent); pointer-events: none; z-index: 2; }
+.frame.ring .ports .pin.heater, .frame.ring .ports .pin.cooler, .frame.ring .ports .stem, .frame.ring .ports .root, .frame.ring .ports .bag { visibility: hidden; }
+.group.waits > :not(legend) { opacity: 0.4; }
+.group.waits > legend::after { content: '（左右が繋がる箱では休み）'; font-weight: 400; color: var(--muted); }
 /* The lid (record 51): with a gas that has a pressure, a bar along the upper wall while the box is sealed, and the two ends of one while it is open. */
 .frame.lid-shut::after, .frame.lid-open::after { content: ''; position: absolute; top: -1px; left: 14%; right: 14%; height: 5px; border-radius: 3px; pointer-events: none; }
 .frame.lid-shut::after { background: var(--accent); }
@@ -252,7 +257,7 @@ input[type='range'] { width: 100%; margin: 0; accent-color: var(--accent); }
 .ports .block[hidden] { display: none; }
 .ports .block.light { fill: #d9b98a; }
 .ports .block.heavy { fill: #8f97a3; }
-.ports .block.fixed { fill: #5b6370; }
+.ports .block.fixed { fill: #5b6370; cursor: default; }
 /* (Record 80: bluer and less see-through than it was. The dark behind a block made the ice between its grains look grey.) */
 .ports .block.lump { fill: rgba(186, 219, 244, 0.9); stroke: rgba(245, 251, 255, 0.95); stroke-width: 1.2px; }
 /* (Record 80.) A lump of sand: sand, a shade darker than the loose, with a dark edge. Seams: where two blocks are held together. */
@@ -645,6 +650,7 @@ canvas.adding, canvas.tooling { cursor: crosshair; }
 			<fieldset class="group">
 				<legend>塊</legend>
 				<p>かたい塊です。軽いものは浮き、重いものは沈みます。塊どうしや壁とはぶつかって止まり、積み重なります。指でつまむと動かせます。数・重さ・形を選び直すと、上から置き直します。水車・円い容器があるあいだは、置かれません。ゴム袋とは、押し合います（袋に重なる所から始まる塊は、休みます）。</p>
+				<p>重さを「固定」にすると、動かない塊になります（障害物の見本です。指では動きません。板は、箱の中央へ向かって下がります）。「かき混ぜ棒」を「あり」にすると、右の壁ぎわに細い板が 1 本入ります。指でつまんで、かき混ぜます。</p>\n\t\t\t\t<p>「指で描いて置く」を押して、絵の上を指で囲むと、その形の塊が置かれます（へこみは埋まります。角は 12 まで。線を引くと、幅 12 mm の板になります）。重さは、いま選んでいるものです。もう一度押すと、指は「つまむ」に戻ります。</p>
 				<p>「気体」を「入」にした箱にも置けます。塊は、気体の圧力も受けます。形の「コップ」では、はじめの 2 つが、逆さのコップになります（ふたと 2 枚の壁を、くっつけてあります。ひっくり返らないように、ふたを軽く、壁を重くしてあります。全体の重さは、選んだ重さです）。気体が「入」なら、コップは空気を閉じ込めます。軽いコップは、その空気に乗って高く浮き、重いコップは、空気を連れて沈みます。気体が「切」だと、コップの中まで液体が上がります。ふたを閉めた箱に塊を置くと、塊のぶんだけ空気が押されて、圧力が上がります。</p>
 				<p class="hint" id="block-now" hidden></p>
 				<div class="field">
@@ -658,6 +664,14 @@ canvas.adding, canvas.tooling { cursor: crosshair; }
 				<div class="field">
 					<span class="label" id="block-shape-label">形</span>
 					<div class="segments" id="block-shape" role="radiogroup" aria-labelledby="block-shape-label"></div>
+				</div>
+				<div class="field">
+					<span class="label" id="block-rod-label">かき混ぜ棒</span>
+					<div class="segments" id="block-rod" role="radiogroup" aria-labelledby="block-rod-label"></div>
+				</div>
+				<div class="row">
+					<button type="button" id="block-draw" aria-pressed="false">指で描いて置く</button>
+					<button type="button" id="block-undraw" disabled>描いた塊を消す</button>
 				</div>
 			</fieldset>
 
@@ -773,6 +787,7 @@ canvas.adding, canvas.tooling { cursor: crosshair; }
 					<div class="segments" id="liquids" data-columns="2" role="radiogroup" aria-labelledby="liquids-label"></div>
 				</div>
 				<p class="hint">砂は、山になって止まります。水の中でも沈んで積もり、強く揺すると流れ出します。蛇口からも注げます。砂があるあいだ、容器は四角になり、ゴム袋と気圧は休みます。</p>
+				<p class="hint" id="ring-hint">「左右が繋がる」は、果てのない箱です。左の壁（点線）から出た液体は、右の壁から入ってきます。傾けると、止める壁がないので川になり、窓ガラスとの摩擦とつり合う速さで回り続けます。塊・ひも・水車・入口と出口も置けて、点線を越えられます（指でつまんで越えさせることもできます）。物でいっぱいになって点線の場所が空けられないときは、点線の手前（5 mm）で物だけが止まり、液は通ります。空気と熱・気体・海藻・粒のかたまり・ゴム袋・洗剤は、まだ休みます。色と砂糖は、液体と一緒に回ります。</p>
 			</fieldset>
 
 			<fieldset class="group">
@@ -790,7 +805,7 @@ canvas.adding, canvas.tooling { cursor: crosshair; }
 				<div class="field">
 					<span class="label" id="pane-friction-label">水の落ち着き <span class="unit">毎秒</span></span>
 					<div class="segments" id="pane-friction" role="radiogroup" aria-labelledby="pane-friction-label"></div>
-					<p>水が、水槽の前後のガラスにこすれて勢いを失う割合です。「ふつう」（毎秒 0.5）では、強く揺すった水が 15 秒ほどで静まり、「はやく」ではその半分です。「なし」では、強く揺すった水の大きな揺れが、いつまでも残ります（1 mm ほどの小さな揺れは、1 分ほどで消えます）。油とシロップは、自分の粘りで静まります。計測の場面は、前の版と比べられるように、こすれなしで測ります。</p>
+					<p>水が、水槽の前後のガラスにこすれて勢いを失う割合です。粘る液体ほど強くこすれます（油は水の 2 倍、シロップは約 40 倍）。「ふつう」（毎秒 0.5）では、強く揺すった水が 15 秒ほどで静まり、「はやく」ではその半分です。「なし」では、強く揺すった水の大きな揺れが、いつまでも残ります（1 mm ほどの小さな揺れは、1 分ほどで消えます）。油とシロップは、自分の粘りで静まります。計測の場面は、前の版と比べられるように、こすれなしで測ります。</p>
 				</div>
 				<div class="field">
 					<span class="label" id="slip-label">小さな粒の浮き沈み <span class="unit">秒</span></span>
@@ -863,6 +878,7 @@ canvas.adding, canvas.tooling { cursor: crosshair; }
 					<dt>圧力の反復</dt><dd id="iterations">–</dd>
 					<dt>純度</dt><dd id="purity">–</dd>
 					<dt>液体の速さ</dt><dd id="rms">–</dd>
+					<dt>箱を回る流れ</dt><dd id="stream">–</dd>
 					<dt>表示</dt><dd id="display">–</dd>
 					<dt>更新の合間</dt><dd id="waiting">–</dd>
 					<dt>スレッド</dt><dd id="threads">–</dd>
@@ -1241,6 +1257,10 @@ function engine(createSimulation, send) {
 	let immersedBag = false;
 	/** Whether the scene takes sand (record 70): the box, without a bag and without an atmosphere. */
 	let sandFits = true;
+	// (Record 90: 「左右が繋がる」. A box whose left and right walls are one seam holds liquids alone: what the page has put in the box waits while a scene has one.)
+	let ringing = false;
+	/** (Record 90.) The viscosity at which the panes rub a liquid twice as hard as they rub water: every liquid of the page's boxes rubs on them, oil twice as hard as water and syrup 38.5 times. */
+	const PANE_VISCOSITY = 0.4;
 	// A port the page has put in the bag (`bag` on a port of its pipes, record 34) sits at the middle of the bag as the tank's does.
 	// A pump with such a port fills against the pressure the tank's pump fills against, and runs no faster than this (m^2/s).
 	const BAG_FLOW_MOST = 0.002;
@@ -1387,7 +1407,7 @@ function engine(createSimulation, send) {
 		// (Record 83: and the two things that put stirred liquids right. The pull of the step is reckoned together with the viscosity
 		// (`viscosityWithPull`: syrup lets go of the lid when the box is turned back), and the correction of the volume feeds no swing
 		// (`volumeCalm`: with the rubbing at none, a small sway dies in about a minute). A scene of the measurement has neither.)
-		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, freezing: scene.freezing ?? tuning.freezing, lumpBreak: scene.lumpBreak ?? tuning.lumpBreak, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, ambient: scene.ambient ?? tuning.ambient, membraneHeat: scene.membraneHeat ?? tuning.membraneHeat, steamEscapes: scene.steamEscapes ?? tuning.steamEscapes, lowBoil: scene.lowBoil ?? tuning.lowBoil, gasHeat: scene.gasHeat ?? tuning.gasHeat, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale, paneFriction: scene.paneFriction ?? tuning.paneFriction ?? 0.5, surfaceLeast: scene.surfaceLeast ?? 0.000001, solidsSkin: scene.solidsSkin ?? false, viscosityWithPull: scene.viscosityWithPull ?? true, volumeCalm: scene.volumeCalm ?? true });
+		const made = createSimulation({ ...scene, air: scene.air ?? tuning.air, expansion: scene.expansion ?? tuning.expansion, boiling: scene.boiling ?? tuning.boiling, freezing: scene.freezing ?? tuning.freezing, lumpBreak: scene.lumpBreak ?? tuning.lumpBreak, atmosphere: scene.atmosphere ?? tuning.atmosphere, sealed: scene.sealed ?? tuning.sealed, walls: scene.walls ?? tuning.walls, airBubble: scene.airBubble ?? tuning.airBubble, ambient: scene.ambient ?? tuning.ambient, membraneHeat: scene.membraneHeat ?? tuning.membraneHeat, steamEscapes: scene.steamEscapes ?? tuning.steamEscapes, lowBoil: scene.lowBoil ?? tuning.lowBoil, gasHeat: scene.gasHeat ?? tuning.gasHeat, viscosity: { water: tuning.waterViscosity }, viscosityScale: tuning.viscosityScale, paneFriction: scene.paneFriction ?? tuning.paneFriction ?? 0.5, paneViscosity: scene.paneViscosity ?? PANE_VISCOSITY, surfaceLeast: scene.surfaceLeast ?? 0.000001, solidsSkin: scene.solidsSkin ?? false, viscosityWithPull: scene.viscosityWithPull ?? true, volumeCalm: scene.volumeCalm ?? true });
 		applyTuning(made);
 		// (Not with a bag: the solver rests them then.)
 		if (!bagOf && weedsOf.length > 0) made.weeds.set(weedsOf);
@@ -1510,7 +1530,9 @@ function engine(createSimulation, send) {
 			for (let p = 0; p < n; p += 1) {
 				const much = a[p] * b[p];
 				if (!(much > 0.004)) continue;
-				const i = Math.min(across - 1, Math.max(0, Math.floor(x[p] / size))), j = Math.min(across - 1, Math.max(0, Math.floor(y[p] / size)));
+				// (Record 91: a particle's place in the box, not on the grid.)
+				const along = of.ring.on ? (x[p] + of.ring.offset) % of.box.size : x[p];
+				const i = Math.min(across - 1, Math.max(0, Math.floor(along / size))), j = Math.min(across - 1, Math.max(0, Math.floor(y[p] / size)));
 				cool[j * across + i] += much;
 				shines = true;
 			}
@@ -1654,12 +1676,16 @@ function engine(createSimulation, send) {
 		const { solutes } = simulation;
 		if (clear) { solutes.clear(); return; }
 		// (Record 89: soap in all the liquid that dissolves it, five times what holds oil. It goes in with what is there already.)
-		if (preset === 'soap') { solutes.set('soap', 0.1); return; }
+		// (Record 90: soap waits in a box with a seam. What holds oil in soapy water is not reckoned across the seam yet.)
+		if (preset === 'soap') { if (!ringing) solutes.set('soap', 0.1); return; }
+		if (ringing && name === 'soap') return;
+		// (Record 91: the solver takes the box's places, also where the box has a seam and its grid lies somewhere along it.)
+		const put = (what, amount, where) => solutes.set(what, amount, where);
 		if (preset) {
 			solutes.clear();
-			if (preset === 'halves') { solutes.set('yellow', 1, { x1: 0.1 }); solutes.set('cyan', 1, { x0: 0.1 }); }
-			else if (preset === 'acidbase') { solutes.set('acid', 1, { x1: 0.1 }); solutes.set('base', 1, { x0: 0.1 }); }
-			else if (preset === 'glow') { solutes.set('glowA', 1, { x1: 0.1 }); solutes.set('glowB', 1, { x0: 0.1 }); }
+			if (preset === 'halves') { put('yellow', 1, { x1: 0.1 }); put('cyan', 1, { x0: 0.1 }); }
+			else if (preset === 'acidbase') { put('acid', 1, { x1: 0.1 }); put('base', 1, { x0: 0.1 }); }
+			else if (preset === 'glow') { put('glowA', 1, { x1: 0.1 }); put('glowB', 1, { x0: 0.1 }); }
 			else if (preset === 'sugar') {
 				// The upper half, by count, of the water (of the syrup, where there is none): sugared, and dyed so that it can be
 				// watched going down through the rest. (On syrup it would hardly move: as heavy, and both are thick.)
@@ -1674,8 +1700,8 @@ function engine(createSimulation, send) {
 			return;
 		}
 		// ('none': what is there goes, at that place.)
-		if (name === 'none') for (const held of Object.keys(solutes.read())) solutes.set(held, 0, at);
-		else solutes.set(name, 1, at);
+		if (name === 'none') for (const held of Object.keys(solutes.read())) put(held, 0, at);
+		else put(name, 1, at);
 	}
 
 	/** The mist as it was last told, and of which box (record 61). */
@@ -1685,7 +1711,11 @@ function engine(createSimulation, send) {
 	function frame(of = simulation) {
 		const { n, x, y } = of.state;
 		const positions = new Float32Array(2 * n);
-		for (let p = 0; p < n; p += 1) { positions[2 * p] = x[p]; positions[2 * p + 1] = y[p]; }
+		// (Records 90 and 91: in a box with a seam the particles' places along it are the grid's, and the grid lies `ring.offset` along the box.
+		// It does so whether it rides the stream or stays: with things in the box it is turned along the box now and then.)
+		const ride = of.ring.on ? of.ring.offset : 0, width = of.box.size;
+		if (ride === 0) for (let p = 0; p < n; p += 1) { positions[2 * p] = x[p]; positions[2 * p + 1] = y[p]; }
+		else for (let p = 0; p < n; p += 1) { const along = x[p] + ride; positions[2 * p] = along < width ? along : along - width; positions[2 * p + 1] = y[p]; }
 		const message = { type: 'frame', time: of.time, positions, gravity: [pull[0] / G, pull[1] / G] };
 		// Heat (records 38 and 39): every particle's temperature in half degrees Celsius, once a point has warmed or cooled the box.
 		if (of.heat.on) {
@@ -1729,6 +1759,8 @@ function engine(createSimulation, send) {
 			const seams = new Map();
 			for (const joint of solid.joints) if (joint.weld) { const key = joint.a * 32 + joint.b; if (!seams.has(key)) seams.set(key, []); seams.get(key).push(joint.x, joint.y); }
 			if (seams.size > 0) message.welds = Float32Array.from([...seams.values()].filter((pins) => pins.length === 4).flat());
+			// (Record 91: in a box with a seam the two pins of a pair may come from either side of the line: the second is taken the short way from the first.)
+			if (of.ring.on && message.welds) for (let k = 0; k < message.welds.length; k += 4) message.welds[k + 2] -= of.box.size * Math.round((message.welds[k + 2] - message.welds[k]) / of.box.size);
 		}
 		// (Record 86: the blocks and the strand that wait because they would start on a bag.)
 		if (of === simulation && (rested.blocks > 0 || rested.strand)) message.rested = { ...rested };
@@ -1797,15 +1829,22 @@ function engine(createSimulation, send) {
 		const bagOf = sandy ? null : several ? { ...several[0], tank: 0, others: several.slice(1) } : scene.bag ?? null;
 		if (bagOf?.way) tanking = { way: bagOf.way, flow: bagOf.flow > 0 ? bagOf.flow : tanking.flow };
 		sandFits = sandy || (!bagOf && (scene.shape ?? 'box') === 'box' && !(tuning.atmosphere > 0));
+		// (Records 90 and 91: 「左右が繋がる」, the shape `ring`. The left and the right wall are one seam, and the grid rides the stream. Such a
+		// box holds liquids, and blocks, a strand, a wheel and pipes with them: sand and a bag take a box with walls, as they take it from the
+		// round wall; the gas, the weeds, the points of heat and lumps wait, and nothing boils or freezes.)
+		const ringed = !sandy && !bagOf && scene.shape === 'ring';
 		try {
-			simulation = build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf || sandy ? 'box' : scene.shape ?? 'box', ...(sandy ? { atmosphere: 0 } : {}) }, pipesNow(Boolean(bagOf?.immersed), Boolean(bagOf?.gas)), wheeling, bagOf, heating, weeding, blocking, stranding);
+			simulation = ringed
+				? build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: scene.fill, shape: 'box', ring: true, ringRides: true, atmosphere: 0, boiling: false, freezing: false }, pipesNow(false, false), wheeling, null, [], [], blocking, stranding)
+				: build({ liquids: scene.liquids, arrangement: scene.arrangement, fill: bagOf && !bagOf.immersed ? 0 : scene.fill, shape: bagOf || sandy || scene.shape === 'ring' ? 'box' : scene.shape ?? 'box', ...(sandy ? { atmosphere: 0 } : {}) }, pipesNow(Boolean(bagOf?.immersed), Boolean(bagOf?.gas)), wheeling, bagOf, heating, weeding, blocking, stranding);
 		} catch (error) {
 			// What the solver refuses is reported, not thrown: the page tells it and waits for another scene.
-			simulation = null; bagged = false; tanked = false; gasBag = false; immersedBag = false; crowded = false; failed = true;
+			simulation = null; bagged = false; tanked = false; gasBag = false; immersedBag = false; crowded = false; ringing = false; failed = true;
 			send({ type: 'failed', message: String(error?.message ?? error) });
 			return;
 		}
 		bagged = Boolean(bagOf); tanked = bagged && bagOf.tank > 0; gasBag = bagged && Boolean(bagOf.gas); immersedBag = bagged && Boolean(bagOf.immersed); crowded = Boolean(bagOf?.others);
+		ringing = ringed;
 		failed = false;
 		owed = 0; last = performance.now();
 		clock = 0; shakePhase = 0; shakeFresh = true; turn = 0; turnFresh = true;
@@ -2010,13 +2049,17 @@ function engine(createSimulation, send) {
 			stepTotal += stepCounts[index];
 			if (stepCounts[index] > stepMost) stepMost = stepCounts[index];
 		}
-		for (let p = 0; p < state.n; p += 1) speed2 += state.vx[p] * state.vx[p] + state.vy[p] * state.vy[p];
+		// (Record 90: the grid's own speed with the particles', where the grid rides; and how fast the liquid of a box with a seam goes round it.)
+		const riding = simulation.ring.rides ? simulation.ring.speed : 0;
+		let streamed = 0;
+		for (let p = 0; p < state.n; p += 1) { const along = state.vx[p] + riding; speed2 += along * along + state.vy[p] * state.vy[p]; streamed += along; }
 		const previous = mark;
 		mark = { wall: now, time: simulation.time, steps: stats.steps, iterations: stats.iterations };
 		const steps = previous ? stats.steps - previous.steps : 0;
 		send({
 			type: 'report',
 			time: simulation.time,
+			stream: simulation.ring.on && state.n > 0 ? streamed / state.n : null,
 			update: kept > 0 ? { mean: total / kept, median: sorted[kept >> 1], p95: sorted[Math.min(kept - 1, Math.floor(kept * 0.95))] } : null,
 			steps: kept > 0 ? { mean: stepTotal / kept, most: stepMost } : null,
 			iterations: steps > 0 ? (stats.iterations - previous.iterations) / steps : null,
@@ -2133,7 +2176,7 @@ function engine(createSimulation, send) {
 		}
 		else if (message.type === 'heat') {
 			heating = message.heat;
-			if (simulation && !failed) {
+			if (simulation && !failed && !ringing) {
 				try { simulation.heat.set(heatAt(simulation, heating, immersedBag && !gasBag)); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
 			}
 		}
@@ -2162,9 +2205,24 @@ function engine(createSimulation, send) {
 				frame();
 			}
 		}
+		else if (message.type === 'draw-block') {
+			// (Record 92.) A block drawn by a finger: put where it was drawn, into the box that runs. It is one of the blocks from now on.
+			let said = null;
+			if (simulation && !bench && !failed) {
+				try {
+					if (!takesBlocks(simulation)) said = '水車・円い容器があるあいだは、塊を置けません。';
+					else if ((simulation.solids.read()?.blocks.length ?? 0) >= 20) said = '塊は、これ以上置けません。';
+					else simulation.solids.add(message.block);
+				} catch (error) { said = onBag(error) ? '袋に重なる所には置けません。' : String(error?.message ?? error); }
+			}
+			blocking = [...blocking, message.block];
+			if (said) send({ type: 'said', text: said });
+			// Shown at once, also while the simulation is paused.
+			if (simulation && !bench && !failed) frame();
+		}
 		else if (message.type === 'lump') {
 			// A tool for lumps under a finger (record 80). `quiet`: the finger is moving on, and says nothing where nothing is.
-			if (simulation && !bench && !failed) {
+			if (simulation && !bench && !failed && !ringing) {
 				let said = null;
 				try { said = message.act === 'bind' ? bindAt(message.x, message.y) : message.act === 'split' ? splitAt(message.x, message.y, message.x1 ?? message.x, message.y1 ?? message.y) : crushAt(message.x, message.y); } catch (error) { said = whyNot(error); }
 				if (said && !message.quiet) send({ type: 'said', text: said });
@@ -2180,7 +2238,7 @@ function engine(createSimulation, send) {
 		}
 		else if (message.type === 'weeds') {
 			weeding = message.weeds ?? [];
-			if (simulation && !bench && !failed && !bagged) {
+			if (simulation && !bench && !failed && !bagged && !ringing) {
 				try { simulation.weeds.set(weeding); } catch (error) { failed = true; send({ type: 'failed', message: String(error?.message ?? error) }); return; }
 				// Shown at once, also while the simulation is paused.
 				frame();
@@ -2215,6 +2273,8 @@ uniform float u_area;
 // 1 inside the round wall (the largest circle in the box), and the unit vector along gravity (zero without gravity).
 uniform float u_round;
 uniform vec2 u_down;
+// 1 where the left and the right wall are one seam (record 90): the image across such a wall is the particle itself, a box's width on.
+uniform float u_ring;
 out vec2 v_offset;
 flat out vec4 v_weights;
 const float PI = 3.14159265358979;
@@ -2237,7 +2297,7 @@ void main() {
 		return;
 	}
 	vec2 center = vec2(
-		mirrorX ? 2.0 * nearest.x - a_position.x : a_position.x,
+		mirrorX ? (u_ring > 0.5 ? a_position.x + (nearest.x < 0.5 * u_size ? u_size : -u_size) : 2.0 * nearest.x - a_position.x) : a_position.x,
 		mirrorY ? 2.0 * nearest.y - a_position.y : a_position.y
 	);
 	if (u_round > 0.5) {
@@ -2621,6 +2681,8 @@ function createRenderer(canvas) {
 			walled = Boolean(shape) && pen !== null;
 			if (!walled) return;
 			const scale = WALLS_ACROSS / box.size, { wheel, bag, blocks } = shape;
+			// (Record 91: in a box with a seam what lies across the line is wall on both sides of the picture. What falls outside is not drawn.)
+			const asides = shape.ring ? [-box.size, 0, box.size] : [0];
 			pen.globalCompositeOperation = 'source-over';
 			pen.fillStyle = '#000';
 			pen.fillRect(0, 0, WALLS_ACROSS, WALLS_ACROSS);
@@ -2643,25 +2705,28 @@ function createRenderer(canvas) {
 			if (wheel) {
 				const turned = Math.atan2(wheel.sin, wheel.cos);
 				pen.lineWidth = (wheel.thickness + 0.006) * scale;
-				pen.beginPath();
-				for (let k = 0; k < wheel.paddles; k += 1) {
-					const angle = turned + (2 * Math.PI * k) / wheel.paddles;
-					pen.moveTo((wheel.x + wheel.hub * Math.cos(angle)) * scale, (wheel.y + wheel.hub * Math.sin(angle)) * scale);
-					pen.lineTo((wheel.x + wheel.radius * Math.cos(angle)) * scale, (wheel.y + wheel.radius * Math.sin(angle)) * scale);
-				}
-				pen.stroke();
-				pen.beginPath();
-				pen.arc(wheel.x * scale, wheel.y * scale, (wheel.hub + 0.003) * scale, 0, 2 * Math.PI);
 				pen.fillStyle = '#f00';
-				pen.fill();
+				for (const aside of asides) {
+					const axle = wheel.x + aside;
+					pen.beginPath();
+					for (let k = 0; k < wheel.paddles; k += 1) {
+						const angle = turned + (2 * Math.PI * k) / wheel.paddles;
+						pen.moveTo((axle + wheel.hub * Math.cos(angle)) * scale, (wheel.y + wheel.hub * Math.sin(angle)) * scale);
+						pen.lineTo((axle + wheel.radius * Math.cos(angle)) * scale, (wheel.y + wheel.radius * Math.sin(angle)) * scale);
+					}
+					pen.stroke();
+					pen.beginPath();
+					pen.arc(axle * scale, wheel.y * scale, (wheel.hub + 0.003) * scale, 0, 2 * Math.PI);
+					pen.fill();
+				}
 			}
 			if (blocks) {
 				// (Record 69.) A block is wall all through, and the liquid's picture comes up to it as to a paddle.
 				pen.fillStyle = '#f00';
 				pen.lineWidth = 0.006 * scale;
-				for (const block of blocks) {
+				for (const block of blocks) for (const aside of asides) {
 					pen.beginPath();
-					for (let k = 0; k < block.corners.length; k += 2) pen[k === 0 ? 'moveTo' : 'lineTo'](block.corners[k] * scale, block.corners[k + 1] * scale);
+					for (let k = 0; k < block.corners.length; k += 2) pen[k === 0 ? 'moveTo' : 'lineTo']((block.corners[k] + aside) * scale, block.corners[k + 1] * scale);
 					pen.closePath();
 					pen.fill();
 					pen.stroke();
@@ -2715,6 +2780,7 @@ function createRenderer(canvas) {
 				gl.uniform1f(gl.getUniformLocation(splat, 'u_kernel'), 2 * box.spacing);
 				gl.uniform1f(gl.getUniformLocation(splat, 'u_area'), box.spacing * box.spacing);
 				gl.uniform1f(gl.getUniformLocation(splat, 'u_round'), box.shape === 'circle' ? 1 : 0);
+				gl.uniform1f(gl.getUniformLocation(splat, 'u_ring'), box.ring === true ? 1 : 0);
 				const pulling = Math.hypot(down[0], down[1]);
 				gl.uniform2f(gl.getUniformLocation(splat, 'u_down'), pulling > 0 ? down[0] / pulling : 0, pulling > 0 ? down[1] / pulling : 0);
 				gl.bindVertexArray(splatSquares);
@@ -2933,7 +2999,9 @@ const tuning = { viscosityScale: 1, waterViscosity: 0, paneFriction: 0.5, driftS
 // the size of a bubble of blown air and the box's own temperature change while the box runs. Not with a bag in the box: the solver leaves it out there.
 const ATMOSPHERE = 101325;
 const gassing = { on: false, pressure: ATMOSPHERE };
-const gasWorks = () => gassing.on && !bagging.on;
+/** (Record 90.) 「左右が繋がる」: the box's left and right walls are one seam. Sand and a bag take a box with walls. */
+const ringed = () => scene.shape === 'ring' && !scene.liquids.includes('sand') && !bagging.on;
+const gasWorks = () => gassing.on && !bagging.on && !ringed();
 /** What a point gives with an atmosphere (K/s): what boils is then a gas 142 times as wide, and the page's own strengths would boil the box over (records 45 and 46). */
 const GAS_HEAT = { off: 0, weak: 50, strong: 150 };
 /** The box's own temperature (record 50): the speed in m/s at which heat crosses its walls. */
@@ -2960,7 +3028,7 @@ const RELEASE_LABELS = { 3: '3 回まで', 1: '1 回まで', 0: 'なし' };
  * of the page's version. (A version published again with nothing but a comment changed keeps its
  * number, so the artifact's own count of publications runs one ahead since the twelfth.)
  */
-const REVISION = '記録89・第47版';
+const REVISION = '記録92・第50版';
 const play = { paused: false, speed: 1, awake: 'auto' };
 const moving = { shaking: false, tumbling: false, shakeG: 0.5, shakeHz: 2, hold: false, held: [0, 1], drag: null, felt: null };
 const view = { mode: 'liquid', scale: 1, heat: true };
@@ -3084,6 +3152,8 @@ function showReport(report) {
 		.map(({ name, value }) => `${named(name).label} ${value === null ? '–' : value.toFixed(2)}`)
 		.join('・');
 	element('rms').textContent = `${(report.speed * 1000).toFixed(0)} mm/s`;
+	// (Record 90: a box whose walls are one seam. How fast its liquid goes round, and how many times a second.)
+	element('stream').textContent = report.stream === null || report.stream === undefined ? '–' : `${report.stream.toFixed(2)} m/s（毎秒 ${(Math.abs(report.stream) / 0.2).toFixed(1)} 周）`;
 	showGas(report);
 }
 
@@ -3191,6 +3261,8 @@ function handle(message, link) {
 		renderer?.setScene(shown.channels, shown.box);
 		paintThird();
 		element('frame').classList.toggle('round', shown.box.shape === 'circle');
+		element('frame').classList.toggle('ring', shown.box.ring === true);
+		cutAtPicture(shown.box.ring === true);
 		flowShown = null;
 		wheelShown = null;
 		bagShown = null;
@@ -3212,7 +3284,7 @@ function handle(message, link) {
 		renderer?.setMist(message.mist ?? null);
 		renderer?.setLight(message.light ?? null);
 		renderer?.setDyes(message.dye ?? null);
-		renderer?.setWalls(message.wheel || message.bag || message.blocks ? { wheel: message.wheel ?? null, bag: message.bag ?? null, blocks: message.blocks ?? null, inside: message.bag ? bagTone(message) : null } : null);
+		renderer?.setWalls(message.wheel || message.bag || message.blocks ? { wheel: message.wheel ?? null, bag: message.bag ?? null, blocks: message.blocks ?? null, inside: message.bag ? bagTone(message) : null, ring: shown?.box.ring === true } : null);
 		waiting = message.positions;
 		pull = message.gravity;
 		flowShown = message.flow ?? null;
@@ -3571,14 +3643,32 @@ const blockMarks = Array.from({ length: 20 }, (_, k) => svg('polygon', { class: 
 let blockGrabbed = null;
 // (Record 80: a line for each pair of blocks that are held together, between the pair's two pins; and the line a finger draws to part a lump.)
 const seamMarks = Array.from({ length: 24 }, () => svg('line', { class: 'seam', hidden: '' }));
-const cutMark = svg('line', { class: 'cut', hidden: '' });
-portsLayer.append(...weedPins.map((pin) => pin.stem), ...portLinks, bagMark.group, ...linkBacks, ...blockMarks, ...seamMarks, cutMark, wheelPin.group, ...weedPins.map((pin) => pin.group), ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
+const cutMark = svg('line', { class: 'cut', hidden: '' }), drawMark = svg('polyline', { class: 'cut', fill: 'none', hidden: '' });
+// (Record 91.) In a box with a seam a thing goes out by one side and comes in by the other: what lies across the line is shown a
+// second time a width aside, and both are cut at the picture's edge. A finger takes hold of either.
+const blockTwins = Array.from({ length: 20 }, () => svg('polygon', { class: 'block', 'aria-hidden': 'true', hidden: '' }));
+const backTwins = Array.from({ length: 20 }, () => svg('polygon', { class: 'strand-back', hidden: '' }));
+const seamTwins = Array.from({ length: 24 }, () => svg('line', { class: 'seam', hidden: '' }));
+const wheelTwin = { group: svg('g', { class: 'wheel', 'aria-hidden': 'true', hidden: '' }), hit: svg('circle', { class: 'hit' }), body: svg('g') };
+wheelTwin.group.append(wheelTwin.hit, wheelTwin.body);
+const pictureEdge = svg('clipPath', { id: 'picture-edge' });
+pictureEdge.append(svg('rect', { x: 0, y: 0, width: 200, height: 200 }));
+const thingsLayer = svg('g', { class: 'things' });
+thingsLayer.append(...linkBacks, ...backTwins, ...blockMarks, ...blockTwins, ...seamMarks, ...seamTwins, cutMark, drawMark, wheelPin.group, wheelTwin.group);
+function cutAtPicture(cut) { if (cut) thingsLayer.setAttribute('clip-path', 'url(#picture-edge)'); else thingsLayer.removeAttribute('clip-path'); }
+/** Where a finger is along the box (mm): the box's width over where it has a seam, else no further than the walls. */
+const alongPicture = (x) => (shown?.box.ring === true ? ((x % 200) + 200) % 200 : Math.min(200, Math.max(0, x)));
+portsLayer.append(pictureEdge, ...weedPins.map((pin) => pin.stem), ...portLinks, bagMark.group, thingsLayer, ...weedPins.map((pin) => pin.group), ...pins.map((pin) => pin.group), ...heatPins.map((pin) => pin.group), portTip);
 let grabbed = null;
 
 /** Keeps a port within the wall of the scene, three millimetres from it at the least. */
 function intoWall(point) {
 	const margin = 3;
-	if (scene.shape === 'circle') {
+	// (Record 91: along a box with a seam there is no wall: a place past one side comes in by the other.)
+	if (ringed()) {
+		point.x = ((point.x % 200) + 200) % 200;
+		point.y = Math.min(200 - margin, Math.max(margin, point.y));
+	} else if (scene.shape === 'circle') {
 		const dx = point.x - 100, dy = point.y - 100, far = Math.hypot(dx, dy), most = 100 - margin;
 		if (far > most) { point.x = 100 + (dx * most) / far; point.y = 100 + (dy * most) / far; }
 	} else {
@@ -3800,6 +3890,7 @@ function showWheel(time) {
 	const pin = wheelPin, now = on ? wheelShown : null;
 	pin.group.toggleAttribute('hidden', !on);
 	if (!on) {
+		wheelTwin.group.toggleAttribute('hidden', true);
 		if (pin.told !== -1) { pin.told = -1; element('wheel-now').textContent = '–'; element('wheel-turned').textContent = '–'; }
 		return;
 	}
@@ -3818,18 +3909,25 @@ function showWheel(time) {
 		parts.push(svg('rect', { class: 'mark', x: (hub + 0.25 * (radius - hub)).toFixed(2), y: (-stripe / 2).toFixed(2), width: (0.5 * (radius - hub)).toFixed(2), height: stripe.toFixed(2), rx: Math.min(0.8, stripe / 2).toFixed(2) }));
 		parts.push(svg('circle', { class: 'axle', r: Math.min(2.2, 0.3 * hub).toFixed(2) }));
 		pin.body.replaceChildren(...parts);
+		wheelTwin.body.replaceChildren(...parts.map((part) => part.cloneNode(true)));
+		pin.placed = ''; pin.turnedTo = '';
 	}
 	const hit = (22 * 200) / Math.max(1, canvas.clientWidth);
-	const placed = [x.toFixed(2), y.toFixed(2), radius, hit.toFixed(1)].join('|');
+	// (Record 91: a wheel across the line of a box with a seam has its twin on the other side.)
+	const reach = radius + thickness / 2, aside = shown?.box.ring !== true ? 0 : x + reach > 200 ? -200 : x - reach < 0 ? 200 : 0;
+	const placed = [x.toFixed(2), y.toFixed(2), radius, hit.toFixed(1), aside].join('|');
 	if (placed !== pin.placed) {
 		pin.placed = placed;
 		pin.group.setAttribute('transform', `translate(${x.toFixed(2)} ${(200 - y).toFixed(2)})`);
 		pin.hit.setAttribute('r', Math.max(radius, hit).toFixed(2));
+		wheelTwin.group.toggleAttribute('hidden', !aside);
+		wheelTwin.group.setAttribute('transform', `translate(${(x + aside).toFixed(2)} ${(200 - y).toFixed(2)})`);
+		wheelTwin.hit.setAttribute('r', Math.max(radius, hit).toFixed(2));
 		pin.group.setAttribute('aria-label', `水車。軸は左から ${x.toFixed(0)} mm、下から ${y.toFixed(0)} mm。矢印キーで動かせます。`);
 	}
 	// The solver's y points up: its counter-clockwise turn is a turn the other way in the picture's own frame.
 	const turnedTo = now ? (-(Math.atan2(now.sin, now.cos) * 180) / Math.PI).toFixed(1) : '0';
-	if (turnedTo !== pin.turnedTo) { pin.turnedTo = turnedTo; pin.body.setAttribute('transform', `rotate(${turnedTo})`); }
+	if (turnedTo !== pin.turnedTo) { pin.turnedTo = turnedTo; pin.body.setAttribute('transform', `rotate(${turnedTo})`); wheelTwin.body.setAttribute('transform', `rotate(${turnedTo})`); }
 	// The panel: the speed, smoothed over a few frames, five times a second.
 	const turns = now ? now.speed / (2 * Math.PI) : 0;
 	pin.smooth += 0.2 * (turns - pin.smooth);
@@ -3982,10 +4080,18 @@ weedPins.forEach((pin, k) => {
  * The blocks (record 69): how many, how heavy and of what shape. They are put above the liquid, where a box that is 70% full
  * leaves room (mm, y up), and fall in. `mixed` takes the weights and the shapes in turn: wood, stone, and what lies between the liquids.
  */
-const blocking = { count: 0, weight: 'mixed', shape: 'mixed' };
+const blocking = { count: 0, weight: 'mixed', shape: 'mixed', rod: false };
 const BLOCK_PLACES = { 0: [], 1: [[100, 165]], 3: [[55, 165], [100, 165], [145, 165]], 6: [[40, 160], [100, 160], [160, 160], [70, 186], [130, 186], [100, 186]] };
-const BLOCK_WEIGHTS = { light: [500], mixed: [500, 2000, 900, 1300, 700, 1600], heavy: [2000] };
+const BLOCK_WEIGHTS = { light: [500], mixed: [500, 2000, 900, 1300, 700, 1600], heavy: [2000], fixed: [1000] };
 const BLOCK_SHAPES = ['box', 'board', 'triangle', 'disc', 'board', 'disc'];
+/**
+ * (Record 92.) Fixed blocks, a sample of obstacles: where they stand (mm, y up) and, for 「まぜる」, their shapes. They stand down in the
+ * liquid, not above it. A board is tipped down towards the middle of the box, so that two of them make a funnel.
+ */
+const FIXED_PLACES = { 0: [], 1: [[100, 60]], 3: [[55, 85], [145, 85], [100, 40]], 6: [[40, 95], [160, 95], [100, 70], [70, 38], [130, 38], [100, 115]] };
+const FIXED_SHAPES = ['board', 'board', 'disc', 'disc', 'disc', 'triangle'];
+/** (Record 92.) The stirring rod: a board of 12 x 60 mm by the right wall, a little heavier than water; a finger takes it anywhere. (8 mm, hardly more than a cell and a half, stirred little: the liquid passes through so thin a thing.) */
+const ROD = { x: 185, y: 140, width: 12, height: 60, density: 1100 };
 /**
  * A cup turned over (record 87): a lid of 40 x 8 mm and two walls of 8 x 24 mm under its ends, 24 mm of room between them; its top is a
  * little lower than a block's, so that the upper row of six still has room over it. The engine holds the three pieces together (`cup`
@@ -4001,10 +4107,22 @@ const cupAsked = (block, cup) => [
 	{ ...block, cup, x: block.x - 0.016, y: block.y - 0.009, shape: 'box', width: 0.008, height: 0.024, density: block.density * CUP_WALL },
 	{ ...block, cup, x: block.x + 0.016, y: block.y - 0.009, shape: 'box', width: 0.008, height: 0.024, density: block.density * CUP_WALL }
 ];
-const blocksAsked = () => BLOCK_PLACES[blocking.count].flatMap(([x, y], k) => {
-	const weights = BLOCK_WEIGHTS[blocking.weight], shape = blocking.shape === 'mixed' ? BLOCK_SHAPES[k % BLOCK_SHAPES.length] : 'box';
-	const block = { x: x / 1000, y: y / 1000, density: weights[k % weights.length] };
-	if (blocking.shape === 'cup' && k < CUPS_MOST) return cupAsked(block, k);
+const blocksAsked = () => (blocking.weight === 'fixed' ? FIXED_PLACES : BLOCK_PLACES)[blocking.count]
+	// (Record 92: the solver takes 20 pieces. Two cups, four boxes and the hung strand are 20: the rod then has a box's place.)
+	.slice(0, blocking.rod && blocking.shape === 'cup' && blocking.count === 6 && stranding.kind === 'hung' ? 5 : 6)
+	.concat(blocking.rod ? [[ROD.x, ROD.y, true]] : [])
+	.flatMap(([x, y, rod], k) => {
+	if (rod) return { x: x / 1000, y: y / 1000, shape: 'box', width: ROD.width / 1000, height: ROD.height / 1000, density: ROD.density };
+	const weights = BLOCK_WEIGHTS[blocking.weight], fixed = blocking.weight === 'fixed';
+	const shape = blocking.shape === 'mixed' ? (fixed ? FIXED_SHAPES : BLOCK_SHAPES)[k % BLOCK_SHAPES.length] : 'box';
+	const block = { x: x / 1000, y: y / 1000, density: weights[k % weights.length], ...(fixed ? { fixed: true } : {}) };
+	// (A fixed cup needs no holding together, so it is not marked as one.)
+	if (blocking.shape === 'cup' && k < CUPS_MOST) return fixed ? cupAsked(block, k).map(({ cup, ...piece }) => piece) : cupAsked(block, k);
+	if (shape === 'board' && fixed) {
+		// A board of 44 x 8 mm, tipped by one in two: down to the right on the left side and the other way on the right.
+		const along = 0.022, thick = 0.004, cos = 2 / Math.sqrt(5), sin = (x > 100 ? 1 : -1) / Math.sqrt(5);
+		return { ...block, corners: [[-along, -thick], [along, -thick], [along, thick], [-along, thick]].map(([u, v]) => [u * cos - v * sin, u * sin + v * cos]) };
+	}
 	if (shape === 'board') return { ...block, shape: 'box', width: 0.04, height: 0.018 };
 	if (shape === 'disc') return { ...block, shape: 'disc', radius: 0.012, sides: 12 };
 	if (shape === 'triangle') return { ...block, corners: [[-0.016, -0.009], [0.016, -0.009], [0, 0.016]] };
@@ -4025,34 +4143,105 @@ const strandAsked = () => {
 	const shape = STRAND_SHAPES[stranding.kind];
 	return shape ? { points: shape.points.map(([x, y]) => [x / 1000, y / 1000]), pins: shape.pins, density: STRAND_WEIGHTS[stranding.weight] } : null;
 };
-const sendBlocks = () => { post({ type: 'blocks', blocks: blocksAsked(), strand: strandAsked() }); dirty = true; };
+/**
+ * (Record 92.) A block drawn by a finger: the convex shape round the line that was drawn (mm, y up), with 12 corners at the most,
+ * where the corner that changes the area least goes first. A shape thinner than 12 mm (the liquid passes through a thinner thing) is
+ * made a board of 12 mm along its longest way. Shorter than 16 mm, or over 60 cm^2, it is not a block.
+ */
+const DRAW_THIN = 12, DRAW_SHORT = 16, DRAW_MOST = 6000, DRAWN_WEIGHTS = { light: 500, mixed: 1300, heavy: 2000, fixed: 1000 };
+const drawnShape = (points) => {
+	const turn = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+	const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const half = (list) => { const kept = []; for (const q of list) { while (kept.length > 1 && turn(kept.at(-2), kept.at(-1), q) <= 0) kept.pop(); kept.push(q); } kept.pop(); return kept; };
+	let hull = [...half(sorted), ...half([...sorted].reverse())];
+	let long = 0, ends = null;
+	for (const a of hull) for (const b of hull) { const far = Math.hypot(b[0] - a[0], b[1] - a[1]); if (far > long) { long = far; ends = [a, b]; } }
+	if (!(long >= DRAW_SHORT)) return { why: '小さすぎます。もう少し大きく描いてください。' };
+	let narrow = Infinity;
+	hull.forEach((a, k) => { const b = hull[(k + 1) % hull.length], length = Math.hypot(b[0] - a[0], b[1] - a[1]); let far = 0; for (const q of hull) far = Math.max(far, turn(a, b, q) / length); narrow = Math.min(narrow, far); });
+	if (hull.length < 3 || narrow < DRAW_THIN) {
+		// A board along the longest way, in the middle of what was drawn across it.
+		const [a, b] = ends, ux = (b[0] - a[0]) / long, uy = (b[1] - a[1]) / long, t = DRAW_THIN / 2;
+		let low = 0, high = 0;
+		for (const q of points) { const off = (q[1] - a[1]) * ux - (q[0] - a[0]) * uy; low = Math.min(low, off); high = Math.max(high, off); }
+		const x = a[0] - (uy * (low + high)) / 2, y = a[1] + (ux * (low + high)) / 2;
+		hull = [[x + uy * t, y - ux * t], [x + ux * long + uy * t, y + uy * long - ux * t], [x + ux * long - uy * t, y + uy * long + ux * t], [x - uy * t, y + ux * t]];
+	}
+	// Corners that add next to nothing go, and then more until 12 are left.
+	for (;;) {
+		let least = Infinity, drop = 0;
+		hull.forEach((q, k) => { const size = turn(hull[(k + hull.length - 1) % hull.length], q, hull[(k + 1) % hull.length]); if (size < least) { least = size; drop = k; } });
+		if (hull.length <= 3 || (hull.length <= 12 && least >= 8)) break;
+		hull.splice(drop, 1);
+	}
+	let twice = 0, cx = 0, cy = 0;
+	hull.forEach(([ax, ay], k) => { const [bx, by] = hull[(k + 1) % hull.length], cross = ax * by - bx * ay; twice += cross; cx += (ax + bx) * cross; cy += (ay + by) * cross; });
+	if (twice / 2 > DRAW_MOST) return { why: '大きすぎます。もう少し小さく描いてください。' };
+	cx /= 3 * twice; cy /= 3 * twice;
+	return { x: cx, y: cy, corners: hull.map(([x, y]) => [x - cx, y - cy]) };
+};
+/** The drawn blocks that are kept, and the line that is being drawn. */
+const drawnBlocks = [], drawing = { line: null };
+/** How many pieces the blocks and the strand that are asked for take: the solver takes 20 in all. */
+const piecesAsked = () => blocksAsked().length + Math.max(0, (strandAsked()?.points.length ?? 1) - 1);
+const sendBlocks = () => { post({ type: 'blocks', blocks: [...blocksAsked(), ...drawnBlocks.slice(0, Math.max(0, 20 - piecesAsked()))], strand: strandAsked() }); dirty = true; };
+const showDrawing = () => {
+	drawMark.toggleAttribute('hidden', !drawing.line);
+	if (drawing.line) drawMark.setAttribute('points', drawing.line.map(([x, y]) => `${x.toFixed(1)},${(200 - y).toFixed(1)}`).join(' '));
+};
+/** Where the finger is, for a line that is drawn: within the box, and across a seam as far as it goes. */
+const drawnAt = (event) => { const at = millimetres(event); return [shown?.box.ring === true ? at.x : Math.min(200, Math.max(0, at.x)), Math.min(200, Math.max(0, at.y))]; };
+function putDrawn(line) {
+	const shape = drawnShape(line);
+	if (shape.why) { say(shape.why); return; }
+	if (piecesAsked() + drawnBlocks.length >= 20) { say('塊は、これ以上置けません。'); return; }
+	const block = { x: shape.x / 1000, y: shape.y / 1000, corners: shape.corners.map(([x, y]) => [x / 1000, y / 1000]), density: DRAWN_WEIGHTS[blocking.weight], ...(blocking.weight === 'fixed' ? { fixed: true } : {}) };
+	drawnBlocks.push(block);
+	element('block-undraw').disabled = false;
+	post({ type: 'draw-block', block });
+	dirty = true;
+}
 let blocksShown = null, weldsShown = null;
 function showBlocks() {
+	const seamed = shown?.box.ring === true;
+	/** How far aside the twin of what reaches from `low` to `high` (mm) lies: none where it is all within the picture. */
+	const twinAside = (low, high) => (!seamed ? 0 : high > 200 ? -200 : low < 0 ? 200 : 0);
 	seamMarks.forEach((mark, k) => {
-		const at = 4 * k, shown = weldsShown !== null && at + 3 < weldsShown.length;
-		mark.toggleAttribute('hidden', !shown);
-		if (!shown) return;
-		mark.setAttribute('x1', (weldsShown[at] * 1000).toFixed(2)); mark.setAttribute('y1', (200 - weldsShown[at + 1] * 1000).toFixed(2));
-		mark.setAttribute('x2', (weldsShown[at + 2] * 1000).toFixed(2)); mark.setAttribute('y2', (200 - weldsShown[at + 3] * 1000).toFixed(2));
+		const at = 4 * k, on = weldsShown !== null && at + 3 < weldsShown.length;
+		mark.toggleAttribute('hidden', !on);
+		const x1 = on ? weldsShown[at] * 1000 : 0, x2 = on ? weldsShown[at + 2] * 1000 : 0, aside = on ? twinAside(Math.min(x1, x2), Math.max(x1, x2)) : 0;
+		seamTwins[k].toggleAttribute('hidden', !aside);
+		if (!on) return;
+		for (const [line, by] of [[mark, 0], [seamTwins[k], aside]]) {
+			line.setAttribute('x1', (x1 + by).toFixed(2)); line.setAttribute('y1', (200 - weldsShown[at + 1] * 1000).toFixed(2));
+			line.setAttribute('x2', (x2 + by).toFixed(2)); line.setAttribute('y2', (200 - weldsShown[at + 3] * 1000).toFixed(2));
+		}
 	});
 	blockMarks.forEach((mark, k) => {
 		const block = blocksShown?.[k] ?? null;
 		mark.toggleAttribute('hidden', !block);
 		linkBacks[k].toggleAttribute('hidden', !block?.link);
+		let low = Infinity, high = -Infinity;
+		for (let i = 0; block && i < block.corners.length; i += 2) { low = Math.min(low, block.corners[i] * 1000); high = Math.max(high, block.corners[i] * 1000); }
+		const aside = block ? twinAside(low, high) : 0;
+		blockTwins[k].toggleAttribute('hidden', !aside);
+		backTwins[k].toggleAttribute('hidden', !(aside && block.link));
 		if (!block) return;
-		let points = '';
-		for (let i = 0; i < block.corners.length; i += 2) points += `${(block.corners[i] * 1000).toFixed(2)},${(200 - block.corners[i + 1] * 1000).toFixed(2)} `;
+		const pointsAt = (by) => { let points = ''; for (let i = 0; i < block.corners.length; i += 2) points += `${(block.corners[i] * 1000 + by).toFixed(2)},${(200 - block.corners[i + 1] * 1000).toFixed(2)} `; return points; };
+		const points = pointsAt(0);
 		mark.setAttribute('points', points);
 		if (block.link) linkBacks[k].setAttribute('points', points);
+		if (aside) { blockTwins[k].setAttribute('points', pointsAt(aside)); if (block.link) backTwins[k].setAttribute('points', pointsAt(aside)); }
 		mark.setAttribute('class', `block ${block.link ? 'strand ' : ''}${block.lump ? (block.ice ? 'lump' : 'lump grit') : block.fixed ? 'fixed' : block.density < 850 ? 'light' : block.density < 1450 ? 'middle' : 'heavy'}${blockGrabbed !== null && blockGrabbed.id === block.id ? ' held' : ''}`);
 	});
 }
 blockMarks.forEach((mark, k) => {
-	mark.addEventListener('pointerdown', (event) => {
+	// (Record 91: a finger on the twin holds the block as well: the mark itself has the finger from there on.)
+	for (const part of [mark, blockTwins[k]]) part.addEventListener('pointerdown', (event) => {
 		if (benching || !blocksShown?.[k]) return;
 		event.preventDefault();
 		mark.setPointerCapture?.(event.pointerId);
-		const at = millimetres(event), to = { x: at.x / 1000, y: at.y / 1000 };
+		const at = millimetres(event), to = { x: alongPicture(at.x) / 1000, y: at.y / 1000 };
 		// (`k`: the mark that has the finger. `id`: the block that it holds, wherever that comes among the blocks from now on.)
 		blockGrabbed = { k, id: blocksShown[k].id };
 		post({ type: 'pull', id: blockGrabbed.id, to: { ...to, at: to } });
@@ -4061,7 +4250,7 @@ blockMarks.forEach((mark, k) => {
 	mark.addEventListener('pointermove', (event) => {
 		if (blockGrabbed?.k !== k) return;
 		const at = millimetres(event);
-		post({ type: 'pull', id: blockGrabbed.id, to: { x: Math.min(200, Math.max(0, at.x)) / 1000, y: Math.min(200, Math.max(0, at.y)) / 1000 } });
+		post({ type: 'pull', id: blockGrabbed.id, to: { x: alongPicture(at.x) / 1000, y: Math.min(200, Math.max(0, at.y)) / 1000 } });
 	});
 	for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 		mark.addEventListener(type, () => { if (blockGrabbed?.k === k) { const { id } = blockGrabbed; blockGrabbed = null; post({ type: 'pull', id, to: null }); dirty = true; } });
@@ -4196,7 +4385,10 @@ for (const pin of heatPins) {
 /** Keeps the wheel's axle where the whole wheel is clear of the wall by a particle's spacing, as the solver does. */
 function wheelIntoWall() {
 	const clear = Math.hypot(wheeling.radius, THICKNESSES[wheeling.thickness].mm / 2) + 2.5;
-	if (scene.shape === 'circle') {
+	if (ringed()) {
+		wheeling.x = ((wheeling.x % 200) + 200) % 200;
+		wheeling.y = Math.min(200 - clear, Math.max(clear, wheeling.y));
+	} else if (scene.shape === 'circle') {
 		const dx = wheeling.x - 100, dy = wheeling.y - 100, far = Math.hypot(dx, dy), most = Math.max(0, 100 - clear);
 		if (far > most) { wheeling.x = 100 + (dx * most) / far; wheeling.y = 100 + (dy * most) / far; }
 	} else {
@@ -4209,7 +4401,7 @@ function moveWheel(x, y) {
 	wheelIntoWall();
 	sendWheel();
 }
-wheelPin.group.addEventListener('pointerdown', (event) => {
+for (const part of [wheelPin.group, wheelTwin.group]) part.addEventListener('pointerdown', (event) => {
 	event.preventDefault();
 	wheelPin.group.setPointerCapture?.(event.pointerId);
 	wheelPin.group.focus({ preventScroll: true });
@@ -4241,13 +4433,16 @@ const helpersChoice = choices('helpers', [{ value: 'auto', label: '自動' }, { 
 const showArrangement = () => { element('arrangement-hint').textContent = ARRANGEMENTS.find(({ value }) => value === scene.arrangement).hint; };
 const arrangementChoice = choices('arrangement', ARRANGEMENTS, scene.arrangement, (value) => { scene.arrangement = value; showArrangement(); restart(); });
 showArrangement();
-const shapeChoice = choices('shape', [{ value: 'box', label: '四角' }, { value: 'circle', label: '円' }], scene.shape, (value) => {
+const shapeChoice = choices('shape', [{ value: 'box', label: '四角' }, { value: 'circle', label: '円' }, { value: 'ring', label: '左右が繋がる' }], scene.shape, (value) => {
 	scene.shape = value;
 	// The ports and the wheel go to their places for the new wall; the pipe and the wheel keep their settings.
-	allPumps().forEach((pump, k) => { Object.assign(pump.inlet, PIPE_START[value].pumps[k].inlet); Object.assign(pump.outlet, PIPE_START[value].pumps[k].outlet); });
-	Object.assign(faucet, PIPE_START[value].faucet);
-	Object.assign(drain, PIPE_START[value].drain);
-	Object.assign(wheeling, WHEEL_START[value]);
+	// (Record 90: 「左右が繋がる」 has the box's walls, and what is no liquid waits in it: see `showRingControls`.)
+	const walls = value === 'ring' ? 'box' : value;
+	allPumps().forEach((pump, k) => { Object.assign(pump.inlet, PIPE_START[walls].pumps[k].inlet); Object.assign(pump.outlet, PIPE_START[walls].pumps[k].outlet); });
+	Object.assign(faucet, PIPE_START[walls].faucet);
+	Object.assign(drain, PIPE_START[walls].drain);
+	Object.assign(wheeling, WHEEL_START[walls]);
+	showRingControls();
 	wheelIntoWall();
 	layWeeds();
 	sendWeeds();
@@ -4299,8 +4494,9 @@ element('wheel').addEventListener('click', () => { wheeling.on = !wheeling.on; s
 choices('weed-count', [{ value: 0, label: 'なし' }, { value: 1, label: '1 本' }, { value: 3, label: '3 本' }, { value: 5, label: '5 本' }], weeding.count, (value) => { weeding.count = value; layWeeds(); sendWeeds(); });
 choices('weed-length', [40, 80, 120].map((value) => ({ value, label: String(value) })), weeding.length, (value) => { weeding.length = value; sendWeeds(); });
 choices('block-count', [{ value: 0, label: 'なし' }, { value: 1, label: '1 個' }, { value: 3, label: '3 個' }, { value: 6, label: '6 個' }], blocking.count, (value) => { blocking.count = value; sendBlocks(); });
-choices('block-weight', [{ value: 'light', label: '軽い' }, { value: 'mixed', label: 'まぜる' }, { value: 'heavy', label: '重い' }], blocking.weight, (value) => { blocking.weight = value; sendBlocks(); });
+choices('block-weight', [{ value: 'light', label: '軽い' }, { value: 'mixed', label: 'まぜる' }, { value: 'heavy', label: '重い' }, { value: 'fixed', label: '固定' }], blocking.weight, (value) => { blocking.weight = value; sendBlocks(); });
 choices('block-shape', [{ value: 'box', label: '四角' }, { value: 'mixed', label: 'まぜる' }, { value: 'cup', label: 'コップ' }], blocking.shape, (value) => { blocking.shape = value; sendBlocks(); });
+choices('block-rod', [{ value: false, label: 'なし' }, { value: true, label: 'あり' }], blocking.rod, (value) => { blocking.rod = value; sendBlocks(); });
 // The tools for lumps (record 80): while one is chosen, a finger on the picture binds, parts or crushes where it is.
 const LUMP_TOOLS = [{ value: 'pull', label: 'つまむ' }, { value: 'bind', label: '固める' }, { value: 'split', label: '割る' }, { value: 'crush', label: '粉々' }];
 const lumping = { tool: 'pull', stroke: null };
@@ -4313,7 +4509,9 @@ const showCut = () => {
 	cutMark.setAttribute('x2', stroke.x.toFixed(2)); cutMark.setAttribute('y2', (200 - stroke.y).toFixed(2));
 };
 // (A finger does one thing at a time: choosing a tool puts "add" back to "tilt", and the other way round.)
-const setLumpTool = (value) => { if (value !== 'pull') setTouch('tilt'); lumping.tool = value; lumping.stroke = null; lumpChoice.choose(value); canvas.classList.toggle('tooling', value !== 'pull'); portsLayer.classList.toggle('tooling', value !== 'pull'); showCut(); element('tool-chip').hidden = value === 'pull'; element('tool-name').textContent = LUMP_TOOLS.find((tool) => tool.value === value).label; };
+const setLumpTool = (value) => { if (value !== 'pull') setTouch('tilt'); lumping.tool = value; lumping.stroke = null; lumpChoice.choose(value); canvas.classList.toggle('tooling', value !== 'pull'); portsLayer.classList.toggle('tooling', value !== 'pull'); showCut(); element('tool-chip').hidden = value === 'pull'; element('tool-name').textContent = LUMP_TOOLS.find((tool) => tool.value === value)?.label ?? '描く'; element('block-draw').setAttribute('aria-pressed', String(value === 'draw')); drawing.line = null; showDrawing(); };
+element('block-draw').addEventListener('click', () => setLumpTool(lumping.tool === 'draw' ? 'pull' : 'draw'));
+element('block-undraw').addEventListener('click', () => { drawnBlocks.length = 0; element('block-undraw').disabled = true; sendBlocks(); });
 const lumpChoice = choices('lump-tool', LUMP_TOOLS, lumping.tool, setLumpTool);
 element('tool-chip').addEventListener('click', () => setLumpTool('pull'));
 choices('lump-break', [{ value: 0, label: 'なし' }, { value: 0.5, label: '強く当たると' }, { value: 0.25, label: '軽くでも' }], tuning.lumpBreak, (value) => { tuning.lumpBreak = value; sendTuning(); });
@@ -4359,7 +4557,20 @@ choices('bag-tension', Object.entries(BAG_TENSIONS).map(([value, { label }]) => 
 choices('bag-stiffness', Object.entries(BAG_STIFFNESSES).map(([value, { label }]) => ({ value, label })), bagging.stiffness, (value) => { bagging.stiffness = value; if (bagging.on) restart(); });
 choices('bag-friction', Object.entries(BAG_FRICTIONS).map(([value, { label }]) => ({ value, label })), bagging.friction, (value) => { bagging.friction = value; if (bagging.on) restart(); });
 showBagControls();
-choices('liquids', LIQUID_SETS, scene.liquids, (value) => { scene.liquids = value; restart(); });
+/** (Records 90 and 91.) What waits while the box's left and right walls are one seam. */
+const RING_WAITS = ['空気と熱', '気体', '海藻', '粒のかたまり', 'ゴム袋'];
+function showRingControls() {
+	const on = ringed();
+	for (const group of document.querySelectorAll('fieldset.group')) {
+		if (!RING_WAITS.includes(group.querySelector('legend')?.textContent)) continue;
+		group.inert = on;
+		group.classList.toggle('waits', on);
+	}
+	element('dye-soap').disabled = on;
+	showLid();
+}
+showRingControls();
+choices('liquids', LIQUID_SETS, scene.liquids, (value) => { scene.liquids = value; showRingControls(); restart(); });
 // Air and heat (records 37 to 39).
 const YES_NO = [{ value: true, label: 'あり' }, { value: false, label: 'なし' }];
 choices('air', YES_NO, tuning.air, (value) => { tuning.air = value; sendTuning(); });
@@ -4561,6 +4772,7 @@ function tiltFromPointer(event) {
 }
 canvas.addEventListener('pointerdown', (event) => {
 	canvas.setPointerCapture?.(event.pointerId);
+	if (lumping.tool === 'draw' && !benching) { drawing.line = [drawnAt(event)]; showDrawing(); return; }
 	if (lumping.tool !== 'pull' && !benching) {
 		const at = millimetres(event);
 		lumping.stroke = { x0: at.x, y0: at.y, x: at.x, y: at.y };
@@ -4572,6 +4784,11 @@ canvas.addEventListener('pointerdown', (event) => {
 	sendMotion();
 });
 canvas.addEventListener('pointermove', (event) => {
+	if (drawing.line) {
+		const at = drawnAt(event), last = drawing.line.at(-1);
+		if (Math.hypot(at[0] - last[0], at[1] - last[1]) >= 2) { drawing.line.push(at); showDrawing(); }
+		return;
+	}
 	if (lumping.stroke) {
 		const at = millimetres(event), stroke = lumping.stroke;
 		// (The line follows the finger. The other tools act again every few millimetres: grains bind along the way.)
@@ -4586,6 +4803,13 @@ canvas.addEventListener('pointermove', (event) => {
 });
 for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
 	canvas.addEventListener(type, () => {
+		if (drawing.line) {
+			const line = drawing.line;
+			drawing.line = null;
+			showDrawing();
+			if (type === 'pointerup') putDrawn(line);
+			return;
+		}
 		if (lumping.stroke) {
 			const stroke = lumping.stroke;
 			lumping.stroke = null;
